@@ -48,6 +48,31 @@ public:
     }
   }
 
+  template <typename T>
+  void check_non_negative(const std::string & field, const T & value)
+  {
+    if (value < 0) {
+      errors_.push_back(fmt::format("{} = {} negative", field, value));
+    }
+  }
+
+  template <typename T>
+  void check_greater_than(
+    const std::string & field,
+    const T & value,
+    const std::string & reference_field,
+    const T & reference_value)
+  {
+    if (!(value > reference_value)) {
+      errors_.push_back(fmt::format(
+        "{} = {} not greater than {} = {}",
+        field,
+        value,
+        reference_field,
+        reference_value));
+    }
+  }
+
   void check_range(const std::string & field, double value, double lo, double hi)
   {
     if (!(value >= lo && value <= hi)) {
@@ -146,6 +171,32 @@ void validate_tracker(ConfigValidator & v, const TrackerConfig & t)
   v.check_positive("tracker.outpost_detect_fail_tolerance", t.outpost_detect_fail_tolerance);
   v.check_positive("tracker.single_plate_threshold", t.single_plate_threshold);
   v.check_positive("tracker.omega_threshold", t.omega_threshold);
+  v.check_positive("tracker.model_switch_low_omega", t.model_switch_low_omega);
+  v.check_greater_than(
+    "tracker.model_switch_high_omega",
+    t.model_switch_high_omega,
+    "tracker.model_switch_low_omega",
+    t.model_switch_low_omega);
+  v.check_positive("tracker.model_switch_debounce_frames", t.model_switch_debounce_frames);
+  v.check_non_negative("tracker.model_switch_cooldown_frames", t.model_switch_cooldown_frames);
+  v.check_positive("tracker.inactive_resync_interval_frames", t.inactive_resync_interval_frames);
+  v.check_positive("tracker.inactive_max_stale_frames", t.inactive_max_stale_frames);
+  v.check_range(
+    "tracker.vehicle_model_min_confidence", t.vehicle_model_min_confidence, 0.0, 1.0);
+  v.check_range("tracker.armor_model_min_confidence", t.armor_model_min_confidence, 0.0, 1.0);
+  v.check_range(
+    "tracker.vehicle_nis_fail_rate_threshold",
+    t.vehicle_nis_fail_rate_threshold,
+    0.0,
+    1.0);
+  v.check_range(
+    "tracker.armor_nis_fail_rate_threshold",
+    t.armor_nis_fail_rate_threshold,
+    0.0,
+    1.0);
+  v.check_positive("tracker.switch_max_xy_jump", t.switch_max_xy_jump);
+  v.check_positive("tracker.switch_max_yaw_jump", t.switch_max_yaw_jump);
+  v.check_non_negative("tracker.switch_blend_frames", t.switch_blend_frames);
 }
 
 void validate_classifier(ConfigValidator & v, const ClassifierConfig & c)

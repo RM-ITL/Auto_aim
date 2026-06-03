@@ -152,6 +152,22 @@ Tracker:
   # 单板观测模式参数
   single_plate_threshold: 50       # 连续无板切换帧数超过此值进入单板模式
   omega_threshold: 0.5             # rad/s，角速度低于此值时才允许进入单板模式
+  single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
+  # 双模型目标跟踪参数
+  dual_model_enabled: true
+  model_switch_low_omega: 0.4
+  model_switch_high_omega: 0.8
+  model_switch_debounce_frames: 5
+  model_switch_cooldown_frames: 10
+  inactive_resync_interval_frames: 15
+  inactive_max_stale_frames: 60
+  vehicle_model_min_confidence: 0.4
+  armor_model_min_confidence: 0.5
+  vehicle_nis_fail_rate_threshold: 0.4
+  armor_nis_fail_rate_threshold: 0.4
+  switch_max_xy_jump: 0.15
+  switch_max_yaw_jump: 0.20
+  switch_blend_frames: 3
 
 
 # 瞄准器Aimer参数

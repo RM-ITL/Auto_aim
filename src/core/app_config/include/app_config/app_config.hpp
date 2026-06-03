@@ -224,6 +224,20 @@ struct TrackerConfig
   double radius_min = 0.10;         // 状态 clamp：半径下界(m)，防 r 穿负
   double radius_max = 0.40;         // 状态 clamp：半径上界(m)
   bool uv_jacobian_analytic = true; // uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍用)
+  bool dual_model_enabled = true;
+  double model_switch_low_omega = 0.4;
+  double model_switch_high_omega = 0.8;
+  int model_switch_debounce_frames = 5;
+  int model_switch_cooldown_frames = 10;
+  int inactive_resync_interval_frames = 15;
+  int inactive_max_stale_frames = 60;
+  double vehicle_model_min_confidence = 0.4;
+  double armor_model_min_confidence = 0.5;
+  double vehicle_nis_fail_rate_threshold = 0.4;
+  double armor_nis_fail_rate_threshold = 0.4;
+  double switch_max_xy_jump = 0.15;
+  double switch_max_yaw_jump = 0.20;
+  int switch_blend_frames = 3;
 };
 
 // ===================================================================================

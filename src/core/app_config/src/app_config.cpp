@@ -255,6 +255,30 @@ void load_tracker(TrackerConfig & out, const YAML::Node & root)
   out.radius_min = tr["radius_min"].as<double>(out.radius_min);
   out.radius_max = tr["radius_max"].as<double>(out.radius_max);
   out.uv_jacobian_analytic = tr["uv_jacobian_analytic"].as<bool>(out.uv_jacobian_analytic);
+  out.dual_model_enabled = tr["dual_model_enabled"].as<bool>(out.dual_model_enabled);
+  out.model_switch_low_omega =
+    tr["model_switch_low_omega"].as<double>(out.model_switch_low_omega);
+  out.model_switch_high_omega =
+    tr["model_switch_high_omega"].as<double>(out.model_switch_high_omega);
+  out.model_switch_debounce_frames =
+    tr["model_switch_debounce_frames"].as<int>(out.model_switch_debounce_frames);
+  out.model_switch_cooldown_frames =
+    tr["model_switch_cooldown_frames"].as<int>(out.model_switch_cooldown_frames);
+  out.inactive_resync_interval_frames =
+    tr["inactive_resync_interval_frames"].as<int>(out.inactive_resync_interval_frames);
+  out.inactive_max_stale_frames =
+    tr["inactive_max_stale_frames"].as<int>(out.inactive_max_stale_frames);
+  out.vehicle_model_min_confidence =
+    tr["vehicle_model_min_confidence"].as<double>(out.vehicle_model_min_confidence);
+  out.armor_model_min_confidence =
+    tr["armor_model_min_confidence"].as<double>(out.armor_model_min_confidence);
+  out.vehicle_nis_fail_rate_threshold =
+    tr["vehicle_nis_fail_rate_threshold"].as<double>(out.vehicle_nis_fail_rate_threshold);
+  out.armor_nis_fail_rate_threshold =
+    tr["armor_nis_fail_rate_threshold"].as<double>(out.armor_nis_fail_rate_threshold);
+  out.switch_max_xy_jump = tr["switch_max_xy_jump"].as<double>(out.switch_max_xy_jump);
+  out.switch_max_yaw_jump = tr["switch_max_yaw_jump"].as<double>(out.switch_max_yaw_jump);
+  out.switch_blend_frames = tr["switch_blend_frames"].as<int>(out.switch_blend_frames);
 }
 
 // ---------------------------------------------------------------------------------
