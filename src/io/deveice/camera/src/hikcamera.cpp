@@ -3,6 +3,7 @@
 #include <libusb-1.0/libusb.h>
 
 #include <cstring>
+#include <MvErrorDefine.h>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -29,7 +30,7 @@ void release_camera_handle(void *& handle)
 }  // namespace
 
 HikCamera::HikCamera(const app_config::CameraHikConfig & config)
-: queue_(3)
+: queue_(3, [this] { frame_audit_.record_queue_full(); })
 {
   // 字段直接从 SubConfig 取，与原 load_config 中 yaml 字段值字节级一致。
   exposure_us_ = config.exposure_ms * 1000.0;
@@ -62,6 +63,7 @@ HikCamera::HikCamera(const app_config::CameraHikConfig & config)
   shutdown_ = false;
   daemon_quit_ = false;
   capture_quit_ = false;
+  last_audit_log_time_ = std::chrono::steady_clock::now();
 
   if (start_capture()) {
     utils::logger()->info("[HikCamera] 相机采集启动成功");
@@ -136,11 +138,15 @@ void HikCamera::capture_loop()
 
   while (!capture_quit_) {
     auto timer = perf_monitor_.create_timer("capture");
+    auto get_begin = std::chrono::steady_clock::now();
 
     int ret = MV_CC_GetOneFrameTimeout(
       camera_handle_, raw_buffer_.get(), payload_size_, &frame_info, 1000);
+    auto get_end = std::chrono::steady_clock::now();
 
     if (ret == MV_OK) {
+      consecutive_capture_no_data_ = 0;
+      consecutive_capture_hard_failures_ = 0;
       // 时间戳取在 bayer/resize 之前：CPU 处理耗时不进戳，由下游 (now - timestamp) 吸收。
       auto host_recv = std::chrono::steady_clock::now();
       uint64_t dev_tick =
@@ -172,9 +178,43 @@ void HikCamera::capture_loop()
       cv::resize(rgb_image, resized, target_size_, 0, 0, cv::INTER_LINEAR);
 
       queue_.push({resized.clone(), timestamp});
+      HikFrameAudit::FrameSample sample;
+      sample.frame_num = frame_info.nFrameNum;
+      sample.dev_timestamp = dev_tick;
+      sample.host_timestamp = frame_info.nHostTimeStamp;
+      sample.exposure_us = frame_info.fExposureTime;
+      sample.width = frame_info.nWidth;
+      sample.height = frame_info.nHeight;
+      sample.pixel_type = frame_info.enPixelType;
+      sample.get_begin = get_begin;
+      sample.get_end = get_end;
+      sample.host_recv = host_recv;
+      sample.t0 = timestamp;
+      sample.processing_done = std::chrono::steady_clock::now();
+      auto audit_delta = frame_audit_.record_frame(sample);
+      log_frame_audit_if_needed(audit_delta);
       timer.set_success(true);
     } else {
       timer.set_success(false);
+      const auto duration_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(get_end - get_begin).count();
+      const auto ret_code = static_cast<unsigned int>(ret);
+      if (ret_code == MV_E_NODATA || ret_code == MV_E_GC_TIMEOUT) {
+        ++consecutive_capture_no_data_;
+        utils::logger()->warn(
+          "[HikCamera] MV_CC_GetOneFrameTimeout no frame ret=0x{:08x} ({}) "
+          "duration_us={} consecutive_no_data={}",
+          ret_code, describe_error(ret), duration_us, consecutive_capture_no_data_);
+        if (consecutive_capture_no_data_ < 3) {
+          continue;
+        }
+      } else {
+        ++consecutive_capture_hard_failures_;
+        utils::logger()->warn(
+          "[HikCamera] MV_CC_GetOneFrameTimeout failed ret=0x{:08x} ({}) "
+          "duration_us={} consecutive_hard_failures={}",
+          ret_code, describe_error(ret), duration_us, consecutive_capture_hard_failures_);
+      }
       capturing_ = false;
       break;
     }
@@ -183,6 +223,47 @@ void HikCamera::capture_loop()
   }
 
   capturing_ = false;
+}
+
+void HikCamera::log_frame_audit_if_needed(const HikFrameAudit::FrameDelta & delta)
+{
+  auto now = std::chrono::steady_clock::now();
+  if (std::chrono::duration_cast<std::chrono::seconds>(now - last_audit_log_time_).count() < 5) {
+    return;
+  }
+
+  const auto & sample = frame_audit_.latest_sample();
+  utils::logger()->info(
+    "[HikCameraAudit] frames={} queue_full_count={} frame_num={} frame_gap={} "
+    "frame_counter_reset={} "
+    "dev_ts_raw={} dev_ts_delta={} host_ts_raw={} host_ts_delta={} exposure_us={:.1f} "
+    "get_interval_us={} get_duration_us={} host_recv_after_get_us={} host_minus_t0_us={} "
+    "post_get_processing_us={} image={}x{} pixel_type=0x{:x}",
+    frame_audit_.frame_count(), frame_audit_.queue_full_count(), sample.frame_num, delta.frame_gap,
+    delta.frame_counter_reset, sample.dev_timestamp, delta.dev_timestamp_delta,
+    sample.host_timestamp, delta.host_timestamp_delta, sample.exposure_us,
+    delta.get_interval_us, delta.get_duration_us, delta.host_recv_after_get_us,
+    delta.host_minus_t0_us, delta.post_get_processing_us, sample.width, sample.height,
+    sample.pixel_type);
+  last_audit_log_time_ = now;
+}
+
+const char * HikCamera::describe_error(int ret) const
+{
+  switch (static_cast<unsigned int>(ret)) {
+    case MV_E_NODATA:
+      return "No data";
+    case MV_E_GC_TIMEOUT:
+      return "Timeout";
+    case MV_E_USB_READ:
+      return "USB read error";
+    case MV_E_USB_DEVICE:
+      return "USB device exception";
+    case MV_E_USB_BANDWIDTH:
+      return "USB bandwidth insufficient";
+    default:
+      return "Unknown";
+  }
 }
 
 bool HikCamera::start_capture()
@@ -233,6 +314,8 @@ bool HikCamera::start_capture()
   }
   // 相机(重)连后 dev_tick 从新基准开始，清空映射器避免跨会话 dev_ref 错位。
   clock_mapper_.reset();
+  consecutive_capture_no_data_ = 0;
+  consecutive_capture_hard_failures_ = 0;
   capture_thread_ = std::thread(&HikCamera::capture_loop, this);
   utils::logger()->info("[HikCamera] 相机开始采集");
   return true;
