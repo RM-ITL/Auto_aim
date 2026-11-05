@@ -116,7 +116,9 @@ void Target::predict(double dt)
             0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0,
             0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0;
   
-  Q(10, 10) = 0.001;  // h高低差的过程噪声，允许缓慢的纠正
+  // h高低差的过程噪声，允许缓慢的纠正。按 dt 缩放：原每帧固定 0.001，120fps 下等价于 0.12 m²/s。
+  double q_h = 0.12;
+  Q(10, 10) = q_h * dt;
   // Q(8, 8) = 0.001;
   // Q(9, 9) = 0.01;
   // 防止夹角求和出现异常值
@@ -127,6 +129,15 @@ void Target::predict(double dt)
   };
 
   ekf_.predict(F, Q, f);
+
+  // P_h 上限：长期只看到同一类板时 h 不可观，P_h 会无界增长，首次看到侧板时 h 被整段残差拉飞。
+  // 按行列同比缩放（等价 S·P·S），保持 P 半正定。
+  double max_var_h = 0.01;  // σ_h = 0.1m
+  if (ekf_.P(10, 10) > max_var_h) {
+    double s = std::sqrt(max_var_h / ekf_.P(10, 10));
+    ekf_.P.row(10) *= s;
+    ekf_.P.col(10) *= s;
+  }
 }
 
 int Target::match_armor_id(const solver::Armor_pose & armor_pose) const
@@ -580,6 +591,7 @@ void Target::update_ypda(const solver::Armor_pose & armor_pose, int id)
        armor_pose.world_orientation.yaw;
 
   ekf_.update(z, H, R, h, z_subtract);
+  ekf_.x[10] = std::clamp(ekf_.x[10], -0.2, 0.2);  // h 高度差，与 uv 路径 clamp_state() 一致
 
   // 非线性转换函数得到预测的ypda
   Eigen::Vector4d z_pred = h(ekf_.x);
