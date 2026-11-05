@@ -24,10 +24,19 @@ public:
     int observed_id,
     double timestamp);
 
+  // 在新观测板上重新初始化位置/朝向，保留传入的速度、角速度和各维 NIS 历史（换板不清空健康统计）。
+  void reinit(
+    const solver::Armor_pose & armor_pose,
+    int observed_id,
+    const Eigen::Vector3d & armor_velocity,
+    double yaw_rate);
+
   void predict(double dt);
   void update(const solver::Armor_pose & armor_pose, int observed_id);
 
   Eigen::Vector4d xyza() const;
+  Eigen::Vector3d velocity() const;
+  Eigen::Vector4d last_nis() const;  // x/y/z/yaw 最近一次 NIS
   Eigen::VectorXd synthetic_vehicle_x(
     int armor_num,
     int observed_id,

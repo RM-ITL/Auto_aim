@@ -8,6 +8,30 @@
 
 namespace predict
 {
+namespace
+{
+constexpr double kMinArmorRadius = 0.05;  // diverged() 半径下界
+constexpr double kMaxArmorRadius = 0.5;   // diverged() 半径上界
+
+double clamp01(double value) { return std::max(0.0, std::min(1.0, value)); }
+
+double lerp_angle(double from, double to, double alpha)
+{
+  return utils::limit_rad(from + alpha * utils::limit_rad(to - from));
+}
+
+motion_model::ExtendedKalmanFilter make_vehicle_ekf(const Eigen::VectorXd & x0, const Eigen::MatrixXd & P0)
+{
+  // 防止夹角求和出现异常值
+  auto x_add = [](const Eigen::VectorXd & a, const Eigen::VectorXd & b) -> Eigen::VectorXd {
+    Eigen::VectorXd c = a + b;
+    c[6] = utils::limit_rad(c[6]);
+    return c;
+  };
+  return motion_model::ExtendedKalmanFilter(x0, P0, x_add);
+}
+}  // namespace
+
 Target::Target(
   const solver::Armor_pose & armor_pose,
   std::chrono::steady_clock::time_point t,
@@ -49,7 +73,20 @@ Target::Target(
     return c;
   };
 
-  ekf_ = motion_model::ExtendedKalmanFilter(x0, P0, x_add);
+  vehicle_ekf_ = motion_model::ExtendedKalmanFilter(x0, P0, x_add);
+  p0_diag_ = P0_dig;
+
+  nominal_r_ = radius;
+  nominal_l_ = 0.0;
+  nominal_h_ = 0.0;
+  frames_since_last_switch_ = model_switch_cooldown_frames;
+  last_main_seen_t_ = t;
+  last_side_seen_t_ = t;
+
+  // 单板模型与整车模型同时起步：整车模型激活期间它照常 predict/update（影子运行），切换时无需冷启动。
+  armor_model_.init(armor_pose, last_id, std::chrono::duration<double>(t.time_since_epoch()).count());
+  update_model_health();
+  refresh_output_cache();
 }
 
 Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
@@ -68,7 +105,12 @@ Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
     return c;
   };
 
-  ekf_ = motion_model::ExtendedKalmanFilter(x0, P0, x_add);  // 初始化滤波器（预测量、预测量协方差）
+  vehicle_ekf_ = motion_model::ExtendedKalmanFilter(x0, P0, x_add);  // 初始化滤波器（预测量、预测量协方差）
+  p0_diag_ = P0_dig;
+  nominal_r_ = radius;
+  nominal_h_ = h;
+  update_model_health();
+  refresh_output_cache();
 }
 
 void Target::predict(std::chrono::steady_clock::time_point t)
@@ -117,8 +159,7 @@ void Target::predict(double dt)
             0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0;
   
   // h高低差的过程噪声，允许缓慢的纠正。按 dt 缩放：原每帧固定 0.001，120fps 下等价于 0.12 m²/s。
-  double q_h = 0.12;
-  Q(10, 10) = q_h * dt;
+  Q(10, 10) = q_h * std::abs(dt);  // Planner 会传负 dt 反向预测，方差增量取绝对值
   // Q(8, 8) = 0.001;
   // Q(9, 9) = 0.01;
   // 防止夹角求和出现异常值
@@ -128,16 +169,21 @@ void Target::predict(double dt)
     return x_prior;
   };
 
-  ekf_.predict(F, Q, f);
+  if (vehicle_ekf_.x.size() == 11) vehicle_ekf_.predict(F, Q, f);
 
   // P_h 上限：长期只看到同一类板时 h 不可观，P_h 会无界增长，首次看到侧板时 h 被整段残差拉飞。
   // 按行列同比缩放（等价 S·P·S），保持 P 半正定。
-  double max_var_h = 0.01;  // σ_h = 0.1m
-  if (ekf_.P(10, 10) > max_var_h) {
-    double s = std::sqrt(max_var_h / ekf_.P(10, 10));
-    ekf_.P.row(10) *= s;
-    ekf_.P.col(10) *= s;
+  if (vehicle_ekf_.P.rows() == 11 && vehicle_ekf_.P(10, 10) > max_var_h) {
+    double s = std::sqrt(max_var_h / vehicle_ekf_.P(10, 10));
+    vehicle_ekf_.P.row(10) *= s;
+    vehicle_ekf_.P.col(10) *= s;
   }
+
+  armor_model_.predict(dt);  // 未初始化时内部直接返回
+
+  // 只有正向的跟踪预测推进切换计数；Planner/Aimer 在副本上做的超前/回退预测不计入。
+  if (dt > 0.0) frames_since_last_switch_++;
+  refresh_output_cache();
 }
 
 int Target::match_armor_id(const solver::Armor_pose & armor_pose) const
@@ -145,7 +191,7 @@ int Target::match_armor_id(const solver::Armor_pose & armor_pose) const
   // 纯关联：把观测匹配到某个装甲板槽位（按距离取最近 3 个，选 angle_error 最小者）。无副作用。
   int id = 0;
   auto min_error = 1e10;
-  const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
+  const std::vector<Eigen::Vector4d> xyza_list = vehicle_armor_xyza_list();
 
   std::vector<std::pair<Eigen::Vector4d, int>> xyza_i_list;
   for (int i = 0; i < armor_num_; i++) {
@@ -199,7 +245,7 @@ void Target::update_frame_bookkeeping(int primary_id)
   }
   // 进入条件：长时间无切换 且 角速度低（排除高速旋转恰好看同一面的情况）
   if (no_switch_count_ > single_plate_threshold &&
-      std::abs(ekf_.x[7]) < omega_threshold) {
+      std::abs(vehicle_ekf_.x[7]) < omega_threshold) {
     single_plate_mode = true;
   }
 }
@@ -226,19 +272,43 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
 {
   if (armor_poses.empty()) return;
 
+  armor_obs_valid_ = false;
+  adjacent_match_ = false;
+
+  if (active_model_ == TrackingModelType::SingleArmor) {
+    update_single(armor_poses);
+  } else {
+    update_vehicle(armor_poses);
+  }
+
+  // 融合计数每帧只走一次（predict 会在 Planner/Aimer 的副本上被多次调用，不能在那里递减）。
+  if (blend_remaining_frames_ > 0) blend_remaining_frames_--;
+
+  update_nominal_geometry();
+  update_model_health();
+  evaluate_model_switch();
+  refresh_output_cache();
+}
+
+int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
+{
   // uv 路径：§9-D 索引递推关联 + 逐块 update_uv（YPDA 路径完全不变，仅在 use_uv 且有重投影能力时进入）。
   if (use_uv_ && solver_ != nullptr) {
     int primary_id = 0;
     const std::vector<int> slots = uv_associate(armor_poses, primary_id);
+    mark_slots_seen(slots);
     update_frame_bookkeeping(primary_id);
+    int primary_idx = -1;
     for (std::size_t i = 0; i < armor_poses.size(); ++i) {
+      if (primary_idx < 0 && slots[i] == primary_id) primary_idx = static_cast<int>(i);
       if (armor_poses[i].detected_corners.size() >= 4) {
         update_uv(armor_poses[i], slots[i]);
       } else {
         update_ypda(armor_poses[i], slots[i]);
       }
     }
-    return;
+    if (primary_idx >= 0) feed_armor_model(armor_poses[primary_idx], primary_id);
+    return primary_idx;
   }
 
   // 1. 每个观测算候选槽位；按匹配误差升序做无冲突贪心分配（两观测不占同一槽位）。
@@ -249,7 +319,7 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
   };
   std::vector<Assoc> assocs;
   assocs.reserve(armor_poses.size());
-  const std::vector<Eigen::Vector4d> & xyza_list = armor_xyza_list();
+  const std::vector<Eigen::Vector4d> xyza_list = vehicle_armor_xyza_list();
 
   for (const auto & pose : armor_poses) {
     int id = match_armor_id(pose);
@@ -284,51 +354,163 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
     final_assocs.push_back(a);
   }
 
-  if (final_assocs.empty()) return;
+  if (final_assocs.empty()) return -1;
 
   // 2. primary id：优先选槽位 == last_id 的观测（视为未切换）；否则选误差最小者。
-  int primary_id = final_assocs.front().id;  // 已按 error 升序，front 即最小误差
+  const Assoc * primary = &final_assocs.front();  // 已按 error 升序，front 即最小误差
   for (const auto & a : final_assocs) {
-    if (a.id == last_id) { primary_id = a.id; break; }
+    if (a.id == last_id) { primary = &a; break; }
   }
 
   // 3. 每帧记账一次。
-  update_frame_bookkeeping(primary_id);
+  std::vector<int> slots;
+  for (const auto & a : final_assocs) slots.push_back(a.id);
+  mark_slots_seen(slots);
+  update_frame_bookkeeping(primary->id);
 
   // 4. 序贯 EKF：逐块更新，中间不 predict（predict 已在 tracker 中每帧调过一次）。
-  //    （到此处必为非 uv 路径；uv 路径已在函数开头 §9-D 关联后 return。）
   for (const auto & a : final_assocs) {
     update_ypda(*a.pose, a.id);
   }
 
-  // utils::logger()->info(
-  //   "[Target收敛] 更新:{} | l={:.4f} P_l={:.4f} | h={:.4f} P_h={:.4f} | ω={:.2f}rad/s | r={:.3f}",
-  //   update_count_,
-  //   ekf_.x[9], ekf_.P(9, 9),   // l 及其协方差
-  //   ekf_.x[10], ekf_.P(10, 10), // h 及其协方差
-  //   ekf_.x[7],                  // 角速度
-  //   ekf_.x[8]                   // 半径
-  // );
+  // 5. 单板模型影子更新：整车模型激活期间也用主观测板跟踪，切换时无需冷启动。
+  feed_armor_model(*primary->pose, primary->id);
+  return static_cast<int>(primary->pose - armor_poses.data());
+}
 
+void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
+{
+  // 单板模式：不再用（可能已发散的）四板几何做槽位匹配，改为与单板模型预测比较位置和朝向。
+  const Eigen::Vector4d prior = armor_model_.xyza();
+  const double slot_angle = 2.0 * CV_PI / std::max(1, armor_num_);
 
-  // // 每30帧输出一次h可观测性诊断 (约1秒一次)
-  // if (armor_num_ == 4 && update_count_ % 30 == 0) {
-  //   double obs = h_observability();
-  //   double w = omega();
-  //   double rate = id_switch_rate();
-  //   double h = ekf_.x[10];
-  //   double P_h = ekf_.P(10, 10);
+  int best = -1;
+  double best_cost = 1e18;
+  for (std::size_t i = 0; i < armor_poses.size(); ++i) {
+    const auto & pose = armor_poses[i];
+    const double dxy = (pose.world_position.head<2>() - prior.head<2>()).norm();
+    const double dyaw = std::abs(utils::limit_rad(pose.world_orientation.yaw - prior[3]));
+    if (dxy > single_assoc_max_xy || dyaw > single_assoc_max_yaw) continue;
+    const double cost = dxy / single_assoc_max_xy + dyaw / single_assoc_max_yaw;
+    if (cost < best_cost) { best_cost = cost; best = static_cast<int>(i); }
+  }
 
-  //   if (obs < 0.5) {
-  //     utils::logger()->warn(
-  //       "[Target] h可观测性低! ω={:.2f}rad/s, 可观测性={:.1f}%, ID切换率={:.1f}%, h={:.3f}m, P_h={:.3f}",
-  //       w, obs * 100, rate * 100, h, P_h);
-  //   } else {
-  //     utils::logger()->debug(
-  //       "[Target] h诊断: ω={:.2f}rad/s, 可观测性={:.1f}%, ID切换率={:.1f}%, h={:.3f}m, P_h={:.3f}",
-  //       w, obs * 100, rate * 100, h, P_h);
-  //   }
-  // }
+  // 其余观测按与参考板的朝向差换算成相邻槽位（槽位 i 的朝向 = base_yaw + i·2π/n）。
+  auto slot_offset = [&](const solver::Armor_pose & pose, double ref_yaw) {
+    return static_cast<int>(std::lround(utils::limit_rad(pose.world_orientation.yaw - ref_yaw) / slot_angle));
+  };
+  auto wrap_slot = [&](int s) { return ((s % armor_num_) + armor_num_) % armor_num_; };
+
+  if (best >= 0) {
+    single_reject_frames_ = 0;
+    const auto & main_pose = armor_poses[best];
+    std::vector<int> slots{last_id};
+    for (std::size_t i = 0; i < armor_poses.size(); ++i) {
+      if (static_cast<int>(i) == best) continue;
+      const int k = slot_offset(armor_poses[i], main_pose.world_orientation.yaw);
+      if (k != 0) slots.push_back(wrap_slot(last_id + k));
+    }
+    mark_slots_seen(slots);
+    update_frame_bookkeeping(last_id);
+    feed_armor_model(main_pose, last_id);
+    return;
+  }
+
+  // 门限内没有同一块板：取离预测最近的观测。朝向差约为 k·2π/n（k≠0）视为目标转到了相邻板。
+  // 朝向相近但位置跳出门限：刚丢过帧（temp_lost 期间单板模型按旧速度外推会漂出门限）
+  // 或连续多帧被拒，视为单板模型自身漂了，在该观测上重新初始化；否则当作单帧坏观测丢弃。
+  single_reject_frames_++;
+  int nearest = -1;
+  double nearest_dxy = 1e18;
+  for (std::size_t i = 0; i < armor_poses.size(); ++i) {
+    const double dxy = (armor_poses[i].world_position.head<2>() - prior.head<2>()).norm();
+    if (dxy < nearest_dxy) { nearest_dxy = dxy; nearest = static_cast<int>(i); }
+  }
+  if (nearest < 0) return;
+  const auto & pose = armor_poses[nearest];
+  const int k = slot_offset(pose, prior[3]);
+  if (k == 0) {
+    const bool missed_frames = armor_model_.stale_frames() > 1;  // 正常每帧 predict 一次后 stale=1
+    if (!missed_frames && single_reject_frames_ < model_switch_debounce_frames) return;
+    single_reject_frames_ = 0;
+    mark_slots_seen({last_id});
+    update_frame_bookkeeping(last_id);
+    armor_prior_xyza_ = prior;
+    armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
+    armor_obs_valid_ = true;
+    // 平移速度清零：漂移正是旧速度外推造成的；角速度保留（低速下接近 0）。
+    armor_model_.reinit(pose, last_id, Eigen::Vector3d::Zero(), armor_model_.yaw_rate());
+    utils::logger()->debug("[Target] SingleArmor 重新捕获 id={} dxy={:.3f}", last_id, nearest_dxy);
+    return;
+  }
+  single_reject_frames_ = 0;
+
+  const int new_slot = wrap_slot(last_id + k);
+  // 新板位置与缓存几何的预测吻合，说明几何仍可信，可以回到整车模型（evaluate_model_switch 处理）。
+  const TargetOutput synth = raw_output_for_model(TrackingModelType::SingleArmor);
+  if (new_slot < static_cast<int>(synth.armor_xyza.size())) {
+    const double jump = (synth.armor_xyza[new_slot].head<2>() - pose.world_position.head<2>()).norm();
+    adjacent_match_ = jump <= switch_max_xy_jump;
+  }
+
+  mark_slots_seen({new_slot});
+  update_frame_bookkeeping(new_slot);
+  armor_prior_xyza_ = prior;
+  armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
+  armor_obs_valid_ = true;
+  // 低速换板：沿用单板模型自己的平移速度与角速度，只把位置/朝向换到新板。
+  armor_model_.reinit(pose, new_slot, armor_model_.velocity(), armor_model_.yaw_rate());
+}
+
+void Target::feed_armor_model(const solver::Armor_pose & pose, int slot)
+{
+  armor_prior_xyza_ = armor_model_.initialized() ? armor_model_.xyza() : Eigen::Vector4d::Zero();
+  armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
+  armor_obs_valid_ = true;
+
+  if (!armor_model_.initialized()) {
+    armor_model_.init(pose, slot, pose.timestamp);
+    return;
+  }
+
+  // 主观测换了槽位，或单板模型陈旧（temp_lost 后恢复）：在观测位置重新初始化。
+  // 速度优先取健康整车模型在该槽位的板速度，否则沿用单板模型自己的估计。
+  if (slot != armor_model_.observed_id() ||
+      armor_model_.stale_frames() > inactive_resync_interval_frames) {
+    Eigen::Vector3d v = armor_model_.velocity();
+    double w = armor_model_.yaw_rate();
+    if (vehicle_ready()) {
+      const Eigen::VectorXd & x = vehicle_ekf_.x;
+      const bool use_l_h = armor_num_ == 4 && (slot == 1 || slot == 3);
+      const double r_id = use_l_h ? x[8] + x[9] : x[8];
+      const double yaw = utils::limit_rad(x[6] + slot * 2.0 * CV_PI / armor_num_);
+      w = x[7];
+      v << x[1] + r_id * std::sin(yaw) * w, x[3] - r_id * std::cos(yaw) * w, x[5];
+    }
+    armor_model_.reinit(pose, slot, v, w);
+    return;
+  }
+
+  armor_model_.update(pose, slot);
+}
+
+void Target::mark_slots_seen(const std::vector<int> & slots)
+{
+  bool main_seen = false, side_seen = false;
+  std::vector<int> distinct;
+  for (int s : slots) {
+    if (std::find(distinct.begin(), distinct.end(), s) == distinct.end()) distinct.push_back(s);
+    if (s % 2 == 0) main_seen = true; else side_seen = true;
+  }
+  if (main_seen) last_main_seen_t_ = t_;
+  if (side_seen) last_side_seen_t_ = t_;
+
+  single_obs_frames_ = distinct.size() == 1 ? single_obs_frames_ + 1 : 0;
+  if (active_model_ == TrackingModelType::SingleArmor) {
+    both_seen_frames_ = distinct.size() >= 2 ? both_seen_frames_ + 1 : 0;
+  } else {
+    both_seen_frames_ = 0;
+  }
 }
 
 void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
@@ -374,13 +556,13 @@ void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
       // 投影解析 × world→camera 旋转 × (θ 数值 + xyz/r/l/h 解析)；逐角点 2×11。
       const int idx[2] = {top_idx, bot_idx};
       for (int e = 0; e < 2; ++e) {
-        const Eigen::Vector3d cw = uv_armor_corner_world(ekf_.x, id, idx[e]);
+        const Eigen::Vector3d cw = uv_armor_corner_world(vehicle_ekf_.x, id, idx[e]);
         const Eigen::Matrix<double, 2, 3> Jpix = yopt->pixel_jacobian(cw);
         const Eigen::Matrix<double, 3, 11> Jcw = uv_corner_state_jacobian(id, idx[e]);
         H.block<2, 11>(e * 2, 0) = Jpix * Jcw;
       }
     } else {
-      const Eigen::VectorXd x0 = ekf_.x;
+      const Eigen::VectorXd x0 = vehicle_ekf_.x;
       for (int d : kGeoDims) {
         Eigen::VectorXd xp = x0, xm = x0;
         xp[d] += kEps;
@@ -395,13 +577,13 @@ void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
     // 观测级卡方门（robust）：mis-association / 坏帧会喷出巨大 innovation。若该次 NIS 超阈值，
     //   丢弃此灯条 update，避免污染滤波并触发整目标重置（补足 §9-D 关联未上线前的鲁棒性）。
     {
-      const Eigen::VectorXd innov = z - h(ekf_.x);
-      const Eigen::MatrixXd S = H * ekf_.P * H.transpose() + R;
+      const Eigen::VectorXd innov = z - h(vehicle_ekf_.x);
+      const Eigen::MatrixXd S = H * vehicle_ekf_.P * H.transpose() + R;
       const double nis = innov.transpose() * S.inverse() * innov;
       if (!std::isfinite(nis) || nis > uv_nis_reject_) return;
     }
 
-    ekf_.update(z, H, R, h);  // 默认 z_subtract 直减（像素无需角度环绕）
+    vehicle_ekf_.update(z, H, R, h);  // 默认 z_subtract 直减（像素无需角度环绕）
     clamp_state();            // 每根 update 后 clamp，并刷新下一根的线性化点
   };
 
@@ -412,11 +594,11 @@ void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
 void Target::clamp_state()
 {
   // §9-F 状态 clamp：防半径穿负 / 速度爆炸。仅在 uv 路径调用，不影响 YPDA 行为。
-  ekf_.x[8] = std::clamp(ekf_.x[8], radius_min_, radius_max_);                          // r 前板半径
-  ekf_.x[9] = std::clamp(ekf_.x[9], radius_min_ - ekf_.x[8], radius_max_ - ekf_.x[8]);  // l：保证 r+l∈[min,max]
-  ekf_.x[10] = std::clamp(ekf_.x[10], -0.2, 0.2);                                       // h 高度差
-  ekf_.x[1] = std::clamp(ekf_.x[1], -10.0, 10.0);                                       // vx
-  ekf_.x[3] = std::clamp(ekf_.x[3], -10.0, 10.0);                                       // vy
+  vehicle_ekf_.x[8] = std::clamp(vehicle_ekf_.x[8], radius_min_, radius_max_);                          // r 前板半径
+  vehicle_ekf_.x[9] = std::clamp(vehicle_ekf_.x[9], radius_min_ - vehicle_ekf_.x[8], radius_max_ - vehicle_ekf_.x[8]);  // l：保证 r+l∈[min,max]
+  vehicle_ekf_.x[10] = std::clamp(vehicle_ekf_.x[10], -0.2, 0.2);                                       // h 高度差
+  vehicle_ekf_.x[1] = std::clamp(vehicle_ekf_.x[1], -10.0, 10.0);                                       // vx
+  vehicle_ekf_.x[3] = std::clamp(vehicle_ekf_.x[3], -10.0, 10.0);                                       // vy
 }
 
 bool Target::uv_slot_faces_camera(int id) const
@@ -424,8 +606,8 @@ bool Target::uv_slot_faces_camera(int id) const
   // §9-B：槽位 id 的装甲板外法向与「装甲板→相机」视线夹角 < 门限则朝相机（喂），否则背向（跳）。
   if (solver_ == nullptr) return true;
   solver::CoordConverter * cc = solver_->getCoordConverter();
-  const Eigen::Vector3d p = h_armor_xyz(ekf_.x, id);
-  const double yaw = utils::limit_rad(ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
+  const Eigen::Vector3d p = h_armor_xyz(vehicle_ekf_.x, id);
+  const double yaw = utils::limit_rad(vehicle_ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
   const double pitch =
     (name == armor_auto_aim::ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
   const Eigen::Matrix3d R = utils::rotation_matrix_zyx(yaw, pitch, 0.0);
@@ -453,13 +635,13 @@ Eigen::Matrix<double, 3, 11> Target::uv_corner_state_jacobian(int id, int k) con
 {
   // ∂世界角点/∂状态 (3×11)：θ 数值中心差分；xyz/r/l/h 解析（复用 h_jacobian 的几何导数）。
   Eigen::Matrix<double, 3, 11> J = Eigen::Matrix<double, 3, 11>::Zero();
-  const double angle = utils::limit_rad(ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
+  const double angle = utils::limit_rad(vehicle_ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
   const bool use_l_h = (armor_num_ == 4) && (id == 1 || id == 3);
   J(0, 0) = 1.0;  J(1, 2) = 1.0;  J(2, 4) = 1.0;                     // 中心平移
   J(0, 8) = -std::cos(angle);  J(1, 8) = -std::sin(angle);          // r
   if (use_l_h) { J(0, 9) = -std::cos(angle);  J(1, 9) = -std::sin(angle);  J(2, 10) = 1.0; }  // l,h
   constexpr double eps = 1e-4;                                       // θ 数值差分（含中心+板旋转）
-  Eigen::VectorXd xp = ekf_.x, xm = ekf_.x;
+  Eigen::VectorXd xp = vehicle_ekf_.x, xm = vehicle_ekf_.x;
   xp[6] = utils::limit_rad(xp[6] + eps);
   xm[6] = utils::limit_rad(xm[6] - eps);
   J.col(6) = (uv_armor_corner_world(xp, id, k) - uv_armor_corner_world(xm, id, k)) / (2.0 * eps);
@@ -471,8 +653,8 @@ double Target::uv_reproj_error(const solver::Armor_pose & pose, int id) const
   // 槽位 id 预测四角点 vs 观测检测角点的平均像素误差（§9-D 锚点/兜底度量）。
   solver::YawOptimizer * yopt = solver_ ? solver_->getYawOptimizer() : nullptr;
   if (yopt == nullptr || pose.detected_corners.size() < 4) return 1e18;
-  const Eigen::Vector3d c = h_armor_xyz(ekf_.x, id);
-  const double yaw = utils::limit_rad(ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
+  const Eigen::Vector3d c = h_armor_xyz(vehicle_ekf_.x, id);
+  const double yaw = utils::limit_rad(vehicle_ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
   const auto pts = yopt->reproject_armor_out(c, yaw, pose.type, pose.id);
   if (pts.size() < 4) return 1e18;
   double e = 0.0;
@@ -489,11 +671,11 @@ void Target::disambiguate_pi()
   // §9-E：初始观测板(slot0)应朝相机。若模型判其背向，说明初始 yaw 选反 π —— 翻转 yaw 并镜像中心。
   if (solver_ == nullptr) return;
   if (uv_slot_faces_camera(0)) return;
-  const double yaw = ekf_.x[6];
-  const double r = ekf_.x[8];
-  ekf_.x[0] -= 2.0 * r * std::cos(yaw);  // slot0 armor 位置不变，中心镜像到另一侧
-  ekf_.x[2] -= 2.0 * r * std::sin(yaw);
-  ekf_.x[6] = utils::limit_rad(yaw + CV_PI);
+  const double yaw = vehicle_ekf_.x[6];
+  const double r = vehicle_ekf_.x[8];
+  vehicle_ekf_.x[0] -= 2.0 * r * std::cos(yaw);  // slot0 armor 位置不变，中心镜像到另一侧
+  vehicle_ekf_.x[2] -= 2.0 * r * std::sin(yaw);
+  vehicle_ekf_.x[6] = utils::limit_rad(yaw + CV_PI);
 }
 
 std::vector<int> Target::uv_associate(
@@ -550,7 +732,7 @@ std::vector<int> Target::uv_associate(
 void Target::update_ypda(const solver::Armor_pose & armor_pose, int id)
 {
   // 观测jacobi
-  Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
+  Eigen::MatrixXd H = h_jacobian(vehicle_ekf_.x, id);
   
   auto center_yaw = std::atan2(armor_pose.world_position[1], armor_pose.world_position[0]);
   auto delta_angle = utils::limit_rad(armor_pose.world_orientation.yaw - center_yaw);
@@ -590,15 +772,15 @@ void Target::update_ypda(const solver::Armor_pose & armor_pose, int id)
        armor_pose.world_spherical.distance,
        armor_pose.world_orientation.yaw;
 
-  ekf_.update(z, H, R, h, z_subtract);
-  ekf_.x[10] = std::clamp(ekf_.x[10], -0.2, 0.2);  // h 高度差，与 uv 路径 clamp_state() 一致
+  vehicle_ekf_.update(z, H, R, h, z_subtract);
+  vehicle_ekf_.x[10] = std::clamp(vehicle_ekf_.x[10], -0.2, 0.2);  // h 高度差，与 uv 路径 clamp_state() 一致
 
   // 非线性转换函数得到预测的ypda
-  Eigen::Vector4d z_pred = h(ekf_.x);
+  Eigen::Vector4d z_pred = h(vehicle_ekf_.x);
   Eigen::Vector4d innovation = z_subtract(z, z_pred);
   
   // // 计算新息协方差 S = H * P * H^T + R
-  // Eigen::MatrixXd S = H * ekf_.P * H.transpose() + R;
+  // Eigen::MatrixXd S = H * vehicle_ekf_.P * H.transpose() + R;
   
   // // 计算NIS值（归一化新息平方）
   // double nis = innovation.transpose() * S.inverse() * innovation;
@@ -635,40 +817,139 @@ void Target::update_ypda(const solver::Armor_pose & armor_pose, int id)
   // }
 }
 
-Eigen::VectorXd Target::ekf_x() const { return ekf_.x; }
+Eigen::VectorXd Target::ekf_x() const
+{
+  return output_.x11.size() == 11 ? output_.x11 : vehicle_ekf_.x;
+}
 
-const motion_model::ExtendedKalmanFilter & Target::ekf() const { return ekf_; }
+const motion_model::ExtendedKalmanFilter & Target::ekf() const { return vehicle_ekf_; }
 
 std::vector<Eigen::Vector4d> Target::armor_xyza_list() const
 {
+  if (static_cast<int>(output_.armor_xyza.size()) == armor_num_) return output_.armor_xyza;
+  return vehicle_armor_xyza_list();
+}
+
+std::vector<Eigen::Vector4d> Target::vehicle_armor_xyza_list() const
+{
   std::vector<Eigen::Vector4d> _armor_xyza_list;
+  if (armor_num_ <= 0 || vehicle_ekf_.x.size() < 11) return _armor_xyza_list;
 
   for (int i = 0; i < armor_num_; i++) {
-    auto angle = utils::limit_rad(ekf_.x[6] + i * 2 * CV_PI / armor_num_);
-    Eigen::Vector3d xyz = h_armor_xyz(ekf_.x, i);
+    auto angle = utils::limit_rad(vehicle_ekf_.x[6] + i * 2 * CV_PI / armor_num_);
+    Eigen::Vector3d xyz = h_armor_xyz(vehicle_ekf_.x, i);
     _armor_xyza_list.push_back(Eigen::Vector4d(xyz[0], xyz[1], xyz[2], angle));
   }
   return _armor_xyza_list;
 }
 
-bool Target::diverged() const
+TrackingModelType Target::active_model() const { return active_model_; }
+
+double Target::active_model_confidence() const
 {
+  return active_model_ == TrackingModelType::SingleArmor ? armor_health_.confidence :
+                                                           vehicle_health_.confidence;
+}
+
+double Target::active_nis_failure_rate() const
+{
+  return active_model_ == TrackingModelType::SingleArmor ? armor_health_.recent_nis_failure_rate :
+                                                           vehicle_health_.recent_nis_failure_rate;
+}
+
+bool Target::active_model_healthy() const
+{
+  return active_model_ == TrackingModelType::SingleArmor ? armor_health_.healthy :
+                                                           vehicle_health_.healthy;
+}
+
+void Target::force_single_armor_model_debug()
+{
+  single_plate_mode = true;
+  if (!armor_model_.initialized()) return;
+  if (active_model_ != TrackingModelType::SingleArmor) {
+    switch_active_model(TrackingModelType::SingleArmor, "single_plate_debug", false);
+    single_plate_mode = true;
+    refresh_output_cache();
+  }
+}
+
+TargetDiag Target::diag() const
+{
+  TargetDiag d;
+  d.active_model = active_model_;
+  d.last_id = last_id;
+  d.model_switch_count = model_switch_count_;
+  d.last_switch_reason = last_switch_reason_;
+  d.armor_initialized = armor_health_.initialized;
+  d.armor_healthy = armor_health_.healthy;
+  d.armor_confidence = armor_health_.confidence;
+  d.armor_nis_fail_rate = armor_health_.recent_nis_failure_rate;
+  d.armor_yaw_rate = armor_model_.yaw_rate();
+  d.armor_xyza = armor_model_.xyza();
+  d.armor_prior_xyza = armor_prior_xyza_;
+  d.armor_obs_xyza = armor_obs_xyza_;
+  d.armor_last_nis = armor_model_.last_nis();
+  d.armor_obs_valid = armor_obs_valid_;
+  if (vehicle_ekf_.x.size() == 11) {
+    d.r = vehicle_ekf_.x[8];
+    d.l = vehicle_ekf_.x[9];
+    d.h = vehicle_ekf_.x[10];
+    d.P_h = vehicle_ekf_.P(10, 10);
+  }
+  d.vehicle_nis_fail_rate = vehicle_health_.recent_nis_failure_rate;
+  d.time_since_other_class = time_since_other_class();
+  return d;
+}
+
+bool Target::vehicle_geometry_diverged() const
+{
+  if (vehicle_ekf_.x.size() < 11 || !vehicle_ekf_.x.allFinite()) return true;
+
   // 获取当前状态的关键参数
-  double r = ekf_.x[8];           // 半径
-  double l = ekf_.x[9];           // 长短轴差
+  double r = vehicle_ekf_.x[8];           // 半径
+  double l = vehicle_ekf_.x[9];           // 长短轴差
   double r_plus_l = r + l;        // 长轴半径
 
   // 发散判定逻辑（与参考程序一致）
-  auto r_ok = r > 0.05 && r < 0.5;
-  auto l_ok = r_plus_l > 0.05 && r_plus_l < 0.5;
+  auto r_ok = r > kMinArmorRadius && r < kMaxArmorRadius;
+  auto l_ok = r_plus_l > kMinArmorRadius && r_plus_l < kMaxArmorRadius;
+  return !(r_ok && l_ok);
+}
 
-  if (r_ok && l_ok) return false;
+bool Target::vehicle_geometry_near_bound() const
+{
+  if (vehicle_ekf_.x.size() < 11) return true;
+  const double lo = kMinArmorRadius + radius_margin;
+  const double hi = kMaxArmorRadius - radius_margin;
+  const double r = vehicle_ekf_.x[8];
+  const double r_plus_l = r + vehicle_ekf_.x[9];
+  return r < lo || r > hi || r_plus_l < lo || r_plus_l > hi;
+}
 
-  utils::logger()->debug("[Target] 发散检测: r={:.3f}, l={:.3f}", r, l);
+bool Target::diverged() const
+{
+  if (active_model_ == TrackingModelType::SingleArmor) {
+    if (armor_ready()) return false;
+    utils::logger()->debug(
+      "[Target] 单装甲板模型失效: confidence={:.3f}, nis_fail_rate={:.3f}, stale={}",
+      armor_health_.confidence, armor_health_.recent_nis_failure_rate, armor_health_.stale_frames);
+    return true;
+  }
+
+  if (!vehicle_geometry_diverged()) return false;
+  utils::logger()->debug("[Target] 发散检测: r={:.3f}, l={:.3f}", vehicle_ekf_.x[8], vehicle_ekf_.x[9]);
   return true;
 }
+
 bool Target::convergened()
 {
+  if (active_model_ == TrackingModelType::SingleArmor) {
+    is_converged_ = update_count_ > 3 && armor_health_.healthy &&
+                    armor_health_.confidence >= armor_model_min_confidence;
+    return is_converged_;
+  }
+
   if (update_count_ > 3 && !this->diverged()) {
     is_converged_ = true;
   }
@@ -676,12 +957,308 @@ bool Target::convergened()
   return is_converged_;
 }
 
+double Target::ekf_nis_failure_rate(const motion_model::ExtendedKalmanFilter & ekf)
+{
+  if (ekf.window_size == 0) return 1.0;
+  const int failures =
+    std::accumulate(ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+  // 分母用 window_size，与 Tracker 原复位判据 failures >= 0.4·window_size 一致（62a45ad）。
+  return static_cast<double>(failures) / static_cast<double>(ekf.window_size);
+}
+
+const char * Target::model_name(TrackingModelType model)
+{
+  return model == TrackingModelType::SingleArmor ? "SingleArmor" : "Vehicle11D";
+}
+
+double Target::model_omega(TrackingModelType model) const
+{
+  if (model == TrackingModelType::SingleArmor) return armor_model_.yaw_rate();
+  return vehicle_ekf_.x.size() > 7 ? vehicle_ekf_.x[7] : 0.0;
+}
+
+bool Target::cooldown_ready() const
+{
+  return frames_since_last_switch_ >= model_switch_cooldown_frames;
+}
+
+double Target::time_since_other_class() const
+{
+  return std::max(utils::delta_time(t_, last_main_seen_t_), utils::delta_time(t_, last_side_seen_t_));
+}
+
+bool Target::vehicle_ready() const
+{
+  return vehicle_health_.initialized && vehicle_health_.healthy &&
+         vehicle_health_.confidence >= vehicle_model_min_confidence &&
+         vehicle_health_.recent_nis_failure_rate <= vehicle_nis_fail_rate_threshold;
+}
+
+bool Target::armor_ready() const
+{
+  return armor_health_.initialized && armor_health_.healthy &&
+         armor_health_.confidence >= armor_model_min_confidence &&
+         armor_health_.recent_nis_failure_rate <= armor_nis_fail_rate_threshold &&
+         armor_health_.stale_frames <= inactive_max_stale_frames;
+}
+
+TargetOutput Target::raw_output_for_model(TrackingModelType model) const
+{
+  TargetOutput out;
+
+  if (model == TrackingModelType::SingleArmor && armor_model_.initialized() && armor_num_ > 0) {
+    out.x11 = armor_model_.synthetic_vehicle_x(armor_num_, last_id, nominal_r_, nominal_l_, nominal_h_);
+    for (int i = 0; i < armor_num_; i++) {
+      const auto angle = utils::limit_rad(out.x11[6] + i * 2 * CV_PI / armor_num_);
+      const Eigen::Vector3d xyz = h_armor_xyz(out.x11, i);
+      out.armor_xyza.push_back(Eigen::Vector4d(xyz[0], xyz[1], xyz[2], angle));
+    }
+    // 当前观测板直接取单板滤波结果；其余槽位由缓存几何推导，仅供可视化（single_plate_mode 下不会被选中）。
+    if (last_id >= 0 && last_id < armor_num_) out.armor_xyza[last_id] = armor_model_.xyza();
+    return out;
+  }
+
+  out.x11 = vehicle_ekf_.x;
+  out.armor_xyza = vehicle_armor_xyza_list();
+  return out;
+}
+
+TargetOutput Target::blend_outputs(
+  const TargetOutput & from, const TargetOutput & to, double alpha) const
+{
+  if (from.x11.size() != 11 || to.x11.size() != 11 ||
+      from.armor_xyza.size() != to.armor_xyza.size()) {
+    return to;
+  }
+
+  TargetOutput out;
+  out.x11 = from.x11 + alpha * (to.x11 - from.x11);
+  out.x11[6] = lerp_angle(from.x11[6], to.x11[6], alpha);
+
+  out.armor_xyza.reserve(to.armor_xyza.size());
+  for (std::size_t i = 0; i < to.armor_xyza.size(); i++) {
+    Eigen::Vector4d xyza = from.armor_xyza[i] + alpha * (to.armor_xyza[i] - from.armor_xyza[i]);
+    xyza[3] = lerp_angle(from.armor_xyza[i][3], to.armor_xyza[i][3], alpha);
+    out.armor_xyza.push_back(xyza);
+  }
+  return out;
+}
+
+bool Target::switch_jump_ok(TrackingModelType from_model, TrackingModelType to_model) const
+{
+  const auto from = raw_output_for_model(from_model);
+  const auto to = raw_output_for_model(to_model);
+  if (last_id < 0 || last_id >= static_cast<int>(from.armor_xyza.size()) ||
+      last_id >= static_cast<int>(to.armor_xyza.size())) {
+    return false;
+  }
+
+  const double xy_jump = (from.armor_xyza[last_id].head<2>() - to.armor_xyza[last_id].head<2>()).norm();
+  const double yaw_jump = std::abs(utils::limit_rad(from.armor_xyza[last_id][3] - to.armor_xyza[last_id][3]));
+  return xy_jump <= switch_max_xy_jump && yaw_jump <= switch_max_yaw_jump;
+}
+
+void Target::resync_vehicle_model_from_armor()
+{
+  if (!armor_model_.initialized()) return;
+
+  Eigen::VectorXd x0 =
+    armor_model_.synthetic_vehicle_x(armor_num_, last_id, nominal_r_, nominal_l_, nominal_h_);
+  if (x0.size() != 11 || !x0.allFinite()) return;
+
+  // 位置/朝向来自单板滤波，给中等协方差；r/l/h 恢复构造时的 P0，让几何在整车观测下重新收敛。
+  Eigen::VectorXd P0_dig(11);
+  P0_dig << 0.05, 16.0, 0.05, 16.0, 0.05, 16.0, 0.2, 25.0, 1.0, 1.0, 1.0;
+  if (p0_diag_.size() == 11) P0_dig.tail<3>() = p0_diag_.tail<3>();
+  vehicle_ekf_ = make_vehicle_ekf(x0, P0_dig.asDiagonal());
+
+  utils::logger()->debug("[Target] resync Vehicle11D from SingleArmor, id={}", last_id);
+}
+
+void Target::switch_active_model(TrackingModelType next_model, const std::string & reason, bool blend)
+{
+  if (active_model_ == next_model) return;
+
+  const auto from_model = active_model_;
+  const bool jump_ok = switch_jump_ok(from_model, next_model);
+
+  // 融合期间每帧按当前状态重新计算两模型输出再插值（不存快照），
+  // 这样 Planner/Aimer 在副本上超前预测时，融合结果也跟着预测走。
+  if (blend && jump_ok && switch_blend_frames > 0) {
+    blend_from_model_ = from_model;
+    blend_total_frames_ = switch_blend_frames;
+    blend_remaining_frames_ = switch_blend_frames;
+  } else {
+    blend_total_frames_ = 0;
+    blend_remaining_frames_ = 0;
+  }
+
+  active_model_ = next_model;
+  frames_since_last_switch_ = 0;
+  low_omega_frames_ = 0;
+  high_omega_frames_ = 0;
+  both_seen_frames_ = 0;
+  single_reject_frames_ = 0;
+  model_switch_count_++;
+  last_switch_reason_ = reason;
+  single_plate_mode = active_model_ == TrackingModelType::SingleArmor;
+
+  const double r = vehicle_ekf_.x.size() == 11 ? vehicle_ekf_.x[8] : 0.0;
+  const double l = vehicle_ekf_.x.size() == 11 ? vehicle_ekf_.x[9] : 0.0;
+  const double h = vehicle_ekf_.x.size() == 11 ? vehicle_ekf_.x[10] : 0.0;
+  const double P_h = vehicle_ekf_.P.rows() == 11 ? vehicle_ekf_.P(10, 10) : 0.0;
+  const auto msg = fmt::format(
+    "[Target] {} -> {} reason={} r={:.3f} l={:.3f} h={:.3f} P_h={:.4f} t_other={:.2f}s "
+    "omega_armor={:.2f} omega_vehicle={:.2f} vehicle_nis={:.2f} armor_conf={:.2f} id={} blend={}",
+    model_name(from_model), model_name(next_model), reason, r, l, h, P_h, time_since_other_class(),
+    model_omega(TrackingModelType::SingleArmor), model_omega(TrackingModelType::Vehicle11D),
+    vehicle_health_.recent_nis_failure_rate, armor_health_.confidence, last_id,
+    blend_total_frames_ > 0);
+  if (jump_ok) {
+    utils::logger()->info(msg);
+  } else {
+    utils::logger()->warn("{} (输出跳变超过 switch_max_xy_jump/switch_max_yaw_jump)", msg);
+  }
+}
+
+void Target::update_nominal_geometry()
+{
+  // 只在整车模型权威时记录：单板模式下整车模型只预测不更新，其几何不再可信。
+  if (active_model_ != TrackingModelType::Vehicle11D) return;
+  if (vehicle_ekf_.x.size() != 11 || !vehicle_ekf_.x.allFinite()) return;
+  if (vehicle_geometry_near_bound()) return;
+
+  const double r = vehicle_ekf_.x[8];
+  const double l = vehicle_ekf_.x[9];
+  const double h = vehicle_ekf_.x[10];
+
+  if (vehicle_ekf_.P(8, 8) < geom_var_threshold) nominal_r_ = r;
+  if (armor_num_ == 4 && vehicle_ekf_.P(9, 9) < geom_var_threshold) nominal_l_ = l;
+  // h 只在真正被侧板观测压低过方差后才记为可靠（P_h 上限为 max_var_h）。
+  if (armor_num_ == 4 && vehicle_ekf_.P(10, 10) < 0.5 * max_var_h) nominal_h_ = h;
+}
+
+void Target::update_model_health()
+{
+  const bool vehicle_initialized = vehicle_ekf_.x.size() == 11 && vehicle_ekf_.P.rows() == 11 &&
+                                   vehicle_ekf_.x.allFinite() && vehicle_ekf_.P.allFinite();
+
+  vehicle_health_.initialized = vehicle_initialized;
+  vehicle_health_.recent_nis_failure_rate = vehicle_initialized ? ekf_nis_failure_rate(vehicle_ekf_) : 1.0;
+  vehicle_health_.stale_frames = 0;
+  if (vehicle_initialized) {
+    const double geometry_covariance = vehicle_ekf_.P(8, 8) + vehicle_ekf_.P(9, 9) + vehicle_ekf_.P(10, 10);
+    const double covariance_penalty = std::min(0.3, geometry_covariance / 10.0);
+    vehicle_health_.healthy = !vehicle_geometry_diverged() && vehicle_health_.recent_nis_failure_rate < 0.8;
+    vehicle_health_.confidence =
+      clamp01(1.0 - clamp01(vehicle_health_.recent_nis_failure_rate) * 0.5 - covariance_penalty);
+  } else {
+    vehicle_health_.healthy = false;
+    vehicle_health_.confidence = 0.0;
+  }
+
+  armor_health_.initialized = armor_model_.initialized();
+  armor_health_.healthy = armor_model_.healthy();
+  armor_health_.confidence = armor_model_.confidence();
+  armor_health_.recent_nis_failure_rate = armor_model_.recent_nis_failure_rate();
+  armor_health_.stale_frames = armor_model_.stale_frames();
+}
+
+void Target::evaluate_model_switch()
+{
+  if (!dual_model_enabled) {
+    // 关闭双模型：整车模型始终权威，保留原 single_plate_mode 旧逻辑（单板模型仅影子运行）。
+    if (active_model_ != TrackingModelType::Vehicle11D) {
+      resync_vehicle_model_from_armor();
+      switch_active_model(TrackingModelType::Vehicle11D, "dual_model_disabled", false);
+    }
+    return;
+  }
+
+  // 转速判据统一用单板模型的 yaw 角速度：不依赖可能已经发散的整车几何。
+  const double omega = std::abs(model_omega(TrackingModelType::SingleArmor));
+  if (omega < model_switch_low_omega) {
+    low_omega_frames_++;
+    high_omega_frames_ = 0;
+  } else if (omega > model_switch_high_omega) {
+    high_omega_frames_++;
+    low_omega_frames_ = 0;
+  } else {
+    low_omega_frames_ = 0;
+    high_omega_frames_ = 0;
+  }
+
+  if (active_model_ == TrackingModelType::Vehicle11D) {
+    std::string reason;
+    bool urgent = false;
+    bool no_blend = false;
+    if (vehicle_geometry_diverged()) {
+      reason = "vehicle_diverged";
+      urgent = true;
+      no_blend = true;
+    } else if (vehicle_geometry_near_bound()) {
+      // 贴边：不做融合（旧输出已不可信），但仍受冷却约束——刚从单板切回时 r/l 协方差被放大，
+      // 前几帧几何会大幅摆动，若立即再降级会在两模型间来回切。
+      reason = "geom_near_bound";
+      no_blend = true;
+    } else if (vehicle_health_.recent_nis_failure_rate > vehicle_nis_warn_rate) {
+      reason = "vehicle_nis_high";
+    } else if (
+      armor_num_ == 4 && time_since_other_class() > unobs_timeout && omega < model_switch_high_omega) {
+      // 高速旋转时一个四分之一圈内两类板都会出现，h 只是暂时未观测，不降级。
+      reason = "h_unobservable";
+    } else if (
+      no_switch_count_ > single_plate_threshold && low_omega_frames_ >= model_switch_debounce_frames) {
+      reason = "low_omega";
+    }
+
+    // 紧急降级（几何已发散）不等冷却：否则 Tracker 会因 diverged() 直接 lost。
+    if (!reason.empty() && armor_ready() && (urgent || cooldown_ready())) {
+      switch_active_model(TrackingModelType::SingleArmor, reason, !no_blend);
+    }
+  } else {
+    std::string reason;
+    if (both_seen_frames_ >= model_switch_debounce_frames) {
+      reason = "both_seen";  // 同帧看到相邻两块板：r+l、h 直接可观
+    } else if (adjacent_match_) {
+      reason = "adjacent_match";  // 换到相邻板且与缓存几何吻合
+    } else if (high_omega_frames_ >= model_switch_debounce_frames) {
+      reason = "high_omega";
+    }
+
+    if (!reason.empty() && cooldown_ready()) {
+      // 单板期间整车模型只预测未更新，切回前用单板状态 + 缓存几何重新初始化。
+      resync_vehicle_model_from_armor();
+      update_model_health();
+      switch_active_model(TrackingModelType::Vehicle11D, reason, true);
+    }
+  }
+
+  single_plate_mode = active_model_ == TrackingModelType::SingleArmor;
+}
+
+void Target::refresh_output_cache()
+{
+  TargetOutput raw = raw_output_for_model(active_model_);
+  if (raw.x11.size() != 11 || static_cast<int>(raw.armor_xyza.size()) != armor_num_) {
+    raw = raw_output_for_model(TrackingModelType::Vehicle11D);
+  }
+
+  if (blend_remaining_frames_ > 0 && blend_total_frames_ > 0) {
+    const double alpha =
+      1.0 - static_cast<double>(blend_remaining_frames_) / static_cast<double>(blend_total_frames_);
+    output_ = blend_outputs(raw_output_for_model(blend_from_model_), raw, alpha);
+    return;
+  }
+
+  output_ = raw;
+}
 
 // 置信度检查
 bool Target::is_parameter_reliable(int param_idx, double threshold) const 
 {
   // 检查协方差矩阵对应位置的不确定度
-  return ekf_.P(param_idx, param_idx) < threshold;
+  return vehicle_ekf_.P(param_idx, param_idx) < threshold;
 }
 
 
@@ -757,7 +1334,7 @@ Eigen::MatrixXd Target::h_jacobian(const Eigen::VectorXd & x, int id) const
 
 // // 角速度绝对值
 // double Target::omega() const {
-//   return std::abs(ekf_.x[7]);
+//   return std::abs(vehicle_ekf_.x[7]);
 // }
 
 // // h可观测性评分 (基于角速度，转速越高可观测性越好)

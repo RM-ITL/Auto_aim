@@ -73,6 +73,33 @@ void SingleArmorModel::init_from_vehicle(
     timestamp);
 }
 
+void SingleArmorModel::reinit(
+  const solver::Armor_pose & armor_pose,
+  int observed_id,
+  const Eigen::Vector3d & armor_velocity,
+  double yaw_rate)
+{
+  const auto nis_x = x_filter_.recent_nis_failures;
+  const auto nis_y = y_filter_.recent_nis_failures;
+  const auto nis_z = z_filter_.recent_nis_failures;
+  const auto nis_yaw = yaw_filter_.recent_nis_failures;
+  const bool keep_history = initialized_;
+
+  Eigen::Vector4d xyza;
+  xyza << armor_pose.world_position.x(),
+          armor_pose.world_position.y(),
+          armor_pose.world_position.z(),
+          utils::limit_rad(armor_pose.world_orientation.yaw);
+  init_from_xyza(xyza, armor_velocity, yaw_rate, observed_id, armor_pose.timestamp);
+
+  if (keep_history) {
+    x_filter_.recent_nis_failures = nis_x;
+    y_filter_.recent_nis_failures = nis_y;
+    z_filter_.recent_nis_failures = nis_z;
+    yaw_filter_.recent_nis_failures = nis_yaw;
+  }
+}
+
 void SingleArmorModel::predict(double dt)
 {
   if (!initialized_) {
@@ -115,6 +142,20 @@ Eigen::Vector4d SingleArmorModel::xyza() const
     y_filter_.x[0],
     z_filter_.x[0],
     utils::limit_rad(yaw_filter_.x[0]));
+}
+
+Eigen::Vector3d SingleArmorModel::velocity() const
+{
+  if (!initialized_) {
+    return Eigen::Vector3d::Zero();
+  }
+  return Eigen::Vector3d(x_filter_.x[1], y_filter_.x[1], z_filter_.x[1]);
+}
+
+Eigen::Vector4d SingleArmorModel::last_nis() const
+{
+  return Eigen::Vector4d(
+    x_filter_.last_nis, y_filter_.last_nis, z_filter_.last_nis, yaw_filter_.last_nis);
 }
 
 Eigen::VectorXd SingleArmorModel::synthetic_vehicle_x(

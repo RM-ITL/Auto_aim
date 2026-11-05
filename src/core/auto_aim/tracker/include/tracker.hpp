@@ -69,6 +69,10 @@ private:
   // 每帧把 uv 观测上下文注入普通 Target（重投影能力 + 开关/噪声/clamp 参数）。
   void inject_uv_context();
 
+  // 双模型 / 单板切换参数，构造新 Target 时整体注入。
+  app_config::TrackerConfig config_;
+  void apply_target_config(predict::Target & target) const;
+
   // 状态管理
   std::string state_;
   std::string pre_state_;

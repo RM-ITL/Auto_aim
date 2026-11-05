@@ -31,15 +31,16 @@ void ScalarCVKalmanFilter::predict(double dt, double accel_variance)
     return;
   }
 
-  const double safe_dt = std::max(0.0, dt);
+  // dt 允许为负：Planner 会先反向预测半个 horizon 再正向生成轨迹（与 11D EKF 一致）。
+  // Q = σ²·g·gᵀ，g = [dt²/2, dt]，对任意符号 dt 都半正定。
   const double safe_accel_variance = std::max(0.0, accel_variance);
 
   Eigen::Matrix2d F;
-  F << 1.0, safe_dt,
+  F << 1.0, dt,
        0.0, 1.0;
 
-  const double dt2 = safe_dt * safe_dt;
-  const double dt3 = dt2 * safe_dt;
+  const double dt2 = dt * dt;
+  const double dt3 = dt2 * dt;
   const double dt4 = dt2 * dt2;
 
   Eigen::Matrix2d Q;
@@ -63,13 +64,15 @@ void ScalarCVKalmanFilter::update_angle(double measurement, double measurement_v
 
 double ScalarCVKalmanFilter::recent_nis_failure_rate() const
 {
-  if (recent_nis_failures.empty()) {
-    return initialized ? 0.0 : 1.0;
+  if (!initialized || window_size == 0) {
+    return 1.0;
   }
 
+  // 分母用 window_size（与 Target::ekf_nis_failure_rate 一致，见 62a45ad）：
+  // 初始化后前几帧偶发失败不会把失败率推到 0.5 以上而误判不健康。
   const int failures =
     std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  return static_cast<double>(failures) / static_cast<double>(recent_nis_failures.size());
+  return static_cast<double>(failures) / static_cast<double>(window_size);
 }
 
 void ScalarCVKalmanFilter::update_impl(
