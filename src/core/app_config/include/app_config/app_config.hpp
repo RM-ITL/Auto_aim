@@ -224,6 +224,8 @@ struct TrackerConfig
   double radius_min = 0.10;         // 状态 clamp：半径下界(m)，防 r 穿负
   double radius_max = 0.40;         // 状态 clamp：半径上界(m)
   bool uv_jacobian_analytic = true; // uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍用)
+
+  // 双模型目标跟踪（整车 11D EKF / 单装甲板模型）
   bool dual_model_enabled = true;
   double model_switch_low_omega = 0.4;
   double model_switch_high_omega = 0.8;
@@ -238,6 +240,18 @@ struct TrackerConfig
   double switch_max_xy_jump = 0.15;
   double switch_max_yaw_jump = 0.20;
   int switch_blend_frames = 3;
+
+  // h 过程噪声与上限
+  double q_h = 0.12;        // h 过程噪声谱密度(m²/s)，Q(10,10) = q_h·|dt|
+  double max_var_h = 0.01;  // P(10,10) 上限，σ_h = 0.1m
+  // 按可观测性切单板
+  double unobs_timeout = 1.0;           // s，另一类槽位连续未观测超过此时间切单板
+  double geom_var_threshold = 0.04;     // P(8,8)/P(9,9) 低于此值才把 r/l 记为可靠几何
+  double radius_margin = 0.05;          // m，r 或 r+l 距发散边界 (0.05,0.5) 小于此值即降级
+  double vehicle_nis_warn_rate = 0.25;  // 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
+  // 单板模式关联门限
+  double single_assoc_max_xy = 0.15;   // m
+  double single_assoc_max_yaw = 0.40;  // rad
 };
 
 // ===================================================================================

@@ -197,6 +197,20 @@ void validate_tracker(ConfigValidator & v, const TrackerConfig & t)
   v.check_positive("tracker.switch_max_xy_jump", t.switch_max_xy_jump);
   v.check_positive("tracker.switch_max_yaw_jump", t.switch_max_yaw_jump);
   v.check_non_negative("tracker.switch_blend_frames", t.switch_blend_frames);
+  v.check_positive("tracker.q_h", t.q_h);
+  v.check_positive("tracker.max_var_h", t.max_var_h);
+  v.check_positive("tracker.unobs_timeout", t.unobs_timeout);
+  v.check_positive("tracker.geom_var_threshold", t.geom_var_threshold);
+  // 降级区间 (0.05+margin, 0.5-margin) 必须非空
+  v.check_range("tracker.radius_margin", t.radius_margin, 1e-6, 0.2);
+  v.check_range("tracker.vehicle_nis_warn_rate", t.vehicle_nis_warn_rate, 1e-6, 1.0);
+  v.check_greater_than(
+    "tracker.vehicle_nis_fail_rate_threshold",
+    t.vehicle_nis_fail_rate_threshold,
+    "tracker.vehicle_nis_warn_rate",
+    t.vehicle_nis_warn_rate);
+  v.check_positive("tracker.single_assoc_max_xy", t.single_assoc_max_xy);
+  v.check_positive("tracker.single_assoc_max_yaw", t.single_assoc_max_yaw);
 }
 
 void validate_classifier(ConfigValidator & v, const ClassifierConfig & c)

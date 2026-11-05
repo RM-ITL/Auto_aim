@@ -279,6 +279,14 @@ void load_tracker(TrackerConfig & out, const YAML::Node & root)
   out.switch_max_xy_jump = tr["switch_max_xy_jump"].as<double>(out.switch_max_xy_jump);
   out.switch_max_yaw_jump = tr["switch_max_yaw_jump"].as<double>(out.switch_max_yaw_jump);
   out.switch_blend_frames = tr["switch_blend_frames"].as<int>(out.switch_blend_frames);
+  out.q_h = tr["q_h"].as<double>(out.q_h);
+  out.max_var_h = tr["max_var_h"].as<double>(out.max_var_h);
+  out.unobs_timeout = tr["unobs_timeout"].as<double>(out.unobs_timeout);
+  out.geom_var_threshold = tr["geom_var_threshold"].as<double>(out.geom_var_threshold);
+  out.radius_margin = tr["radius_margin"].as<double>(out.radius_margin);
+  out.vehicle_nis_warn_rate = tr["vehicle_nis_warn_rate"].as<double>(out.vehicle_nis_warn_rate);
+  out.single_assoc_max_xy = tr["single_assoc_max_xy"].as<double>(out.single_assoc_max_xy);
+  out.single_assoc_max_yaw = tr["single_assoc_max_yaw"].as<double>(out.single_assoc_max_yaw);
 }
 
 // ---------------------------------------------------------------------------------

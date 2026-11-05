@@ -391,6 +391,51 @@ int assert_common_rule_rejections(const LoadedConfig & standard3)
       })) {
     return ret;
   }
+  if (const int ret = expect_rejects(standard3, "tracker.q_h", [](auto & cfg) {
+        cfg.tracker.q_h = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_var_h", [](auto & cfg) {
+        cfg.tracker.max_var_h = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.unobs_timeout", [](auto & cfg) {
+        cfg.tracker.unobs_timeout = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.geom_var_threshold", [](auto & cfg) {
+        cfg.tracker.geom_var_threshold = -1.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.radius_margin", [](auto & cfg) {
+        cfg.tracker.radius_margin = 0.3;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.vehicle_nis_warn_rate", [](auto & cfg) {
+        cfg.tracker.vehicle_nis_warn_rate = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.vehicle_nis_fail_rate_threshold", [](auto & cfg) {
+        cfg.tracker.vehicle_nis_warn_rate = cfg.tracker.vehicle_nis_fail_rate_threshold;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.single_assoc_max_xy", [](auto & cfg) {
+        cfg.tracker.single_assoc_max_xy = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.single_assoc_max_yaw", [](auto & cfg) {
+        cfg.tracker.single_assoc_max_yaw = 0.0;
+      })) {
+    return ret;
+  }
 
   if (const int ret = expect_rejects(standard3, "classifier.min_confidence", [](auto & cfg) {
         cfg.detector.classifier.min_confidence = 2.0;

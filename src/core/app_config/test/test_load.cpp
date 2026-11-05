@@ -129,7 +129,15 @@ void dump(const app_config::AppConfig & c)
             << c.tracker.armor_nis_fail_rate_threshold << "\n"
             << "  switch_max_xy_jump            = " << c.tracker.switch_max_xy_jump << "\n"
             << "  switch_max_yaw_jump           = " << c.tracker.switch_max_yaw_jump << "\n"
-            << "  switch_blend_frames           = " << c.tracker.switch_blend_frames
+            << "  switch_blend_frames           = " << c.tracker.switch_blend_frames << "\n"
+            << "  q_h                           = " << c.tracker.q_h << "\n"
+            << "  max_var_h                     = " << c.tracker.max_var_h << "\n"
+            << "  unobs_timeout                 = " << c.tracker.unobs_timeout << "\n"
+            << "  geom_var_threshold            = " << c.tracker.geom_var_threshold << "\n"
+            << "  radius_margin                 = " << c.tracker.radius_margin << "\n"
+            << "  vehicle_nis_warn_rate         = " << c.tracker.vehicle_nis_warn_rate << "\n"
+            << "  single_assoc_max_xy           = " << c.tracker.single_assoc_max_xy << "\n"
+            << "  single_assoc_max_yaw          = " << c.tracker.single_assoc_max_yaw
             << "\n";
 
   std::cout << "[planner]\n"
