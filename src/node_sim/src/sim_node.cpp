@@ -41,6 +41,7 @@
 #include "tracker.hpp"
 
 #include "sim_client.hpp"
+#include "sim_feedback.hpp"
 
 namespace
 {
@@ -130,6 +131,8 @@ int main(int argc, char ** argv)
   try {
     const auto app_config = app_config::AppConfig::load(config_path);
     auto solver = std::make_unique<solver::Solver>(app_config.solver);
+    // Independent diagnostic solver: visualization must not change the tracker's PnP history.
+    solver::Solver debug_solver(app_config.solver);
     auto tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
     auto planner = std::make_unique<plan::Planner>(app_config.planner);
     auto shooter = std::make_unique<shooter::Shooter>(app_config.shooter);
@@ -143,6 +146,12 @@ int main(int argc, char ** argv)
     const auto start = Clock::now();
     auto last_report = start;
     std::string last_state = "lost";
+    std::uint64_t tracking_generation = 0;
+    utils::logger()->info(
+      "[Sim] single-armor policy={} (dual_model_enabled={}, single_plate_debug={}) | feedback=detection.json",
+      app_config.tracker.single_plate_debug ? "forced-debug" :
+        app_config.tracker.dual_model_enabled ? "auto" : "off (legacy Vehicle11D)",
+      app_config.tracker.dual_model_enabled, app_config.tracker.single_plate_debug);
     // 每秒窗口统计：处理帧数 / 进入 tracker 前的装甲数、颜色分布、与仿真车型一致的编号/类型数，
     // 以及 tracker 内部 PnP 失败次数（据 solver 最近一次结果判定）。
     std::uint64_t frames_window = 0, armors_window = 0, red_window = 0, blue_window = 0;
@@ -151,7 +160,7 @@ int main(int argc, char ** argv)
 
     // 单次闭环：解算姿态 → 跟踪 → 规划 → 火控判定 → 下发绝对目标角。
     auto cycle = [&](std::list<Armor> & armors, const Eigen::Quaterniond & q,
-                     Clock::time_point now, bool use_color) {
+                     Clock::time_point now, bool use_color, const sim::Json & observation) {
       const double t_sec = utils::delta_time(now, start);
       solver->updateIMU(q, t_sec);
       // tracker 会就地按 enemy_color 过滤，先统计输入，便于区分「检不出」「颜色不符」「编号/类型误判」。
@@ -168,6 +177,7 @@ int main(int argc, char ** argv)
         }
       }
       const bool had_armor = !armors.empty();
+      const auto detections = armors;  // Keep unfiltered input for the client overlay.
       auto targets = tracker->track(armors, now, use_color);
       if (had_armor && !solver->getLastPnPResult().success) ++pnp_fail_window;
       std::optional<tracker::TargetVariant> target;
@@ -186,6 +196,7 @@ int main(int argc, char ** argv)
         fire = plan.fire && shooter->checkfire(plan.yaw, plan.pitch, gs, target.value());
 
       const bool safe = plan.control && std::isfinite(plan.yaw) && std::isfinite(plan.pitch);
+      const bool live = safe && client.fresh() && !client.paused() && client.enabled();
       if (safe)
         client.send(
           true, fire, plan.yaw, plan.pitch, plan.yaw_vel, plan.pitch_vel, plan.yaw_acc,
@@ -194,6 +205,12 @@ int main(int argc, char ** argv)
         client.send(false, false, gs.yaw, gs.pitch);
 
       const auto st = tracker->state();
+      debug_solver.updateIMU(q, t_sec);
+      auto feedback = sim::make_feedback(
+        detections, debug_solver, t_sec, target, st, app_config.tracker, plan, live, live && fire,
+        allow_fire, use_color);
+      feedback["mode"] = mode;
+      client.send_feedback(observation, std::move(feedback));
       if (st != last_state) {
         utils::logger()->info("[Sim] tracker: {} -> {}", last_state, st);
         last_state = st;
@@ -226,6 +243,14 @@ int main(int argc, char ** argv)
       const auto loop_now = Clock::now();
       if (got) {
         last_fresh = loop_now;
+        if (tracking_generation != client.context_generation()) {
+          if (tracking_generation != 0) {
+            tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
+            last_state = "lost";
+            utils::logger()->info("[Sim] Context changed; discarded the old tracking target");
+          }
+          tracking_generation = client.context_generation();
+        }
       } else if (
         loop_now - last_fresh > std::chrono::seconds(1) &&
         loop_now - last_stale_warn > std::chrono::seconds(1)) {
@@ -235,10 +260,15 @@ int main(int argc, char ** argv)
           "[Sim] {:.1f}s 未收到新状态：检查仿真是否在运行、--channel 是否一致",
           utils::delta_time(loop_now, last_fresh));
       }
+      if (client.has_state() && client.paused()) {
+        if (got) client.send(false, false, client.gimbal_yaw(), client.gimbal_pitch());
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      }
       if (mode == "ideal") {
         if (got) {
           auto armors = ideal_armors(client.state());
-          cycle(armors, client.quaternion(), Clock::now(), false);
+          cycle(armors, client.quaternion(), Clock::now(), false, client.state());
         }
       } else {
         client.request_frame();
@@ -256,7 +286,7 @@ int main(int argc, char ** argv)
           const auto q = sim::quaternion_from(s.metadata.at("gimbal"));
           auto dets = detector->detect(s.bgr);
           std::list<Armor> armors(dets.begin(), dets.end());
-          cycle(armors, q, observed, true);
+          cycle(armors, q, observed, true, s.metadata);
         }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(2));

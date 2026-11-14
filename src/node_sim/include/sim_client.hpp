@@ -12,6 +12,7 @@
 #define SIM_BRIDGE__SIM_CLIENT_HPP
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -52,6 +53,8 @@ public:
   // 最近一次新状态的单调接收年龄 <= 200ms。
   bool fresh() const;
   const Json & state() const { return state_; }
+  // Changes on publisher/session/appearance/calibration transitions; reset old tracking.
+  std::uint64_t context_generation() const { return context_generation_; }
 
   bool paused() const;
   bool enabled() const;  // ipc.enabled
@@ -79,6 +82,10 @@ public:
     bool control, bool fire, double yaw, double pitch, double yaw_vel = 0.0,
     double pitch_vel = 0.0, double yaw_acc = 0.0, double pitch_acc = 0.0);
 
+  // Optional visualization mailbox. Metadata comes from the observed state/frame, not
+  // the latest pose. Returns false for stale or incompatible observations.
+  bool send_feedback(const Json & observation, Json feedback);
+
 private:
   static double num(const Json & node, const char * key);
   Json context(const Json & packet) const;
@@ -93,6 +100,8 @@ private:
   std::string sequence_session_;
   std::int64_t sequence_ = 0;
   std::uint64_t request_count_ = 0;
+  std::uint64_t feedback_sequence_ = 0;
+  std::uint64_t context_generation_ = 0;
   Clock::time_point last_state_{};
   Clock::time_point requested_{};
 };

@@ -95,7 +95,36 @@ Tracker:
   outpost_detect_fail_tolerance: 8
   single_plate_threshold: 20
   omega_threshold: 0.4
-  use_uv_observation: false
+
+  # Single-armor model switch: true = adaptive Vehicle11D <-> SingleArmor;
+  # false = legacy Vehicle11D (single-armor filter runs only in shadow).
+  dual_model_enabled: true
+  # Debug override: force SingleArmor and skip divergence/NIS resets.
+  # Keep false for normal testing; set true only for forced single-plate experiments.
+  single_plate_debug: false
+  model_switch_low_omega: 0.4
+  model_switch_high_omega: 0.8
+  model_switch_debounce_frames: 5
+  model_switch_cooldown_frames: 10
+  inactive_resync_interval_frames: 15
+  inactive_max_stale_frames: 60
+  vehicle_model_min_confidence: 0.4
+  armor_model_min_confidence: 0.5
+  vehicle_nis_fail_rate_threshold: 0.4
+  armor_nis_fail_rate_threshold: 0.4
+  switch_max_xy_jump: 0.15
+  switch_max_yaw_jump: 0.20
+  switch_blend_frames: 3
+  q_h: 0.12
+  max_var_h: 0.01
+  unobs_timeout: 1.0
+  geom_var_threshold: 0.04
+  radius_margin: 0.05
+  vehicle_nis_warn_rate: 0.25
+  single_assoc_max_xy: 0.15
+  single_assoc_max_yaw: 0.40
+
+  use_uv_observation: true
   uv_pixel_std: 6.0
   radius_min: 0.10
   radius_max: 0.40
@@ -111,7 +140,7 @@ Shooter:
 # 仿真重力 9.7833 与 utils/trajectory.cpp 一致；弹速取 state.weapon.speed（默认 23 m/s）。
 Planner:
   fire_thresh: 0.003
-  max_yaw_acc: 5
+  max_yaw_acc: 20
   Q_yaw: [9e6, 0]
   R_yaw: [1]
   max_pitch_acc: 20

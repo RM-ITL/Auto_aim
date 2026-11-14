@@ -68,6 +68,7 @@ SimClient::~SimClient()
     send(false, false, 0.0, 0.0);
   } catch (...) {
   }
+  ::unlinkat(directory_, "detection.json", 0);
   if (lock_ >= 0) ::close(lock_);
   if (directory_ >= 0) ::close(directory_);
 }
@@ -114,7 +115,8 @@ Json SimClient::context(const Json & packet) const
   const auto & camera = packet.at("camera");
   return Json::array(
     {packet.at("publisher_id"), packet.at("session_id"), packet.at("appearance"),
-     packet.at("paused"), packet.at("ipc").at("enabled"), camera.at("width"), camera.at("height"),
+     packet.at("paused"), packet.at("ipc").at("enabled"), packet.at("gimbal").at("origin"),
+     camera.at("width"), camera.at("height"),
      camera.at("K"), camera.at("distortion"), camera.at("R_camera2gimbal"),
      camera.at("t_camera2gimbal")});
 }
@@ -131,7 +133,10 @@ bool SimClient::poll_state()
   if (!state_.empty() && value.at("publisher_id") == state_.at("publisher_id") &&
       value.at("publication") == state_.at("publication"))
     return false;
-  if (state_.empty() || context(value) != context(state_)) request_.clear();
+  if (state_.empty() || context(value) != context(state_)) {
+    request_.clear();
+    ++context_generation_;
+  }
   state_ = std::move(value);
   last_state_ = Clock::now();
   return true;
@@ -158,6 +163,32 @@ void SimClient::send(
      {"session_id", state_.at("session_id")}, {"seq", sequence_++}, {"control", live},
      {"fire", live && fire}, {"yaw", yaw}, {"pitch", pitch}, {"yaw_vel", yaw_vel},
      {"pitch_vel", pitch_vel}, {"yaw_acc", yaw_acc}, {"pitch_acc", pitch_acc}});
+}
+
+bool SimClient::send_feedback(const Json & observation, Json feedback)
+{
+  if (!fresh() || paused() || context(observation) != context(state_)) return false;
+  const double age = state_.at("sim_time").get<double>() - observation.at("sim_time").get<double>();
+  if (!std::isfinite(age) || age < -0.1 || age > 0.2) return false;
+  feedback["protocol"] = "rm_aim_sim/2";
+  feedback["type"] = "detection";
+  feedback["publisher_id"] = observation.at("publisher_id");
+  feedback["session_id"] = observation.at("session_id");
+  feedback["client_id"] = token_;
+  feedback["seq"] = feedback_sequence_++;
+  feedback["tick"] = observation.at("tick");
+  feedback["sim_time"] = observation.at("sim_time");
+  feedback["request_id"] = observation.value("request_id", std::string());
+  feedback["wall_unix_sec"] =
+    std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+  feedback["appearance"] = observation.at("appearance");
+  feedback["gimbal_origin"] = observation.at("gimbal").at("origin");
+  feedback["coordinate_frame"] = "gimbal_origin_rm_axes";
+  feedback["camera"] = Json::object();
+  for (const auto * key : {"width", "height", "K", "distortion", "R_camera2gimbal", "t_camera2gimbal"})
+    feedback["camera"][key] = observation.at("camera").at(key);
+  write_json("detection.json", feedback);
+  return true;
 }
 
 void SimClient::request_frame()
@@ -246,6 +277,7 @@ void SimClient::write_json(const char * filename, const Json & value) const
   if (fd < 0) throw std::runtime_error("Cannot create command/request temporary file");
   try {
     const auto data = value.dump();
+    if (data.size() > 65536) throw std::runtime_error("JSON exceeds the protocol size limit");
     size_t written = 0;
     while (written < data.size()) {
       const auto count = ::write(fd, data.data() + written, data.size() - written);
