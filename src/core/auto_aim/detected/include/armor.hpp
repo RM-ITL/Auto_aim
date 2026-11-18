@@ -74,6 +74,7 @@ struct Visualization
   std::array<cv::Point2f, 4> corners{};
   ArmorName name{ArmorName::not_armor};
   ArmorType type{ArmorType::small};
+  bool synthetic{false};  // Geometry inferred from SingleArmor, not the tracked plate.
 };
 
 struct Lightbar

@@ -154,7 +154,9 @@ int PipelineApp::run()
         continue;
       }
 
-      for (const Eigen::Vector4d & xyza : armor_xyza_list) {
+      const auto * normal_target = std::get_if<predict::Target>(&target);
+      for (std::size_t plate_id = 0; plate_id < armor_xyza_list.size(); ++plate_id) {
+        const auto & xyza = armor_xyza_list[plate_id];
         Eigen::Vector3d world_point(xyza.x(), xyza.y(), xyza.z());
 
         // 安全检查：确保yaw_optimizer_仍然有效
@@ -192,6 +194,9 @@ int PipelineApp::run()
             std::copy(image_points.begin(), image_points.end(), vis_armor.corners.begin());
             vis_armor.name = target_name;
             vis_armor.type = armor_type;
+            vis_armor.synthetic = normal_target &&
+              normal_target->active_model() == predict::TrackingModelType::SingleArmor &&
+              static_cast<int>(plate_id) != normal_target->last_id;
             debug_packet.reprojected_armors.push_back(vis_armor);
           }
         }

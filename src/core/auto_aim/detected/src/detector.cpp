@@ -413,9 +413,10 @@ void Traditional_Detector::visualize_results(
   // 绘制装甲板
   for (const auto & armor : armors) {
     std::vector<cv::Point2f> points(armor.corners.begin(), armor.corners.end());
+    const auto & color = armor.synthetic ? utils::colors::GRAY : utils::colors::GREEN;
 
     // 绘制四边形和角点
-    utils::draw_quadrangle_with_corners(canvas, points, utils::colors::GREEN, 2, 3);
+    utils::draw_quadrangle_with_corners(canvas, points, color, 2, 3);
 
     // 计算标签位置（装甲板上边中点）
     cv::Point2f label_pos;
@@ -425,7 +426,7 @@ void Traditional_Detector::visualize_results(
     // 绘制装甲板名称和类型
     std::string label = armor_name_to_string(armor.name) + " ," +
                        ARMOR_TYPES[armor.type];
-    utils::draw_detection_label(canvas, label, label_pos, utils::colors::GREEN, 0.7, 2);
+    utils::draw_detection_label(canvas, label, label_pos, color, 0.7, 2);
   }
 
   // 绘制十字准星

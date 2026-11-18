@@ -514,7 +514,9 @@ int UsbGuideApp::run()
         const auto xyza_list = std::visit([](const auto & t) { return t.armor_xyza_list(); }, target);
         const auto armor_type = std::visit([](const auto & t) { return t.armor_type; }, target);
         const auto target_name = std::visit([](const auto & t) { return t.name; }, target);
-        for (const Eigen::Vector4d & xyza : xyza_list) {
+        const auto * normal_target = std::get_if<predict::Target>(&target);
+        for (std::size_t plate_id = 0; plate_id < xyza_list.size(); ++plate_id) {
+          const auto & xyza = xyza_list[plate_id];
           auto image_points = yaw_optimizer_->reproject_armor_out(
             xyza.head<3>(), xyza[3], armor_type, target_name);
           if (image_points.size() == 4) {
@@ -522,6 +524,9 @@ int UsbGuideApp::run()
             std::copy(image_points.begin(), image_points.end(), vis_armor.corners.begin());
             vis_armor.name = target_name;
             vis_armor.type = armor_type;
+            vis_armor.synthetic = normal_target &&
+              normal_target->active_model() == predict::TrackingModelType::SingleArmor &&
+              static_cast<int>(plate_id) != normal_target->last_id;
             debug_packet.reprojected_armors.push_back(vis_armor);
           }
         }
