@@ -150,7 +150,7 @@ Solver:
 
 # Tracker参数
 Tracker:
-  enemy_color: "red"  # 或 "blue"
+  enemy_color: "blue"  # 或 "blue"
   # 跟踪状态机参数
   min_detect_count: 3              # 最小检测次数
   max_temp_lost_count: 15          # 普通目标的最大临时丢失容忍度
@@ -159,10 +159,10 @@ Tracker:
   outpost_min_detect_count: 3      # 前哨站的最小检测次数（更快进入tracking）
   outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
   # 单板观测模式参数
-  single_plate_threshold: 20       # 连续无板切换帧数超过此值进入单板模式
+  single_plate_threshold: 20       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
   omega_threshold: 0.4             # rad/s，角速度低于此值时才允许进入单板模式
   # uv 像素观测（默认关闭；true 时 EKF 观测改为灯条端点像素 uv）
-  use_uv_observation: false        # 打开切到 uv 观测（单灯条 4 维）
+  use_uv_observation: true        # 打开切到 uv 观测（单灯条 4 维）
   uv_pixel_std: 6.0                # uv 观测噪声标准差(px)，R = uv_pixel_std²·I₄
   radius_min: 0.10                 # 状态 clamp：半径下界(m)
   radius_max: 0.40                 # 状态 clamp：半径上界(m)
