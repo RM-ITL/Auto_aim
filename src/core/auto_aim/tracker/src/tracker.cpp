@@ -1,4 +1,5 @@
 #include "tracker.hpp"
+#include <numeric>
 #include <tuple>
 #include "math_tools.hpp"
 #include "logger.hpp"
@@ -11,6 +12,7 @@ Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solv
   detect_count_(0),
   temp_lost_count_(0),
   detect_fail_count_(0),
+  config_(config),
   state_{"lost"},
   pre_state_{"lost"},
   last_timestamp_(std::chrono::steady_clock::now())
@@ -51,15 +53,66 @@ Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solv
   utils::logger()->info("[Tracker] use_uv_observation          = {}", use_uv_observation_);
   utils::logger()->info("[Tracker] uv_pixel_std                = {:.3f}", uv_pixel_std_);
   utils::logger()->info("[Tracker] radius_min / radius_max     = {:.3f} / {:.3f}", radius_min_, radius_max_);
+  utils::logger()->info(
+    "[Tracker] dual_model_enabled          = {}, switch_omega=[{:.3f}, {:.3f}], debounce={}, cooldown={}",
+    config.dual_model_enabled, config.model_switch_low_omega, config.model_switch_high_omega,
+    config.model_switch_debounce_frames, config.model_switch_cooldown_frames);
+  utils::logger()->info(
+    "[Tracker] single switch               = unobs_timeout={:.2f}s, radius_margin={:.3f}m, "
+    "geom_var_threshold={:.3f}, vehicle_nis_warn_rate={:.2f}",
+    config.unobs_timeout, config.radius_margin, config.geom_var_threshold, config.vehicle_nis_warn_rate);
+  utils::logger()->info(
+    "[Tracker] h noise / single assoc      = q_h={:.3f}, max_var_h={:.4f}, assoc_xy={:.3f}m, assoc_yaw={:.3f}rad",
+    config.q_h, config.max_var_h, config.single_assoc_max_xy, config.single_assoc_max_yaw);
 
+  utils::logger()->info(
+    "[Tracker] seconds overrides (0=frames): single={:.3f}, debounce={:.3f}, cooldown={:.3f}, blend={:.3f}; continuity z={:.3f}m aim={:.3f}rad",
+    config.single_observation_time, config.model_switch_debounce_time,
+    config.model_switch_cooldown_time, config.switch_blend_time,
+    config.switch_max_z_jump, config.switch_max_aim_jump);
   RCLCPP_INFO(rclcpp::get_logger("Tracker"),
               "跟踪器初始化完成 - 敌方颜色: %s",
               enemy_color_str.c_str());
   if (single_plate_debug_) {
     RCLCPP_WARN(
       rclcpp::get_logger("Tracker"),
-      "single_plate_debug 已启用：跳过普通目标 r/l 发散与 NIS 重置，仅用于单板调试");
+      "single_plate_debug 已启用：强制普通目标使用单装甲板模型，并跳过发散与 NIS 重置，仅用于调试");
   }
+}
+
+void Tracker::apply_target_config(predict::Target & target) const
+{
+  target.single_plate_threshold = single_plate_threshold_;
+  target.omega_threshold = omega_threshold_;
+  // Debug override must remain authoritative inside update(), not only after tracking.
+  target.dual_model_enabled = config_.dual_model_enabled && !single_plate_debug_;
+  target.model_switch_low_omega = config_.model_switch_low_omega;
+  target.model_switch_high_omega = config_.model_switch_high_omega;
+  target.model_switch_debounce_frames = config_.model_switch_debounce_frames;
+  target.model_switch_cooldown_frames = config_.model_switch_cooldown_frames;
+  target.inactive_resync_interval_frames = config_.inactive_resync_interval_frames;
+  target.inactive_max_stale_frames = config_.inactive_max_stale_frames;
+  target.vehicle_model_min_confidence = config_.vehicle_model_min_confidence;
+  target.armor_model_min_confidence = config_.armor_model_min_confidence;
+  target.vehicle_nis_fail_rate_threshold = config_.vehicle_nis_fail_rate_threshold;
+  target.armor_nis_fail_rate_threshold = config_.armor_nis_fail_rate_threshold;
+  target.switch_max_xy_jump = config_.switch_max_xy_jump;
+  target.switch_max_yaw_jump = config_.switch_max_yaw_jump;
+  target.switch_blend_frames = config_.switch_blend_frames;
+  target.single_observation_time = config_.single_observation_time;
+  target.model_switch_debounce_time = config_.model_switch_debounce_time;
+  target.model_switch_cooldown_time = config_.model_switch_cooldown_time;
+  target.switch_blend_time = config_.switch_blend_time;
+  target.switch_max_z_jump = config_.switch_max_z_jump;
+  target.switch_max_aim_jump = config_.switch_max_aim_jump;
+  target.q_h = config_.q_h;
+  target.max_var_h = config_.max_var_h;
+  target.unobs_timeout = config_.unobs_timeout;
+  target.geom_var_threshold = config_.geom_var_threshold;
+  target.radius_margin = config_.radius_margin;
+  target.vehicle_nis_warn_rate = config_.vehicle_nis_warn_rate;
+  target.single_assoc_max_xy = config_.single_assoc_max_xy;
+  target.single_assoc_max_yaw = config_.single_assoc_max_yaw;
 }
 
 std::string Tracker::state() const { return state_; }
@@ -141,19 +194,29 @@ std::list<TargetVariant> Tracker::track(
   if (state_ == "tracking" && !skip_model_consistency_checks) {
     bool converged = std::visit([](auto & target) { return target.convergened(); }, target_);
     if (converged) {
-      const auto & ekf = std::visit([](auto & target) -> const motion_model::ExtendedKalmanFilter & {
-        return target.ekf();
-      }, target_);
+      // NIS 失败率检测：普通目标看当前激活模型（单板模式下不再被非激活整车 EKF 拖累）；
+      // 前哨站保持原「最近 window_size 次更新失败率 ≥ 40%」语义。
+      double rate = 0.0;
+      double threshold = 0.4;
+      const char * model = "Outpost11D";
+      if (const auto * normal = std::get_if<predict::Target>(&target_)) {
+        rate = normal->active_nis_failure_rate();
+        const bool single = normal->active_model() == predict::TrackingModelType::SingleArmor;
+        threshold = single ? config_.armor_nis_fail_rate_threshold : config_.vehicle_nis_fail_rate_threshold;
+        model = single ? "SingleArmor" : "Vehicle11D";
+      } else {
+        const auto & ekf = std::visit([](auto & target) -> const motion_model::ExtendedKalmanFilter & {
+          return target.ekf();
+        }, target_);
+        const int failures = std::accumulate(
+          ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+        rate = ekf.window_size > 0 ? static_cast<double>(failures) / ekf.window_size : 1.0;
+      }
 
-      int failures = std::accumulate(
-        ekf.recent_nis_failures.begin(),
-        ekf.recent_nis_failures.end(), 0);
-
-      // NIS 失败率检测：如果最近 window_size 次更新中失败率超过 40%，则重置目标
-      if (failures >= static_cast<int>(0.4 * ekf.window_size)) {
+      if (rate >= threshold) {
         RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                    "NIS失败率过高 (%d/%zu), 重置为lost",
-                    failures, ekf.window_size);
+                    "NIS失败率过高 (model=%s, rate=%.3f, threshold=%.3f), 重置为lost",
+                    model, rate, threshold);
         state_ = "lost";
         detect_count_ = 0;
         temp_lost_count_ = 0;
@@ -168,7 +231,7 @@ std::list<TargetVariant> Tracker::track(
 
   if (single_plate_debug_) {
     if (auto * target = std::get_if<predict::Target>(&target_)) {
-      target->single_plate_mode = true;
+      target->force_single_armor_model_debug();
     }
   }
 
@@ -344,8 +407,7 @@ bool Tracker::set_target(std::list<Armors> & armors,
 
   // 给 Target 类型设置单板模式参数（OutpostTarget 不受影响）
   if (auto * t = std::get_if<predict::Target>(&target_)) {
-    t->single_plate_threshold = single_plate_threshold_;
-    t->omega_threshold = omega_threshold_;
+    apply_target_config(*t);
   }
   inject_uv_context();  // 构造后即注入，供后续 update 与（Phase 4）π 消歧使用
   // §9-E 初始化 π 歧义消解：仅 uv 模式，用可见板数最大化选朝向，减少初始 yaw 选反。
@@ -377,6 +439,9 @@ bool Tracker::update_target(std::list<Armors> & armors,
   }
 
   if (matched.empty()) {
+    if (auto * normal = std::get_if<predict::Target>(&target_)) {
+      normal->update(std::vector<solver::Armor_pose>{});
+    }
     return false;
   }
 
@@ -393,7 +458,10 @@ bool Tracker::update_target(std::list<Armors> & armors,
         poses.push_back(pose);
       }
     }
-    if (poses.empty()) return false;
+    if (poses.empty()) {
+      normal->update(std::vector<solver::Armor_pose>{});
+      return false;
+    }
     inject_uv_context();  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
     return true;

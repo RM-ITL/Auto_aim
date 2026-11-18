@@ -11,6 +11,8 @@ namespace motion_model
 class ExtendedKalmanFilter
 {
 public:
+  int update_count() const { return total_count_; }
+
   Eigen::VectorXd x;
   Eigen::MatrixXd P;
 
@@ -41,7 +43,7 @@ public:
   std::map<std::string, double> data;  //卡方检验数据
   std::deque<int> recent_nis_failures{0};
   size_t window_size = 100;
-  double last_nis;
+  double last_nis = 0.0;
 
 private:
   Eigen::MatrixXd I;

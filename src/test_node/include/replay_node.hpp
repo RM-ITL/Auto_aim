@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -85,6 +86,10 @@ private:
   std::uint64_t nis_over_window_{0};        // NIS > 9.488（χ²(4) 95% 上分位）的帧数
   double nres_sq_sum_[4]{0, 0, 0, 0};       // 各维归一化残差平方和 -> RMS
   bool uv_mode_{false};                     // uv 观测模式：决定 [NIS-STAT] 逐维残差标签语义
+
+  // 逐帧诊断 CSV（ROS 参数 diag_csv，空=关闭）：tracker 状态、双模型、单板影子模型、几何。
+  std::ofstream diag_csv_;
+  void write_diag_row(const std::list<tracker::TargetVariant> & targets);
 
   std::atomic<bool> quit_{false};
 };

@@ -319,6 +319,123 @@ int assert_common_rule_rejections(const LoadedConfig & standard3)
       })) {
     return ret;
   }
+  if (const int ret = expect_rejects(standard3, "tracker.model_switch_low_omega", [](auto & cfg) {
+        cfg.tracker.model_switch_low_omega = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.model_switch_high_omega", [](auto & cfg) {
+        cfg.tracker.model_switch_high_omega = cfg.tracker.model_switch_low_omega;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.model_switch_debounce_frames", [](auto & cfg) {
+          cfg.tracker.model_switch_debounce_frames = 0;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.model_switch_cooldown_frames", [](auto & cfg) {
+          cfg.tracker.model_switch_cooldown_frames = -1;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.inactive_resync_interval_frames", [](auto & cfg) {
+          cfg.tracker.inactive_resync_interval_frames = 0;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.inactive_max_stale_frames", [](auto & cfg) {
+        cfg.tracker.inactive_max_stale_frames = 0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.vehicle_model_min_confidence", [](auto & cfg) {
+          cfg.tracker.vehicle_model_min_confidence = -0.1;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.armor_model_min_confidence", [](auto & cfg) {
+          cfg.tracker.armor_model_min_confidence = 1.1;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.vehicle_nis_fail_rate_threshold", [](auto & cfg) {
+          cfg.tracker.vehicle_nis_fail_rate_threshold = 1.1;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.armor_nis_fail_rate_threshold", [](auto & cfg) {
+          cfg.tracker.armor_nis_fail_rate_threshold = -0.1;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.switch_max_xy_jump", [](auto & cfg) {
+        cfg.tracker.switch_max_xy_jump = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.switch_max_yaw_jump", [](auto & cfg) {
+        cfg.tracker.switch_max_yaw_jump = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.switch_blend_frames", [](auto & cfg) {
+        cfg.tracker.switch_blend_frames = -1;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.q_h", [](auto & cfg) {
+        cfg.tracker.q_h = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_var_h", [](auto & cfg) {
+        cfg.tracker.max_var_h = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.unobs_timeout", [](auto & cfg) {
+        cfg.tracker.unobs_timeout = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.geom_var_threshold", [](auto & cfg) {
+        cfg.tracker.geom_var_threshold = -1.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.radius_margin", [](auto & cfg) {
+        cfg.tracker.radius_margin = 0.3;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.vehicle_nis_warn_rate", [](auto & cfg) {
+        cfg.tracker.vehicle_nis_warn_rate = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.vehicle_nis_fail_rate_threshold", [](auto & cfg) {
+        cfg.tracker.vehicle_nis_warn_rate = cfg.tracker.vehicle_nis_fail_rate_threshold;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.single_assoc_max_xy", [](auto & cfg) {
+        cfg.tracker.single_assoc_max_xy = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.single_assoc_max_yaw", [](auto & cfg) {
+        cfg.tracker.single_assoc_max_yaw = 0.0;
+      })) {
+    return ret;
+  }
 
   if (const int ret = expect_rejects(standard3, "classifier.min_confidence", [](auto & cfg) {
         cfg.detector.classifier.min_confidence = 2.0;

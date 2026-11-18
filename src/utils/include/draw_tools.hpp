@@ -13,6 +13,7 @@ namespace utils
 // 定义标准颜色方案
 namespace colors {
     const cv::Scalar GREEN = cv::Scalar(0, 255, 0);       // 主要检测框颜色
+    const cv::Scalar GRAY = cv::Scalar(128, 128, 128);   // Synthetic armor geometry
     const cv::Scalar BLUE = cv::Scalar(255, 0, 0);        // 蓝色装甲板
     const cv::Scalar RED = cv::Scalar(0, 0, 255);         // 红色装甲板
     const cv::Scalar YELLOW = cv::Scalar(0, 255, 255);    // 警告或特殊标记

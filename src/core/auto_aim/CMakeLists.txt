@@ -70,6 +70,8 @@ ament_target_dependencies(auto_aim_detected
 # ====================================================================================
 add_library(auto_aim_motion_model STATIC
   target/motion_model/src/full_model.cpp
+  target/motion_model/src/scalar_cv_kf.cpp
+  target/motion_model/src/single_armor_model.cpp
 )
 add_library(auto_aim::motion_model ALIAS auto_aim_motion_model)
 
@@ -77,11 +79,17 @@ target_include_directories(auto_aim_motion_model
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/target/motion_model/include>
     $<INSTALL_INTERFACE:include>
+  PRIVATE
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/detected/include>
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/solver/include>
 )
 
 target_link_libraries(auto_aim_motion_model
   PUBLIC
     Eigen3::Eigen
+  PRIVATE
+    ${OpenCV_LIBS}
+    utils::utils
 )
 
 # ====================================================================================
@@ -409,5 +417,13 @@ install(
   FILES package.xml
   DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_model_switch tests/test_model_switch.cpp)
+  target_link_libraries(test_model_switch PRIVATE auto_aim_predictor auto_aim_planner)
+  add_test(NAME test_model_switch COMMAND test_model_switch
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
+endif()
 
 ament_package()

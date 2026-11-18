@@ -68,8 +68,9 @@ void  Detector::visualize_results(
 {
   for (const auto & armor : armors) {
     std::vector<cv::Point2f> points(armor.corners.begin(), armor.corners.end());
+    const auto & color = armor.synthetic ? utils::colors::GRAY : utils::colors::GREEN;
 
-    utils::draw_quadrangle_with_corners(canvas, points, utils::colors::GREEN, 2, 3);
+    utils::draw_quadrangle_with_corners(canvas, points, color, 2, 3);
 
     cv::Point2f label_pos;
     label_pos.x = (points[0].x + points[1].x) / 2.0F;
@@ -79,7 +80,7 @@ void  Detector::visualize_results(
     label << armor_auto_aim::armor_name_to_string(armor.name) << " ,"
           << (armor.type == armor_auto_aim::ArmorType::small ? "small" : "big");
 
-    utils::draw_detection_label(canvas, label.str(), label_pos, utils::colors::GREEN, 0.7, 2);
+    utils::draw_detection_label(canvas, label.str(), label_pos, color, 0.7, 2);
   }
 
   utils::draw_crosshair(canvas, center_point, 15, utils::colors::YELLOW, 1);

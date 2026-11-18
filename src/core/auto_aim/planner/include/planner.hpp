@@ -56,6 +56,19 @@ public:
 
 private:
   int aim_sel_id_ = -1;
+  int selected_plate_ = -1, pending_plate_ = -1;
+  bool have_selection_ = false, command_valid_ = false;
+  std::chrono::steady_clock::time_point selection_track_{};
+  std::chrono::steady_clock::time_point selection_observation_{};
+  std::chrono::steady_clock::time_point pending_since_{}, selected_since_{};
+  predict::TrackingModelType selection_model_ = predict::TrackingModelType::Vehicle11D;
+  int selection_switch_count_ = 0;
+  double plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_;
+  double last_command_yaw_ = 0.0, last_command_pitch_ = 0.0;
+
+  void reset_selection();
+  void select_plate(const predict::Target & target);
+  bool plate_visible(const Eigen::Vector4d & plate) const;
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;

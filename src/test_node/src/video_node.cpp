@@ -284,18 +284,23 @@ int VideoApp::run()
       publish_debug(tv_est, plan, true);
 
       if (options_.show) {
-        // 用滤波估计的整车装甲板世界坐标重投影回像素，画预测框。
+        // Reproject tracked and synthetic armor slots with distinct colors.
         const auto xyza_list = std::visit([](auto & t) { return t.armor_xyza_list(); }, tv_est);
         const auto name = std::visit([](auto & t) { return t.name; }, tv_est);
         const auto type = std::visit([](auto & t) { return t.armor_type; }, tv_est);
         reprojected.reserve(xyza_list.size());
-        for (const Eigen::Vector4d & xyza : xyza_list) {
+        const auto * normal_target = std::get_if<predict::Target>(&tv_est);
+        for (std::size_t plate_id = 0; plate_id < xyza_list.size(); ++plate_id) {
+          const auto & xyza = xyza_list[plate_id];
           auto pts = yaw_optimizer_->reproject_armor_out(xyza.head<3>(), xyza[3], type, name);
           if (pts.size() == 4) {
             armor_auto_aim::Visualization vis;
             std::copy(pts.begin(), pts.end(), vis.corners.begin());
             vis.name = name;
             vis.type = type;
+            vis.synthetic = normal_target &&
+              normal_target->active_model() == predict::TrackingModelType::SingleArmor &&
+              static_cast<int>(plate_id) != normal_target->last_id;
             reprojected.push_back(vis);
           }
         }

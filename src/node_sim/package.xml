@@ -3,7 +3,7 @@
 <package format="3">
   <name>sim_bridge</name>
   <version>0.0.1</version>
-  <description>rm_aim_sim 仿真闭环接入节点：共享内存客户端复用 Auto_aim 自瞄内核，不依赖相机/串口硬件。</description>
+  <description>rm_aim_sim closed-loop adapter with adaptive single-armor tracking and optional detection/solver/planner visualization feedback; no camera or serial hardware required.</description>
 
   <maintainer email="chenx_dust@outlook.com">Chenx Dust</maintainer>
   <license>The MIT License</license>

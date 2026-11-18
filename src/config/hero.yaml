@@ -148,6 +148,36 @@ Tracker:
   # 前哨站特化参数
   outpost_min_detect_count: 3      # 前哨站的最小检测次数（更快进入tracking）
   outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
+  # 单板观测模式参数
+  single_plate_threshold: 50       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
+  omega_threshold: 0.5             # rad/s，角速度低于此值时才允许进入单板模式
+  single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
+  # 双模型目标跟踪参数
+  dual_model_enabled: true
+  model_switch_low_omega: 0.4
+  model_switch_high_omega: 0.8
+  model_switch_debounce_frames: 5
+  model_switch_cooldown_frames: 10
+  inactive_resync_interval_frames: 15
+  inactive_max_stale_frames: 60
+  vehicle_model_min_confidence: 0.4
+  armor_model_min_confidence: 0.5
+  vehicle_nis_fail_rate_threshold: 0.4
+  armor_nis_fail_rate_threshold: 0.4
+  switch_max_xy_jump: 0.15
+  switch_max_yaw_jump: 0.20
+  switch_blend_frames: 3
+  # h 过程噪声与上限
+  q_h: 0.12                        # h 过程噪声谱密度(m²/s)，Q(10,10)=q_h*|dt|
+  max_var_h: 0.01                  # P_h 上限，对应 σ_h=0.1m
+  # 按可观测性切单板
+  unobs_timeout: 1.0               # s，另一类槽位(0/2 vs 1/3)连续未观测超过此时间切单板
+  geom_var_threshold: 0.04         # P_r/P_l 低于此值才记为可靠几何
+  radius_margin: 0.05              # m，r 或 r+l 距发散边界(0.05,0.5)小于此值即降级
+  vehicle_nis_warn_rate: 0.25      # 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
+  # 单板模式关联门限
+  single_assoc_max_xy: 0.15        # m
+  single_assoc_max_yaw: 0.40       # rad
 
 
 # 瞄准器Aimer参数

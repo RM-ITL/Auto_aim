@@ -255,6 +255,44 @@ void load_tracker(TrackerConfig & out, const YAML::Node & root)
   out.radius_min = tr["radius_min"].as<double>(out.radius_min);
   out.radius_max = tr["radius_max"].as<double>(out.radius_max);
   out.uv_jacobian_analytic = tr["uv_jacobian_analytic"].as<bool>(out.uv_jacobian_analytic);
+  out.dual_model_enabled = tr["dual_model_enabled"].as<bool>(out.dual_model_enabled);
+  out.model_switch_low_omega =
+    tr["model_switch_low_omega"].as<double>(out.model_switch_low_omega);
+  out.model_switch_high_omega =
+    tr["model_switch_high_omega"].as<double>(out.model_switch_high_omega);
+  out.model_switch_debounce_frames =
+    tr["model_switch_debounce_frames"].as<int>(out.model_switch_debounce_frames);
+  out.model_switch_cooldown_frames =
+    tr["model_switch_cooldown_frames"].as<int>(out.model_switch_cooldown_frames);
+  out.inactive_resync_interval_frames =
+    tr["inactive_resync_interval_frames"].as<int>(out.inactive_resync_interval_frames);
+  out.inactive_max_stale_frames =
+    tr["inactive_max_stale_frames"].as<int>(out.inactive_max_stale_frames);
+  out.vehicle_model_min_confidence =
+    tr["vehicle_model_min_confidence"].as<double>(out.vehicle_model_min_confidence);
+  out.armor_model_min_confidence =
+    tr["armor_model_min_confidence"].as<double>(out.armor_model_min_confidence);
+  out.vehicle_nis_fail_rate_threshold =
+    tr["vehicle_nis_fail_rate_threshold"].as<double>(out.vehicle_nis_fail_rate_threshold);
+  out.armor_nis_fail_rate_threshold =
+    tr["armor_nis_fail_rate_threshold"].as<double>(out.armor_nis_fail_rate_threshold);
+  out.switch_max_xy_jump = tr["switch_max_xy_jump"].as<double>(out.switch_max_xy_jump);
+  out.switch_max_yaw_jump = tr["switch_max_yaw_jump"].as<double>(out.switch_max_yaw_jump);
+  out.switch_blend_frames = tr["switch_blend_frames"].as<int>(out.switch_blend_frames);
+  out.single_observation_time = tr["single_observation_time"].as<double>(out.single_observation_time);
+  out.model_switch_debounce_time = tr["model_switch_debounce_time"].as<double>(out.model_switch_debounce_time);
+  out.model_switch_cooldown_time = tr["model_switch_cooldown_time"].as<double>(out.model_switch_cooldown_time);
+  out.switch_blend_time = tr["switch_blend_time"].as<double>(out.switch_blend_time);
+  out.switch_max_z_jump = tr["switch_max_z_jump"].as<double>(out.switch_max_z_jump);
+  out.switch_max_aim_jump = tr["switch_max_aim_jump"].as<double>(out.switch_max_aim_jump);
+  out.q_h = tr["q_h"].as<double>(out.q_h);
+  out.max_var_h = tr["max_var_h"].as<double>(out.max_var_h);
+  out.unobs_timeout = tr["unobs_timeout"].as<double>(out.unobs_timeout);
+  out.geom_var_threshold = tr["geom_var_threshold"].as<double>(out.geom_var_threshold);
+  out.radius_margin = tr["radius_margin"].as<double>(out.radius_margin);
+  out.vehicle_nis_warn_rate = tr["vehicle_nis_warn_rate"].as<double>(out.vehicle_nis_warn_rate);
+  out.single_assoc_max_xy = tr["single_assoc_max_xy"].as<double>(out.single_assoc_max_xy);
+  out.single_assoc_max_yaw = tr["single_assoc_max_yaw"].as<double>(out.single_assoc_max_yaw);
 }
 
 // ---------------------------------------------------------------------------------
@@ -272,6 +310,9 @@ void load_planner(PlannerConfig & out, const YAML::Node & root)
   out.high_speed_delay_time = utils::read<double>(pl, "high_speed_delay_time");
   out.low_speed_delay_time = utils::read<double>(pl, "low_speed_delay_time");
   out.shoot_delay = utils::read<double>(pl, "shoot_delay", 0.0);
+  out.plate_switch_margin = pl["plate_switch_margin"].as<double>(out.plate_switch_margin);
+  out.plate_switch_hold_time = pl["plate_switch_hold_time"].as<double>(out.plate_switch_hold_time);
+  out.max_fire_aim_jump = pl["max_fire_aim_jump"].as<double>(out.max_fire_aim_jump);
   out.max_yaw_acc = utils::read<double>(pl, "max_yaw_acc");
   out.Q_yaw = utils::read<std::vector<double>>(pl, "Q_yaw");
   out.R_yaw = utils::read<std::vector<double>>(pl, "R_yaw");

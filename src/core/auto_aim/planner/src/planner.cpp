@@ -1,6 +1,8 @@
 #include "planner.hpp"
 
 #include <vector>
+#include <algorithm>
+#include <cmath>
 
 #include "math_tools.hpp"
 #include "logger.hpp"
@@ -20,6 +22,11 @@ Planner::Planner(const app_config::PlannerConfig & config)
   high_speed_delay_time_ = config.high_speed_delay_time;
   low_speed_delay_time_ = config.low_speed_delay_time;
   shoot_delay_ = config.shoot_delay;
+  plate_switch_margin_ = config.plate_switch_margin;
+  plate_switch_hold_time_ = config.plate_switch_hold_time;
+  max_fire_aim_jump_ = config.max_fire_aim_jump;
+  utils::logger()->info("[Planner] plate selection margin={:.3f}m hold={:.3f}s fire_jump={:.3f}rad",
+    plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_);
 
   utils::logger()->info("[Planner] yaw_offset            = {:.3f} deg ({:.6f} rad)", yaw_offset_ * 57.3, yaw_offset_);
   utils::logger()->info("[Planner] pitch_offset          = {:.3f} deg ({:.6f} rad)", pitch_offset_ * 57.3, pitch_offset_);
@@ -42,23 +49,17 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
   }
 
   // 1. Predict fly_time
-  Eigen::Vector3d xyz;
+  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   auto min_dist = 1e10;
-  if (target.single_plate_mode) {
-    // 单板模式：只用当前观测板估算飞行时间
-    auto xyza = target.armor_xyza_list()[target.last_id];
-    min_dist = xyza.head<2>().norm();
-    xyz = xyza.head<3>();
-  } else {
-    for (auto & xyza : target.armor_xyza_list()) {
-      auto dist = xyza.head<2>().norm();
-      if (dist < min_dist) {
-        min_dist = dist;
-        xyz = xyza.head<3>();
-      }
-    }
+  const auto plates = target.armor_xyza_list();
+  for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
+    if (target.single_plate_mode && i != target.last_id) continue;
+    const double distance = plates[i].head<2>().norm();
+    if (distance < min_dist) { min_dist = distance; xyz = plates[i].head<3>(); }
   }
+  if (min_dist >= 1e10 || !xyz.allFinite()) { reset_selection(); return {false}; }
   auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+  if (bullet_traj.unsolvable) { reset_selection(); return {false}; }
   target.predict(bullet_traj.fly_time);
 
   // 2. Get trajectory
@@ -66,6 +67,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
   int plan_aim_id = -1;
   Trajectory traj;
   try {
+    select_plate(target);  // Assess visibility at the predicted projectile arrival time.
     yaw0 = aim(target, bullet_speed)(0);
     plan_aim_id = aim_sel_id_;
     // utils::logger()->debug(
@@ -75,6 +77,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
+    reset_selection();
     return {false};
   }
 
@@ -114,13 +117,21 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
         pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  const bool command_jump = command_valid_ &&
+    (std::abs(utils::limit_rad(plan.yaw - last_command_yaw_)) > max_fire_aim_jump_ ||
+     std::abs(plan.pitch - last_command_pitch_) > max_fire_aim_jump_);
+  const bool settling = utils::delta_time(target.observed_at(), selected_since_) < plate_switch_hold_time_;
+  plan.fire = plan.fire && !target.transitioning() && !settling && !command_jump;
+  last_command_yaw_ = plan.yaw;
+  last_command_pitch_ = plan.pitch;
+  command_valid_ = plan.control;
   return plan;
 }
 
 // 系统延迟时间的补偿
 Plan Planner::plan(std::optional<predict::Target> target, double bullet_speed)
 {
-  if (!target.has_value()) return {false};
+  if (!target.has_value()) { reset_selection(); return {false}; }
 
   auto t_entry = std::chrono::steady_clock::now();  // 掐表起点(=预测参考时刻)，用于自测本帧MPC求解耗时
 
@@ -208,31 +219,75 @@ void Planner::setup_pitch_solver(const app_config::PlannerConfig & config)
   pitch_solver_->settings->max_iter = 10;
 }
 
+void Planner::reset_selection()
+{
+  selected_plate_ = pending_plate_ = -1;
+  have_selection_ = command_valid_ = false;
+}
+
+bool Planner::plate_visible(const Eigen::Vector4d & p) const
+{
+  // The model's outward normal is -[cos(yaw), sin(yaw)].
+  return p.allFinite() && p.head<2>().norm() > 1e-6 &&
+    p[0] * std::cos(p[3]) + p[1] * std::sin(p[3]) > 0.0;
+}
+
+void Planner::select_plate(const predict::Target & target)
+{
+  const auto plates = target.armor_xyza_list();
+  const auto stamp = target.observed_at();
+  const auto d = target.diag();
+  const bool new_track = !have_selection_ || selection_track_ != target.tracking_started_at() ||
+    stamp < selection_observation_ || utils::delta_time(stamp, selection_observation_) > 0.1;
+  if (!new_track && stamp == selection_observation_ && selection_model_ == target.active_model() &&
+      selection_switch_count_ == d.model_switch_count) return;
+  const bool model_changed = !new_track &&
+    (selection_model_ != target.active_model() || selection_switch_count_ != d.model_switch_count);
+  if (new_track) reset_selection();
+  int best = -1;
+  double best_distance = 1e10;
+  for (std::size_t i = 0; i < plates.size(); ++i) {
+    if (!plate_visible(plates[i])) continue;
+    const double distance = plates[i].head<2>().norm();
+    if (distance < best_distance) { best_distance = distance; best = static_cast<int>(i); }
+  }
+  if (best < 0) best = target.last_id;
+  if (best < 0 || best >= static_cast<int>(plates.size()))
+    throw std::runtime_error("No valid plate for planning");
+  const bool force_observed = target.single_plate_mode || model_changed || target.transitioning();
+  int next = selected_plate_;
+  if (force_observed) next = target.last_id;
+  else if (new_track || selected_plate_ < 0 || selected_plate_ >= static_cast<int>(plates.size()) ||
+           !plate_visible(plates[selected_plate_])) next = best;
+  else if (best != selected_plate_ &&
+           plates[best].head<2>().norm() + plate_switch_margin_ < plates[selected_plate_].head<2>().norm()) {
+    if (pending_plate_ != best) { pending_plate_ = best; pending_since_ = stamp; }
+    if (utils::delta_time(stamp, pending_since_) >= plate_switch_hold_time_ &&
+        utils::delta_time(stamp, selected_since_) >= plate_switch_hold_time_) next = best;
+  } else pending_plate_ = -1;
+
+  if (next != selected_plate_ || model_changed || new_track) {
+    selected_plate_ = next;
+    selected_since_ = stamp;
+    pending_plate_ = -1;
+  }
+  if (force_observed) pending_plate_ = -1;
+  have_selection_ = true;
+  selection_track_ = target.tracking_started_at();
+  selection_observation_ = stamp;
+  selection_model_ = target.active_model();
+  selection_switch_count_ = d.model_switch_count;
+}
+
 Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double bullet_speed)
 {
   Eigen::Vector3d xyz;
   double yaw;
 
-  if (target.single_plate_mode) {
-    // 单板模式：只用当前观测板
-    auto xyza = target.armor_xyza_list()[target.last_id];
-    xyz = xyza.head<3>();
-    yaw = xyza[3];
-    aim_sel_id_ = target.last_id;
-  } else {
-    auto min_dist = 1e10;
-    const auto armor_xyza_list = target.armor_xyza_list();
-    for (int i = 0; i < static_cast<int>(armor_xyza_list.size()); ++i) {
-      const auto & xyza = armor_xyza_list[i];
-      auto dist = xyza.head<2>().norm();
-      if (dist < min_dist) {
-        min_dist = dist;
-        xyz = xyza.head<3>();
-        yaw = xyza[3];
-        aim_sel_id_ = i;
-      }
-    }
-  }
+  const auto xyza = target.armor_xyza_list().at(selected_plate_);
+  xyz = xyza.head<3>();
+  yaw = xyza[3];
+  aim_sel_id_ = selected_plate_;
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
   auto azim = std::atan2(xyz.y(), xyz.x());
@@ -273,6 +328,7 @@ Trajectory Planner::get_trajectory(predict::Target & target, double yaw0, double
 
 Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
 {
+  reset_selection();
   // 0. Check bullet speed
   if (bullet_speed < 10 || bullet_speed > 25) {
     bullet_speed = 22;
@@ -408,7 +464,7 @@ Plan Planner::plan(TargetVariant target, double bullet_speed)
 
 Plan Planner::plan(std::optional<TargetVariant> target, double bullet_speed)
 {
-  if (!target.has_value()) return {false};
+  if (!target.has_value()) { reset_selection(); return {false}; }
 
   auto t_entry = std::chrono::steady_clock::now();  // 掐表起点(=预测参考时刻)，用于自测本帧MPC求解耗时
 

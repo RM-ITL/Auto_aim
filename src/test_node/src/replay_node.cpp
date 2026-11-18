@@ -52,6 +52,17 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
   tracker_ = std::make_unique<tracker::Tracker>(app_config.tracker, *solver_);
   uv_mode_ = app_config.tracker.use_uv_observation;  // 决定 [NIS-STAT] 逐维残差标签语义
 
+  const auto diag_path = ros_node_->declare_parameter<std::string>("diag_csv", "");
+  if (!diag_path.empty()) {
+    diag_csv_.open(diag_path);
+    diag_csv_ << "t,state,has_target,active_model,last_id,switch_count,switch_reason,"
+                 "armor_init,armor_healthy,armor_conf,armor_nis_rate,armor_yaw_rate,"
+                 "armor_x,armor_y,armor_z,armor_yaw,prior_x,prior_y,prior_z,prior_yaw,"
+                 "obs_valid,obs_x,obs_y,obs_z,obs_yaw,nis_x,nis_y,nis_z,nis_yaw,"
+                 "r,l,h,P_h,vehicle_nis_rate,t_other,out_x,out_y,out_z,out_yaw,omega_out,recovering_vehicle,recovery_good_frames,valid_slot_count,P_r,P_l\n";
+    utils::logger()->info("[Replay] 逐帧诊断 CSV: {}", diag_path);
+  }
+
   orientation_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>(
     "orientation", rclcpp::QoS(10));
 
@@ -162,6 +173,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     std::chrono::nanoseconds(static_cast<std::int64_t>(last_ts_sec_ * 1e9)));
   std::list<armor_auto_aim::Armor> armor_list(armors.begin(), armors.end());
   auto targets = tracker_->track(armor_list, track_t);
+  write_diag_row(targets);
 
   if (!targets.empty()) {
     // 取当前锁定目标的 EKF 诊断数据（Target/OutpostTarget 均暴露 ekf()）。
@@ -225,6 +237,39 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     nis_over_window_ = 0;
     nres_sq_sum_[0] = nres_sq_sum_[1] = nres_sq_sum_[2] = nres_sq_sum_[3] = 0.0;
   }
+}
+
+void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets)
+{
+  if (!diag_csv_.is_open()) return;
+
+  diag_csv_ << fmt::format("{:.4f},{},{}", last_ts_sec_, tracker_->state(), targets.empty() ? 0 : 1);
+  const predict::Target * t =
+    targets.empty() ? nullptr : std::get_if<predict::Target>(&targets.front());
+  if (t == nullptr) {
+    diag_csv_ << std::string(42, ',') << "\n";
+    return;
+  }
+
+  const auto d = t->diag();
+  const auto out = t->armor_xyza_list()[t->last_id];
+  diag_csv_ << fmt::format(
+    ",{},{},{},{},{},{},{:.3f},{:.3f},{:.4f}"
+    ",{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}"
+    ",{},{:.4f},{:.4f},{:.4f},{:.4f},{:.3f},{:.3f},{:.3f},{:.3f}"
+    ",{:.4f},{:.4f},{:.4f},{:.5f},{:.3f},{:.3f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}",
+    d.active_model == predict::TrackingModelType::SingleArmor ? "SingleArmor" : "Vehicle11D",
+    d.last_id, d.model_switch_count, d.last_switch_reason, d.armor_initialized ? 1 : 0,
+    d.armor_healthy ? 1 : 0, d.armor_confidence, d.armor_nis_fail_rate, d.armor_yaw_rate,
+    d.armor_xyza[0], d.armor_xyza[1], d.armor_xyza[2], d.armor_xyza[3],
+    d.armor_prior_xyza[0], d.armor_prior_xyza[1], d.armor_prior_xyza[2], d.armor_prior_xyza[3],
+    d.armor_obs_valid ? 1 : 0, d.armor_obs_xyza[0], d.armor_obs_xyza[1], d.armor_obs_xyza[2],
+    d.armor_obs_xyza[3], d.armor_last_nis[0], d.armor_last_nis[1], d.armor_last_nis[2],
+    d.armor_last_nis[3], d.r, d.l, d.h, d.P_h, d.vehicle_nis_fail_rate, d.time_since_other_class,
+    out[0], out[1], out[2], out[3], t->ekf_x()[7]);
+  diag_csv_ << fmt::format(
+    ",{},{},{},{:.5f},{:.5f}\n", d.recovering_vehicle ? 1 : 0, d.recovery_good_frames,
+    d.valid_slot_count, d.P_r, d.P_l);
 }
 
 int ReplayApp::run()

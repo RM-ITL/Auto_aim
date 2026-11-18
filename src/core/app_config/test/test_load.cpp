@@ -107,6 +107,37 @@ void dump(const app_config::AppConfig & c)
             << "  single_plate_threshold        = " << c.tracker.single_plate_threshold << "\n"
             << "  omega_threshold               = " << c.tracker.omega_threshold << "\n"
             << "  single_plate_debug            = " << std::boolalpha << c.tracker.single_plate_debug
+            << "\n"
+            << "  dual_model_enabled            = " << c.tracker.dual_model_enabled << "\n"
+            << "  model_switch_low_omega        = " << c.tracker.model_switch_low_omega << "\n"
+            << "  model_switch_high_omega       = " << c.tracker.model_switch_high_omega << "\n"
+            << "  model_switch_debounce_frames  = "
+            << c.tracker.model_switch_debounce_frames << "\n"
+            << "  model_switch_cooldown_frames  = "
+            << c.tracker.model_switch_cooldown_frames << "\n"
+            << "  inactive_resync_interval_frames = "
+            << c.tracker.inactive_resync_interval_frames << "\n"
+            << "  inactive_max_stale_frames     = " << c.tracker.inactive_max_stale_frames
+            << "\n"
+            << "  vehicle_model_min_confidence  = "
+            << c.tracker.vehicle_model_min_confidence << "\n"
+            << "  armor_model_min_confidence    = " << c.tracker.armor_model_min_confidence
+            << "\n"
+            << "  vehicle_nis_fail_rate_threshold = "
+            << c.tracker.vehicle_nis_fail_rate_threshold << "\n"
+            << "  armor_nis_fail_rate_threshold = "
+            << c.tracker.armor_nis_fail_rate_threshold << "\n"
+            << "  switch_max_xy_jump            = " << c.tracker.switch_max_xy_jump << "\n"
+            << "  switch_max_yaw_jump           = " << c.tracker.switch_max_yaw_jump << "\n"
+            << "  switch_blend_frames           = " << c.tracker.switch_blend_frames << "\n"
+            << "  q_h                           = " << c.tracker.q_h << "\n"
+            << "  max_var_h                     = " << c.tracker.max_var_h << "\n"
+            << "  unobs_timeout                 = " << c.tracker.unobs_timeout << "\n"
+            << "  geom_var_threshold            = " << c.tracker.geom_var_threshold << "\n"
+            << "  radius_margin                 = " << c.tracker.radius_margin << "\n"
+            << "  vehicle_nis_warn_rate         = " << c.tracker.vehicle_nis_warn_rate << "\n"
+            << "  single_assoc_max_xy           = " << c.tracker.single_assoc_max_xy << "\n"
+            << "  single_assoc_max_yaw          = " << c.tracker.single_assoc_max_yaw
             << "\n";
 
   std::cout << "[planner]\n"

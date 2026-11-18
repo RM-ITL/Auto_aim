@@ -11,10 +11,63 @@
 #include "module/solver.hpp"
 #include "solver_node.hpp"
 #include "full_model.hpp"
+#include "single_armor_model.hpp"
 #include "armor.hpp"
 #include "logger.hpp"
 namespace predict
 {
+
+// 当前权威模型：整车 11D EKF 或单装甲板模型（4 个一维 CV KF）。
+enum class TrackingModelType
+{
+  Vehicle11D,
+  SingleArmor
+};
+
+struct ModelHealth
+{
+  bool initialized = false;
+  bool healthy = false;
+  double confidence = 0.0;
+  double recent_nis_failure_rate = 1.0;
+  int stale_frames = 0;
+};
+
+// 对外兼容输出：ekf_x() / armor_xyza_list() 读这里，而不是直接读某个滤波器。
+struct TargetOutput
+{
+  Eigen::VectorXd x11;
+  std::vector<Eigen::Vector4d> armor_xyza;
+};
+
+// 诊断快照：供 replay 等离线工具逐帧记录（单板影子验证、切换原因、几何曲线）。
+struct TargetDiag
+{
+  TrackingModelType active_model = TrackingModelType::Vehicle11D;
+  int last_id = 0;
+  int model_switch_count = 0;
+  std::string last_switch_reason;
+  // 单板模型
+  bool armor_initialized = false;
+  bool armor_healthy = false;
+  double armor_confidence = 0.0;
+  double armor_nis_fail_rate = 1.0;
+  double armor_yaw_rate = 0.0;
+  Eigen::Vector4d armor_xyza = Eigen::Vector4d::Zero();        // 更新后
+  Eigen::Vector4d armor_prior_xyza = Eigen::Vector4d::Zero();  // 本帧更新前（预测）
+  Eigen::Vector4d armor_obs_xyza = Eigen::Vector4d::Zero();    // 本帧喂给单板模型的观测
+  Eigen::Vector4d armor_last_nis = Eigen::Vector4d::Zero();    // x/y/z/yaw 各维 NIS
+  bool armor_obs_valid = false;
+  // 整车模型
+  double r = 0.0, l = 0.0, h = 0.0, P_h = 0.0;
+  double vehicle_nis_fail_rate = 0.0;
+  // 可观测性
+  bool recovering_vehicle = false;
+  int recovery_good_frames = 0;
+  int valid_slot_count = 0;
+  double P_r = 0.0, P_l = 0.0;
+  double time_since_other_class = 0.0;  // 另一类槽位(0/2 vs 1/3)未被看到的时长(s)
+};
 
 class Target
 {
@@ -26,8 +79,43 @@ public:
   bool jumped = false;
   int last_id = 0;  // debug only
   bool single_plate_mode = false;   // 单板观测模式标志
-  int single_plate_threshold = 50;  // 进入单板模式的无切换帧数阈值
+  int single_plate_threshold = 50;  // 自动模型：连续单槽位帧数；legacy：主板未切换帧数
   double omega_threshold = 0.5;     // 角速度阈值(rad/s)，低于此值才允许进入单板模式
+
+  // 双模型切换参数（由 Tracker 从 TrackerConfig 注入）
+  bool dual_model_enabled = true;
+  double model_switch_low_omega = 0.4;
+  double model_switch_high_omega = 0.8;
+  int model_switch_debounce_frames = 5;
+  int model_switch_cooldown_frames = 10;
+  int inactive_resync_interval_frames = 15;
+  int inactive_max_stale_frames = 60;
+  double vehicle_model_min_confidence = 0.4;
+  double armor_model_min_confidence = 0.5;
+  double vehicle_nis_fail_rate_threshold = 0.4;
+  double armor_nis_fail_rate_threshold = 0.4;
+  double switch_max_xy_jump = 0.15;
+  double switch_max_yaw_jump = 0.20;
+  int switch_blend_frames = 3;
+  // Optional seconds override the corresponding legacy frame counters; 0 keeps legacy timing.
+  double single_observation_time = 0.0;
+  double model_switch_debounce_time = 0.0;
+  double model_switch_cooldown_time = 0.0;
+  double switch_blend_time = 0.0;
+  double switch_max_z_jump = 0.10;    // m, observed plate height continuity
+  double switch_max_aim_jump = 0.04;  // rad, line-of-sight yaw/pitch continuity
+
+  // h 过程噪声与上限
+  double q_h = 0.12;        // h 过程噪声谱密度(m²/s)，Q(10,10) = q_h·|dt|
+  double max_var_h = 0.01;  // P(10,10) 上限，σ_h = 0.1m
+  // 按可观测性切单板
+  double unobs_timeout = 1.0;           // s，另一类槽位连续未观测超过此时间切单板
+  double geom_var_threshold = 0.04;     // P(8,8)/P(9,9) 低于此值才把 r/l 记为可靠几何
+  double radius_margin = 0.05;          // m，r 或 r+l 距发散边界小于此值即降级
+  double vehicle_nis_warn_rate = 0.25;  // 整车 NIS 失败率预警线（低于 Tracker 复位线）
+  // 单板模式关联门限
+  double single_assoc_max_xy = 0.15;   // m，观测与单板预测的位置差门限
+  double single_assoc_max_yaw = 0.40;  // rad，观测与单板预测的 yaw 差门限
 
   Target() = default;
   
@@ -56,12 +144,25 @@ public:
   // §9-E 初始化 π 歧义消解：用可见板数最大化在 yaw 与 yaw+π 间选朝向（仅 uv 模式，构造后调用一次）。
   void disambiguate_pi();
 
+  // 兼容输出：返回当前权威模型（切换融合期间为融合结果）。单板模型激活时为合成 11D 状态。
   Eigen::VectorXd ekf_x() const;
+  // 始终返回整车 EKF（诊断用；单板模型激活时它是非激活模型）。
   const motion_model::ExtendedKalmanFilter & ekf() const;
   std::vector<Eigen::Vector4d> armor_xyza_list() const;
 
+  TrackingModelType active_model() const;
+  double active_model_confidence() const;
+  double active_nis_failure_rate() const;
+  bool active_model_healthy() const;
+  void force_single_armor_model_debug();
+  TargetDiag diag() const;
+
   bool diverged() const;
   bool convergened();
+  // Stable identity and observation time survive prediction on Planner copies.
+  std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
+  std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
+  bool transitioning() const;
   bool isinit = false;
   // bool checkinit();
 
@@ -78,8 +179,60 @@ private:
 
   bool is_switch_ = false, is_converged_ = false;
 
-  motion_model::ExtendedKalmanFilter ekf_;
+  motion_model::ExtendedKalmanFilter vehicle_ekf_;
   std::chrono::steady_clock::time_point t_;
+  std::chrono::steady_clock::time_point started_at_{};
+  std::chrono::steady_clock::time_point observed_at_{};
+  std::chrono::steady_clock::time_point last_switch_t_{};
+  double observation_dt_ = 0.0;
+  double single_obs_time_ = 0.0, both_seen_time_ = 0.0;
+  double low_omega_time_ = 0.0, high_omega_time_ = 0.0;
+  double blend_elapsed_ = 0.0;
+  bool frame_both_classes_ = false;
+  std::vector<int> frame_slots_;
+  std::vector<std::pair<int, int>> recovery_observations_;  // pose index, slot
+  bool forced_single_ = false;
+  bool recovering_vehicle_ = false;
+  int recovery_good_frames_ = 0, recovery_retry_frames_ = 0;
+  double recovery_good_time_ = 0.0;
+  std::chrono::steady_clock::time_point recovery_retry_after_{};
+  std::string recovery_reason_;
+  Eigen::Vector3d nominal_variances_ = Eigen::Vector3d::Ones();
+  Eigen::Array<bool, 3, 1> nominal_valid_ = Eigen::Array<bool, 3, 1>::Constant(false);
+  std::chrono::steady_clock::time_point nominal_geometry_t_{};
+
+  // 双模型状态
+  TrackingModelType active_model_ = TrackingModelType::Vehicle11D;
+  motion_model::SingleArmorModel armor_model_;
+  ModelHealth vehicle_health_;
+  ModelHealth armor_health_;
+  TargetOutput output_;
+  Eigen::VectorXd p0_diag_;  // 几何没有可信缓存时使用的构造协方差
+  TrackingModelType blend_from_model_ = TrackingModelType::Vehicle11D;
+  int blend_remaining_frames_ = 0;
+  int blend_total_frames_ = 0;
+  int frames_since_last_switch_ = 0;
+  int low_omega_frames_ = 0;
+  int high_omega_frames_ = 0;
+  int model_switch_count_ = 0;
+  std::string last_switch_reason_;
+  // 最后一组可靠几何（单板模式合成输出与整车重同步用）
+  double nominal_r_ = 0.0;
+  double nominal_l_ = 0.0;
+  double nominal_h_ = 0.0;
+
+  // 可观测性记账（每帧在 update 内刷新）
+  std::chrono::steady_clock::time_point last_main_seen_t_;  // 最近看到 0/2 号槽位的时刻
+  std::chrono::steady_clock::time_point last_side_seen_t_;  // 最近看到 1/3 号槽位的时刻
+  int single_obs_frames_ = 0;   // 连续只看到一个槽位的帧数（低速单板判据）
+  int both_seen_frames_ = 0;    // 单板模式下连续同帧看到相邻板的帧数
+  bool adjacent_match_ = false;  // 单板模式本帧换到相邻板，且新板与缓存几何吻合
+  int single_reject_frames_ = 0;  // 单板模式下连续没有观测落入关联门限的帧数
+
+  // 诊断
+  Eigen::Vector4d armor_prior_xyza_ = Eigen::Vector4d::Zero();
+  Eigen::Vector4d armor_obs_xyza_ = Eigen::Vector4d::Zero();
+  bool armor_obs_valid_ = false;
 
   bool is_parameter_reliable(int param_idx, double threshold) const;  // 置信度检查，来进行l和h状态变量的可用性判断
 
@@ -110,6 +263,40 @@ private:
   int match_armor_id(const solver::Armor_pose & armor_pose) const;
   // 每帧记账：切换/单板模式/计数等，一帧只调一次（primary_id 决定 is_switch_ 语义）。
   void update_frame_bookkeeping(int primary_id);
+  // 记录本帧看到的槽位类别（0/2 主板、1/3 侧板）与是否只看到一个槽位。
+  void mark_slots_seen(const std::vector<int> & slots);
+
+  // 整车模型激活：原关联 + 序贯 EKF；返回主观测在 poses 中的下标（无则 -1）。
+  int update_vehicle(const std::vector<solver::Armor_pose> & armor_poses);
+  // 单板模型激活：按单板预测关联，处理相邻板切换。
+  void update_single(const std::vector<solver::Armor_pose> & armor_poses);
+  // 把主观测喂给单板模型（槽位变化或陈旧时先从整车重同步，保持速度/角速度连续）。
+  void feed_armor_model(const solver::Armor_pose & pose, int slot);
+
+  void update_model_health();
+  void update_nominal_geometry();
+  void evaluate_model_switch();
+  void update_vehicle_candidate(const std::vector<solver::Armor_pose> & poses);
+  bool observation_matches_vehicle(const solver::Armor_pose & pose, int slot) const;
+  bool debounce_ready(int frames, double seconds) const;
+  void refresh_output_cache();
+  void switch_active_model(TrackingModelType next_model, const std::string & reason, bool blend);
+  void resync_armor_model_from_vehicle(int observed_id, double timestamp);
+  void resync_vehicle_model_from_armor();
+
+  bool vehicle_geometry_diverged() const;
+  bool vehicle_geometry_near_bound() const;
+  bool vehicle_ready() const;
+  bool armor_ready() const;
+  double time_since_other_class() const;
+  static double ekf_nis_failure_rate(const motion_model::ExtendedKalmanFilter & ekf);
+  static const char * model_name(TrackingModelType model);
+  double model_omega(TrackingModelType model) const;
+  bool cooldown_ready() const;
+  bool switch_jump_ok(TrackingModelType from_model, TrackingModelType to_model) const;
+  TargetOutput raw_output_for_model(TrackingModelType model) const;
+  TargetOutput blend_outputs(const TargetOutput & from, const TargetOutput & to, double alpha) const;
+  std::vector<Eigen::Vector4d> vehicle_armor_xyza_list() const;
 
   Eigen::Vector3d h_armor_xyz(const Eigen::VectorXd & x, int id) const;
   Eigen::MatrixXd h_jacobian(const Eigen::VectorXd & x, int id) const;
