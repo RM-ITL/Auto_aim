@@ -76,6 +76,8 @@ Target::Target(
   vehicle_ekf_ = motion_model::ExtendedKalmanFilter(x0, P0, x_add);
   p0_diag_ = P0_dig;
 
+  started_at_ = observed_at_ = t;
+  nominal_geometry_t_ = t;
   nominal_r_ = radius;
   nominal_l_ = 0.0;
   nominal_h_ = 0.0;
@@ -270,22 +272,37 @@ void Target::update(const solver::Armor_pose & armor_pose)
 
 void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
 {
-  if (armor_poses.empty()) return;
-
+  observation_dt_ = std::max(0.0, utils::delta_time(t_, observed_at_));
+  observed_at_ = t_;
   armor_obs_valid_ = false;
   adjacent_match_ = false;
-
-  if (active_model_ == TrackingModelType::SingleArmor) {
-    update_single(armor_poses);
-  } else {
-    update_vehicle(armor_poses);
+  frame_slots_.clear();
+  recovery_observations_.clear();
+  // Do not accumulate supposedly continuous evidence across lost observations.
+  if (observation_dt_ > 0.1) {
+    single_obs_frames_ = both_seen_frames_ = low_omega_frames_ = high_omega_frames_ = 0;
+    single_obs_time_ = both_seen_time_ = low_omega_time_ = high_omega_time_ = 0.0;
+    recovering_vehicle_ = false;
   }
+  std::vector<solver::Armor_pose> valid;
+  for (const auto & pose : armor_poses) {
+    if (pose.id == name && pose.type == armor_type && pose.world_position.allFinite() &&
+        std::isfinite(pose.world_orientation.yaw) &&
+        std::isfinite(pose.world_spherical.yaw) && std::isfinite(pose.world_spherical.pitch) &&
+        std::isfinite(pose.world_spherical.distance)) valid.push_back(pose);
+  }
+  if (active_model_ == TrackingModelType::SingleArmor) update_single(valid);
+  else if (!valid.empty()) update_vehicle(valid);
+  mark_slots_seen(frame_slots_);
 
-  // 融合计数每帧只走一次（predict 会在 Planner/Aimer 的副本上被多次调用，不能在那里递减）。
   if (blend_remaining_frames_ > 0) blend_remaining_frames_--;
-
-  update_nominal_geometry();
+  blend_elapsed_ += observation_dt_;
+  if (recovery_retry_frames_ > 0) recovery_retry_frames_--;
+  if (active_model_ == TrackingModelType::SingleArmor && dual_model_enabled && !forced_single_ && !transitioning()) {
+    update_vehicle_candidate(valid);
+  }
   update_model_health();
+  update_nominal_geometry();
   evaluate_model_switch();
   refresh_output_cache();
 }
@@ -296,16 +313,17 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
   if (use_uv_ && solver_ != nullptr) {
     int primary_id = 0;
     const std::vector<int> slots = uv_associate(armor_poses, primary_id);
-    mark_slots_seen(slots);
     update_frame_bookkeeping(primary_id);
     int primary_idx = -1;
     for (std::size_t i = 0; i < armor_poses.size(); ++i) {
       if (primary_idx < 0 && slots[i] == primary_id) primary_idx = static_cast<int>(i);
+      const int updates_before = vehicle_ekf_.update_count();
       if (armor_poses[i].detected_corners.size() >= 4) {
         update_uv(armor_poses[i], slots[i]);
       } else {
         update_ypda(armor_poses[i], slots[i]);
       }
+      if (vehicle_ekf_.update_count() > updates_before) frame_slots_.push_back(slots[i]);
     }
     if (primary_idx >= 0) feed_armor_model(armor_poses[primary_idx], primary_id);
     return primary_idx;
@@ -338,16 +356,8 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
   std::vector<Assoc> final_assocs;
   for (auto & a : assocs) {
     int id = a.id;
-    if (id >= 0 && id < armor_num_ && slot_taken[id]) {
-      // 槽位已被更优观测占用：退到相邻未占用槽位（mod armor_num_），仍冲突则丢弃该观测。
-      int alt = -1;
-      for (int d = 1; d < armor_num_; d++) {
-        int cand = ((id + d) % armor_num_ + armor_num_) % armor_num_;
-        if (!slot_taken[cand]) { alt = cand; break; }
-      }
-      if (alt < 0) continue;
-      id = alt;
-    }
+    // A conflicting association is rejected; inventing a free slot creates false observability.
+    if (id >= 0 && id < armor_num_ && slot_taken[id]) continue;
     if (id < 0 || id >= armor_num_) continue;
     slot_taken[id] = true;
     a.id = id;
@@ -365,7 +375,7 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
   // 3. 每帧记账一次。
   std::vector<int> slots;
   for (const auto & a : final_assocs) slots.push_back(a.id);
-  mark_slots_seen(slots);
+  frame_slots_ = slots;
   update_frame_bookkeeping(primary->id);
 
   // 4. 序贯 EKF：逐块更新，中间不 predict（predict 已在 tracker 中每帧调过一次）。
@@ -381,6 +391,7 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
 void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
 {
   // 单板模式：不再用（可能已发散的）四板几何做槽位匹配，改为与单板模型预测比较位置和朝向。
+  if (armor_poses.empty()) return;
   const Eigen::Vector4d prior = armor_model_.xyza();
   const double slot_angle = 2.0 * CV_PI / std::max(1, armor_num_);
 
@@ -404,15 +415,27 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
   if (best >= 0) {
     single_reject_frames_ = 0;
     const auto & main_pose = armor_poses[best];
-    std::vector<int> slots{last_id};
+    update_frame_bookkeeping(last_id);
+    feed_armor_model(main_pose, last_id);
+    frame_slots_ = {last_id};
+    recovery_observations_.push_back({best, last_id});
+    const auto synth = raw_output_for_model(TrackingModelType::SingleArmor);
     for (std::size_t i = 0; i < armor_poses.size(); ++i) {
       if (static_cast<int>(i) == best) continue;
       const int k = slot_offset(armor_poses[i], main_pose.world_orientation.yaw);
-      if (k != 0) slots.push_back(wrap_slot(last_id + k));
+      const int slot = wrap_slot(last_id + k);
+      const double yaw_error = std::abs(utils::limit_rad(
+        armor_poses[i].world_orientation.yaw - main_pose.world_orientation.yaw - k * slot_angle));
+      if (k == 0 || yaw_error > single_assoc_max_yaw ||
+          std::find(frame_slots_.begin(), frame_slots_.end(), slot) != frame_slots_.end()) continue;
+      // A second classification alone is not geometric evidence for vehicle recovery.
+      if ((synth.armor_xyza[slot].head<2>() - armor_poses[i].world_position.head<2>()).norm() >
+            2.0 * switch_max_xy_jump ||
+          std::abs(synth.armor_xyza[slot][2] - armor_poses[i].world_position[2]) >
+            2.0 * switch_max_z_jump) continue;
+      frame_slots_.push_back(slot);
+      recovery_observations_.push_back({static_cast<int>(i), slot});
     }
-    mark_slots_seen(slots);
-    update_frame_bookkeeping(last_id);
-    feed_armor_model(main_pose, last_id);
     return;
   }
 
@@ -433,18 +456,22 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
     const bool missed_frames = armor_model_.stale_frames() > 1;  // 正常每帧 predict 一次后 stale=1
     if (!missed_frames && single_reject_frames_ < model_switch_debounce_frames) return;
     single_reject_frames_ = 0;
-    mark_slots_seen({last_id});
+    frame_slots_ = {last_id};
     update_frame_bookkeeping(last_id);
     armor_prior_xyza_ = prior;
     armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
     armor_obs_valid_ = true;
     // 平移速度清零：漂移正是旧速度外推造成的；角速度保留（低速下接近 0）。
     armor_model_.reinit(pose, last_id, Eigen::Vector3d::Zero(), armor_model_.yaw_rate());
+    recovery_observations_.push_back({nearest, last_id});
+    recovering_vehicle_ = false;
     utils::logger()->debug("[Target] SingleArmor 重新捕获 id={} dxy={:.3f}", last_id, nearest_dxy);
     return;
   }
   single_reject_frames_ = 0;
 
+  if (std::abs(utils::limit_rad(pose.world_orientation.yaw - prior[3] - k * slot_angle)) >
+      single_assoc_max_yaw) return;
   const int new_slot = wrap_slot(last_id + k);
   // 新板位置与缓存几何的预测吻合，说明几何仍可信，可以回到整车模型（evaluate_model_switch 处理）。
   const TargetOutput synth = raw_output_for_model(TrackingModelType::SingleArmor);
@@ -453,13 +480,14 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
     adjacent_match_ = jump <= switch_max_xy_jump;
   }
 
-  mark_slots_seen({new_slot});
+  frame_slots_ = {new_slot};
   update_frame_bookkeeping(new_slot);
   armor_prior_xyza_ = prior;
   armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
   armor_obs_valid_ = true;
   // 低速换板：沿用单板模型自己的平移速度与角速度，只把位置/朝向换到新板。
   armor_model_.reinit(pose, new_slot, armor_model_.velocity(), armor_model_.yaw_rate());
+  recovery_observations_.push_back({nearest, new_slot});
 }
 
 void Target::feed_armor_model(const solver::Armor_pose & pose, int slot)
@@ -505,12 +533,14 @@ void Target::mark_slots_seen(const std::vector<int> & slots)
   if (main_seen) last_main_seen_t_ = t_;
   if (side_seen) last_side_seen_t_ = t_;
 
-  single_obs_frames_ = distinct.size() == 1 ? single_obs_frames_ + 1 : 0;
-  if (active_model_ == TrackingModelType::SingleArmor) {
-    both_seen_frames_ = distinct.size() >= 2 ? both_seen_frames_ + 1 : 0;
-  } else {
-    both_seen_frames_ = 0;
-  }
+  const bool single = distinct.size() == 1 && !is_switch_;
+  single_obs_frames_ = single ? single_obs_frames_ + 1 : 0;
+  single_obs_time_ = single ? single_obs_time_ + observation_dt_ : 0.0;
+  frame_both_classes_ = armor_num_ == 4 ? main_seen && side_seen : distinct.size() >= 2;
+  const bool both = active_model_ == TrackingModelType::SingleArmor && frame_both_classes_;
+  both_seen_frames_ = both ? both_seen_frames_ + 1 : 0;
+  both_seen_time_ = both ? both_seen_time_ + observation_dt_ : 0.0;
+
 }
 
 void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
@@ -865,6 +895,7 @@ bool Target::active_model_healthy() const
 
 void Target::force_single_armor_model_debug()
 {
+  forced_single_ = true;
   single_plate_mode = true;
   if (!armor_model_.initialized()) return;
   if (active_model_ != TrackingModelType::SingleArmor) {
@@ -879,6 +910,13 @@ TargetDiag Target::diag() const
   TargetDiag d;
   d.active_model = active_model_;
   d.last_id = last_id;
+  d.recovering_vehicle = recovering_vehicle_;
+  d.recovery_good_frames = recovery_good_frames_;
+  d.valid_slot_count = static_cast<int>(frame_slots_.size());
+  if (vehicle_ekf_.P.rows() == 11) {
+    d.P_r = vehicle_ekf_.P(8, 8);
+    d.P_l = vehicle_ekf_.P(9, 9);
+  }
   d.model_switch_count = model_switch_count_;
   d.last_switch_reason = last_switch_reason_;
   d.armor_initialized = armor_health_.initialized;
@@ -979,7 +1017,10 @@ double Target::model_omega(TrackingModelType model) const
 
 bool Target::cooldown_ready() const
 {
-  return frames_since_last_switch_ >= model_switch_cooldown_frames;
+  return last_switch_t_ == std::chrono::steady_clock::time_point{} ||
+    (model_switch_cooldown_time > 0.0 ?
+      utils::delta_time(t_, last_switch_t_) >= model_switch_cooldown_time :
+      frames_since_last_switch_ >= model_switch_cooldown_frames);
 }
 
 double Target::time_since_other_class() const
@@ -1055,7 +1096,15 @@ bool Target::switch_jump_ok(TrackingModelType from_model, TrackingModelType to_m
 
   const double xy_jump = (from.armor_xyza[last_id].head<2>() - to.armor_xyza[last_id].head<2>()).norm();
   const double yaw_jump = std::abs(utils::limit_rad(from.armor_xyza[last_id][3] - to.armor_xyza[last_id][3]));
-  return xy_jump <= switch_max_xy_jump && yaw_jump <= switch_max_yaw_jump;
+  const auto & a = from.armor_xyza[last_id];
+  const auto & b = to.armor_xyza[last_id];
+  const double z_jump = std::abs(a[2] - b[2]);
+  const double aim_yaw = std::abs(utils::limit_rad(std::atan2(a[1], a[0]) - std::atan2(b[1], b[0])));
+  const double aim_pitch = std::abs(std::atan2(a[2], a.head<2>().norm()) -
+                                    std::atan2(b[2], b.head<2>().norm()));
+  return a.allFinite() && b.allFinite() && xy_jump <= switch_max_xy_jump &&
+         yaw_jump <= switch_max_yaw_jump && z_jump <= switch_max_z_jump &&
+         aim_yaw <= switch_max_aim_jump && aim_pitch <= switch_max_aim_jump;
 }
 
 void Target::resync_vehicle_model_from_armor()
@@ -1070,6 +1119,14 @@ void Target::resync_vehicle_model_from_armor()
   Eigen::VectorXd P0_dig(11);
   P0_dig << 0.05, 16.0, 0.05, 16.0, 0.05, 16.0, 0.2, 25.0, 1.0, 1.0, 1.0;
   if (p0_diag_.size() == 11) P0_dig.tail<3>() = p0_diag_.tail<3>();
+  const double age = std::max(0.0, utils::delta_time(t_, nominal_geometry_t_));
+  for (int i = 0; i < 3; ++i) {
+    if (nominal_valid_[i]) {
+      // Retain calibrated geometry confidence; inflate only the time-varying height.
+      P0_dig[8 + i] = nominal_variances_[i] + (i == 2 ? q_h * age : 0.0);
+    }
+  }
+  P0_dig[10] = std::min(P0_dig[10], max_var_h);
   vehicle_ekf_ = make_vehicle_ekf(x0, P0_dig.asDiagonal());
 
   utils::logger()->debug("[Target] resync Vehicle11D from SingleArmor, id={}", last_id);
@@ -1084,16 +1141,23 @@ void Target::switch_active_model(TrackingModelType next_model, const std::string
 
   // 融合期间每帧按当前状态重新计算两模型输出再插值（不存快照），
   // 这样 Planner/Aimer 在副本上超前预测时，融合结果也跟着预测走。
-  if (blend && jump_ok && switch_blend_frames > 0) {
+  if (blend && jump_ok && (switch_blend_frames > 0 || switch_blend_time > 0.0)) {
     blend_from_model_ = from_model;
-    blend_total_frames_ = switch_blend_frames;
-    blend_remaining_frames_ = switch_blend_frames;
+    blend_total_frames_ = std::max(1, switch_blend_frames);
+    blend_remaining_frames_ = blend_total_frames_;
   } else {
     blend_total_frames_ = 0;
     blend_remaining_frames_ = 0;
   }
 
   active_model_ = next_model;
+  recovering_vehicle_ = false;
+  recovery_good_frames_ = 0;
+  recovery_good_time_ = 0.0;
+  last_switch_t_ = t_;
+  blend_elapsed_ = 0.0;
+  single_obs_frames_ = 0;
+  single_obs_time_ = both_seen_time_ = low_omega_time_ = high_omega_time_ = 0.0;
   frames_since_last_switch_ = 0;
   low_omega_frames_ = 0;
   high_omega_frames_ = 0;
@@ -1132,10 +1196,19 @@ void Target::update_nominal_geometry()
   const double l = vehicle_ekf_.x[9];
   const double h = vehicle_ekf_.x[10];
 
-  if (vehicle_ekf_.P(8, 8) < geom_var_threshold) nominal_r_ = r;
-  if (armor_num_ == 4 && vehicle_ekf_.P(9, 9) < geom_var_threshold) nominal_l_ = l;
-  // h 只在真正被侧板观测压低过方差后才记为可靠（P_h 上限为 max_var_h）。
-  if (armor_num_ == 4 && vehicle_ekf_.P(10, 10) < 0.5 * max_var_h) nominal_h_ = h;
+  if (!vehicle_ready() || !frame_both_classes_) return;
+  const double values[] = {r, l, h};
+  double * cache[] = {&nominal_r_, &nominal_l_, &nominal_h_};
+  for (int i = 0; i < (armor_num_ == 4 ? 3 : 1); ++i) {
+    const double variance = vehicle_ekf_.P(8 + i, 8 + i);
+    const double threshold = i == 2 ? max_var_h : geom_var_threshold;
+    if (variance >= 0.0 && variance < threshold) {
+      *cache[i] = values[i];
+      nominal_variances_[i] = variance;
+      nominal_valid_[i] = true;
+    }
+  }
+  nominal_geometry_t_ = t_;
 }
 
 void Target::update_model_health()
@@ -1164,8 +1237,104 @@ void Target::update_model_health()
   armor_health_.stale_frames = armor_model_.stale_frames();
 }
 
+bool Target::debounce_ready(int frames, double seconds) const
+{
+  return model_switch_debounce_time > 0.0 ? seconds >= model_switch_debounce_time :
+    frames >= model_switch_debounce_frames;
+}
+
+bool Target::transitioning() const
+{
+  return blend_total_frames_ > 0 && (switch_blend_time > 0.0 ?
+    blend_elapsed_ < switch_blend_time : blend_remaining_frames_ > 0);
+}
+
+bool Target::observation_matches_vehicle(const solver::Armor_pose & pose, int slot) const
+{
+  const auto plates = vehicle_armor_xyza_list();
+  if (slot < 0 || slot >= static_cast<int>(plates.size())) return false;
+  const auto & p = plates[slot];
+  return p.allFinite() && (p.head<2>() - pose.world_position.head<2>()).norm() <= switch_max_xy_jump &&
+    std::abs(p[2] - pose.world_position[2]) <= switch_max_z_jump &&
+    std::abs(utils::limit_rad(p[3] - pose.world_orientation.yaw)) <= single_assoc_max_yaw;
+}
+
+void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & poses)
+{
+  std::string evidence;
+  if (frame_both_classes_) evidence = "both_seen";
+  else if (adjacent_match_) evidence = "adjacent_match";
+  else if (armor_obs_valid_ && std::abs(armor_model_.yaw_rate()) > model_switch_high_omega)
+    evidence = "high_omega";
+
+  if (recovery_observations_.empty() || (!recovering_vehicle_ && evidence.empty())) {
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+    return;
+  }
+  if (!recovering_vehicle_) {
+    const bool retry = model_switch_cooldown_time > 0.0 ? t_ >= recovery_retry_after_ :
+      recovery_retry_frames_ == 0;
+    if (!retry) return;
+    resync_vehicle_model_from_armor();
+    recovering_vehicle_ = true;
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+    recovery_reason_ = evidence;
+  }
+  // Stop a dual-plate recovery if its complementary-class evidence disappears.
+  if (recovery_reason_ == "both_seen" && !frame_both_classes_) {
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+    return;
+  }
+
+  const auto before = vehicle_ekf_;
+  bool accepted = true;
+  for (const auto & assoc : recovery_observations_) {
+    const auto & pose = poses[assoc.first];
+    const int total_before = vehicle_ekf_.update_count();
+    if (use_uv_ && solver_ && pose.detected_corners.size() >= 4) update_uv(pose, assoc.second);
+    else update_ypda(pose, assoc.second);
+    // Rejected UV observations must not count as a successful recovery frame.
+    accepted = accepted && vehicle_ekf_.update_count() > total_before;
+    accepted = accepted && std::isfinite(vehicle_ekf_.last_nis) &&
+      vehicle_ekf_.last_nis <= uv_nis_reject_;
+  }
+  update_model_health();
+  accepted = accepted && vehicle_ready() && !vehicle_geometry_near_bound();
+  for (const auto & assoc : recovery_observations_)
+    accepted = accepted && observation_matches_vehicle(poses[assoc.first], assoc.second);
+  if (!accepted) {
+    vehicle_ekf_ = before;
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+    recovery_retry_frames_ = model_switch_cooldown_frames;
+    recovery_retry_after_ = t_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(model_switch_cooldown_time));
+    return;
+  }
+  bool geometry_ready = vehicle_ekf_.P(8, 8) <= geom_var_threshold;
+  if (armor_num_ == 4) geometry_ready = geometry_ready &&
+    vehicle_ekf_.P(9, 9) <= geom_var_threshold && vehicle_ekf_.P(10, 10) <= max_var_h;
+  if (geometry_ready && switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D)) {
+    recovery_good_frames_++;
+    recovery_good_time_ += observation_dt_;
+  } else {
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+  }
+}
+
 void Target::evaluate_model_switch()
 {
+  if (forced_single_) {
+    single_plate_mode = true;
+    return;
+  }
   if (!dual_model_enabled) {
     // 关闭双模型：整车模型始终权威，保留原 single_plate_mode 旧逻辑（单板模型仅影子运行）。
     if (active_model_ != TrackingModelType::Vehicle11D) {
@@ -1177,15 +1346,23 @@ void Target::evaluate_model_switch()
 
   // 转速判据统一用单板模型的 yaw 角速度：不依赖可能已经发散的整车几何。
   const double omega = std::abs(model_omega(TrackingModelType::SingleArmor));
-  if (omega < model_switch_low_omega) {
+  if (!armor_obs_valid_) {
+    low_omega_frames_ = high_omega_frames_ = 0;
+    low_omega_time_ = high_omega_time_ = 0.0;
+  } else if (omega < model_switch_low_omega) {
     low_omega_frames_++;
+    low_omega_time_ += observation_dt_;
+    high_omega_time_ = 0.0;
     high_omega_frames_ = 0;
   } else if (omega > model_switch_high_omega) {
     high_omega_frames_++;
+    high_omega_time_ += observation_dt_;
+    low_omega_time_ = 0.0;
     low_omega_frames_ = 0;
   } else {
     low_omega_frames_ = 0;
     high_omega_frames_ = 0;
+    low_omega_time_ = high_omega_time_ = 0.0;
   }
 
   if (active_model_ == TrackingModelType::Vehicle11D) {
@@ -1208,7 +1385,9 @@ void Target::evaluate_model_switch()
       // 高速旋转时一个四分之一圈内两类板都会出现，h 只是暂时未观测，不降级。
       reason = "h_unobservable";
     } else if (
-      no_switch_count_ > single_plate_threshold && low_omega_frames_ >= model_switch_debounce_frames) {
+      (single_observation_time > 0.0 ? single_obs_time_ >= single_observation_time :
+        single_obs_frames_ > single_plate_threshold) &&
+      debounce_ready(low_omega_frames_, low_omega_time_)) {
       reason = "low_omega";
     }
 
@@ -1217,20 +1396,11 @@ void Target::evaluate_model_switch()
       switch_active_model(TrackingModelType::SingleArmor, reason, !no_blend);
     }
   } else {
-    std::string reason;
-    if (both_seen_frames_ >= model_switch_debounce_frames) {
-      reason = "both_seen";  // 同帧看到相邻两块板：r+l、h 直接可观
-    } else if (adjacent_match_) {
-      reason = "adjacent_match";  // 换到相邻板且与缓存几何吻合
-    } else if (high_omega_frames_ >= model_switch_debounce_frames) {
-      reason = "high_omega";
-    }
-
-    if (!reason.empty() && cooldown_ready()) {
-      // 单板期间整车模型只预测未更新，切回前用单板状态 + 缓存几何重新初始化。
-      resync_vehicle_model_from_armor();
-      update_model_health();
-      switch_active_model(TrackingModelType::Vehicle11D, reason, true);
+    // Promotion uses a warmed, validated candidate, never a freshly reset EKF.
+    if (recovering_vehicle_ && !recovery_reason_.empty() && cooldown_ready() &&
+        debounce_ready(recovery_good_frames_, recovery_good_time_) && vehicle_ready() &&
+        switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D)) {
+      switch_active_model(TrackingModelType::Vehicle11D, recovery_reason_, true);
     }
   }
 
@@ -1244,8 +1414,8 @@ void Target::refresh_output_cache()
     raw = raw_output_for_model(TrackingModelType::Vehicle11D);
   }
 
-  if (blend_remaining_frames_ > 0 && blend_total_frames_ > 0) {
-    const double alpha =
+  if (transitioning()) {
+    const double alpha = switch_blend_time > 0.0 ? clamp01(blend_elapsed_ / switch_blend_time) :
       1.0 - static_cast<double>(blend_remaining_frames_) / static_cast<double>(blend_total_frames_);
     output_ = blend_outputs(raw_output_for_model(blend_from_model_), raw, alpha);
     return;

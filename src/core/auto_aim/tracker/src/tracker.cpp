@@ -65,6 +65,11 @@ Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solv
     "[Tracker] h noise / single assoc      = q_h={:.3f}, max_var_h={:.4f}, assoc_xy={:.3f}m, assoc_yaw={:.3f}rad",
     config.q_h, config.max_var_h, config.single_assoc_max_xy, config.single_assoc_max_yaw);
 
+  utils::logger()->info(
+    "[Tracker] seconds overrides (0=frames): single={:.3f}, debounce={:.3f}, cooldown={:.3f}, blend={:.3f}; continuity z={:.3f}m aim={:.3f}rad",
+    config.single_observation_time, config.model_switch_debounce_time,
+    config.model_switch_cooldown_time, config.switch_blend_time,
+    config.switch_max_z_jump, config.switch_max_aim_jump);
   RCLCPP_INFO(rclcpp::get_logger("Tracker"),
               "跟踪器初始化完成 - 敌方颜色: %s",
               enemy_color_str.c_str());
@@ -79,7 +84,8 @@ void Tracker::apply_target_config(predict::Target & target) const
 {
   target.single_plate_threshold = single_plate_threshold_;
   target.omega_threshold = omega_threshold_;
-  target.dual_model_enabled = config_.dual_model_enabled;
+  // Debug override must remain authoritative inside update(), not only after tracking.
+  target.dual_model_enabled = config_.dual_model_enabled && !single_plate_debug_;
   target.model_switch_low_omega = config_.model_switch_low_omega;
   target.model_switch_high_omega = config_.model_switch_high_omega;
   target.model_switch_debounce_frames = config_.model_switch_debounce_frames;
@@ -93,6 +99,12 @@ void Tracker::apply_target_config(predict::Target & target) const
   target.switch_max_xy_jump = config_.switch_max_xy_jump;
   target.switch_max_yaw_jump = config_.switch_max_yaw_jump;
   target.switch_blend_frames = config_.switch_blend_frames;
+  target.single_observation_time = config_.single_observation_time;
+  target.model_switch_debounce_time = config_.model_switch_debounce_time;
+  target.model_switch_cooldown_time = config_.model_switch_cooldown_time;
+  target.switch_blend_time = config_.switch_blend_time;
+  target.switch_max_z_jump = config_.switch_max_z_jump;
+  target.switch_max_aim_jump = config_.switch_max_aim_jump;
   target.q_h = config_.q_h;
   target.max_var_h = config_.max_var_h;
   target.unobs_timeout = config_.unobs_timeout;
@@ -427,6 +439,9 @@ bool Tracker::update_target(std::list<Armors> & armors,
   }
 
   if (matched.empty()) {
+    if (auto * normal = std::get_if<predict::Target>(&target_)) {
+      normal->update(std::vector<solver::Armor_pose>{});
+    }
     return false;
   }
 
@@ -443,7 +458,10 @@ bool Tracker::update_target(std::list<Armors> & armors,
         poses.push_back(pose);
       }
     }
-    if (poses.empty()) return false;
+    if (poses.empty()) {
+      normal->update(std::vector<solver::Armor_pose>{});
+      return false;
+    }
     inject_uv_context();  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
     return true;

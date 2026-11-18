@@ -240,6 +240,13 @@ struct TrackerConfig
   double switch_max_xy_jump = 0.15;
   double switch_max_yaw_jump = 0.20;
   int switch_blend_frames = 3;
+  // Optional seconds override the corresponding legacy frame counters; 0 keeps legacy timing.
+  double single_observation_time = 0.0;
+  double model_switch_debounce_time = 0.0;
+  double model_switch_cooldown_time = 0.0;
+  double switch_blend_time = 0.0;
+  double switch_max_z_jump = 0.10;    // m, observed plate height continuity
+  double switch_max_aim_jump = 0.04;  // rad, line-of-sight yaw/pitch continuity
 
   // h 过程噪声与上限
   double q_h = 0.12;        // h 过程噪声谱密度(m²/s)，Q(10,10) = q_h·|dt|
@@ -266,6 +273,11 @@ struct TrackerConfig
 // 同名漂移：yaw_offset 字段在 Planner / AimPlanner / Aimer 三处独立（1.C 不合并）。
 struct PlannerConfig
 {
+  // Plate selection is evaluated once per observation, then fixed over the MPC horizon.
+  double plate_switch_margin = 0.03;       // m, required range improvement
+  double plate_switch_hold_time = 0.15;    // s, sustained improvement / post-switch settling
+  double max_fire_aim_jump = 0.04;         // rad, inhibit fire on a discontinuous command
+
   // ctor 段
   double yaw_offset{};                  // required（deg, 模块 / 57.3）
   double pitch_offset{};                // required（deg, 模块 / 57.3）

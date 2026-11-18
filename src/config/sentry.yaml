@@ -151,7 +151,7 @@ Tracker:
   # 前哨站特化参数
   outpost_min_detect_count: 3      # 前哨站的最小检测次数（更快进入tracking）
   outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
-  single_plate_threshold: 50       # 连续无板切换帧数超过此值进入单板模式
+  single_plate_threshold: 50       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
   omega_threshold: 0.5             # rad/s，角速度低于此值时才允许进入单板模式
   single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
   # 双模型目标跟踪参数

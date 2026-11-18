@@ -59,7 +59,7 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
                  "armor_init,armor_healthy,armor_conf,armor_nis_rate,armor_yaw_rate,"
                  "armor_x,armor_y,armor_z,armor_yaw,prior_x,prior_y,prior_z,prior_yaw,"
                  "obs_valid,obs_x,obs_y,obs_z,obs_yaw,nis_x,nis_y,nis_z,nis_yaw,"
-                 "r,l,h,P_h,vehicle_nis_rate,t_other,out_x,out_y,out_z,out_yaw,omega_out\n";
+                 "r,l,h,P_h,vehicle_nis_rate,t_other,out_x,out_y,out_z,out_yaw,omega_out,recovering_vehicle,recovery_good_frames,valid_slot_count,P_r,P_l\n";
     utils::logger()->info("[Replay] 逐帧诊断 CSV: {}", diag_path);
   }
 
@@ -247,7 +247,7 @@ void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets
   const predict::Target * t =
     targets.empty() ? nullptr : std::get_if<predict::Target>(&targets.front());
   if (t == nullptr) {
-    diag_csv_ << std::string(37, ',') << "\n";
+    diag_csv_ << std::string(42, ',') << "\n";
     return;
   }
 
@@ -257,7 +257,7 @@ void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets
     ",{},{},{},{},{},{},{:.3f},{:.3f},{:.4f}"
     ",{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}"
     ",{},{:.4f},{:.4f},{:.4f},{:.4f},{:.3f},{:.3f},{:.3f},{:.3f}"
-    ",{:.4f},{:.4f},{:.4f},{:.5f},{:.3f},{:.3f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}\n",
+    ",{:.4f},{:.4f},{:.4f},{:.5f},{:.3f},{:.3f},{:.4f},{:.4f},{:.4f},{:.4f},{:.4f}",
     d.active_model == predict::TrackingModelType::SingleArmor ? "SingleArmor" : "Vehicle11D",
     d.last_id, d.model_switch_count, d.last_switch_reason, d.armor_initialized ? 1 : 0,
     d.armor_healthy ? 1 : 0, d.armor_confidence, d.armor_nis_fail_rate, d.armor_yaw_rate,
@@ -267,6 +267,9 @@ void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets
     d.armor_obs_xyza[3], d.armor_last_nis[0], d.armor_last_nis[1], d.armor_last_nis[2],
     d.armor_last_nis[3], d.r, d.l, d.h, d.P_h, d.vehicle_nis_fail_rate, d.time_since_other_class,
     out[0], out[1], out[2], out[3], t->ekf_x()[7]);
+  diag_csv_ << fmt::format(
+    ",{},{},{},{:.5f},{:.5f}\n", d.recovering_vehicle ? 1 : 0, d.recovery_good_frames,
+    d.valid_slot_count, d.P_r, d.P_l);
 }
 
 int ReplayApp::run()

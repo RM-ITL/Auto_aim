@@ -51,6 +51,9 @@ ament_target_dependencies(${PROJECT_NAME}
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
 
+  add_executable(test_switch_stability_config tests/test_switch_stability_config.cpp)
+  target_link_libraries(test_switch_stability_config ${PROJECT_NAME} utils::utils fmt::fmt)
+
   add_executable(test_load test/test_load.cpp)
   target_link_libraries(test_load
     ${PROJECT_NAME}
@@ -146,6 +149,9 @@ if(BUILD_TESTING)
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   add_test(NAME test_phase2_camera_intri_single_source COMMAND test_phase2_camera_intri_single_source
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_switch_stability_config COMMAND test_switch_stability_config
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/standard3.yaml
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   add_test(NAME test_phase1_validator COMMAND test_phase1_validator
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endif()

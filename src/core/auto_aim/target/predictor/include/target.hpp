@@ -62,6 +62,10 @@ struct TargetDiag
   double r = 0.0, l = 0.0, h = 0.0, P_h = 0.0;
   double vehicle_nis_fail_rate = 0.0;
   // 可观测性
+  bool recovering_vehicle = false;
+  int recovery_good_frames = 0;
+  int valid_slot_count = 0;
+  double P_r = 0.0, P_l = 0.0;
   double time_since_other_class = 0.0;  // 另一类槽位(0/2 vs 1/3)未被看到的时长(s)
 };
 
@@ -75,7 +79,7 @@ public:
   bool jumped = false;
   int last_id = 0;  // debug only
   bool single_plate_mode = false;   // 单板观测模式标志
-  int single_plate_threshold = 50;  // 进入单板模式的无切换帧数阈值
+  int single_plate_threshold = 50;  // 自动模型：连续单槽位帧数；legacy：主板未切换帧数
   double omega_threshold = 0.5;     // 角速度阈值(rad/s)，低于此值才允许进入单板模式
 
   // 双模型切换参数（由 Tracker 从 TrackerConfig 注入）
@@ -93,6 +97,13 @@ public:
   double switch_max_xy_jump = 0.15;
   double switch_max_yaw_jump = 0.20;
   int switch_blend_frames = 3;
+  // Optional seconds override the corresponding legacy frame counters; 0 keeps legacy timing.
+  double single_observation_time = 0.0;
+  double model_switch_debounce_time = 0.0;
+  double model_switch_cooldown_time = 0.0;
+  double switch_blend_time = 0.0;
+  double switch_max_z_jump = 0.10;    // m, observed plate height continuity
+  double switch_max_aim_jump = 0.04;  // rad, line-of-sight yaw/pitch continuity
 
   // h 过程噪声与上限
   double q_h = 0.12;        // h 过程噪声谱密度(m²/s)，Q(10,10) = q_h·|dt|
@@ -148,6 +159,10 @@ public:
 
   bool diverged() const;
   bool convergened();
+  // Stable identity and observation time survive prediction on Planner copies.
+  std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
+  std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
+  bool transitioning() const;
   bool isinit = false;
   // bool checkinit();
 
@@ -166,6 +181,25 @@ private:
 
   motion_model::ExtendedKalmanFilter vehicle_ekf_;
   std::chrono::steady_clock::time_point t_;
+  std::chrono::steady_clock::time_point started_at_{};
+  std::chrono::steady_clock::time_point observed_at_{};
+  std::chrono::steady_clock::time_point last_switch_t_{};
+  double observation_dt_ = 0.0;
+  double single_obs_time_ = 0.0, both_seen_time_ = 0.0;
+  double low_omega_time_ = 0.0, high_omega_time_ = 0.0;
+  double blend_elapsed_ = 0.0;
+  bool frame_both_classes_ = false;
+  std::vector<int> frame_slots_;
+  std::vector<std::pair<int, int>> recovery_observations_;  // pose index, slot
+  bool forced_single_ = false;
+  bool recovering_vehicle_ = false;
+  int recovery_good_frames_ = 0, recovery_retry_frames_ = 0;
+  double recovery_good_time_ = 0.0;
+  std::chrono::steady_clock::time_point recovery_retry_after_{};
+  std::string recovery_reason_;
+  Eigen::Vector3d nominal_variances_ = Eigen::Vector3d::Ones();
+  Eigen::Array<bool, 3, 1> nominal_valid_ = Eigen::Array<bool, 3, 1>::Constant(false);
+  std::chrono::steady_clock::time_point nominal_geometry_t_{};
 
   // 双模型状态
   TrackingModelType active_model_ = TrackingModelType::Vehicle11D;
@@ -173,7 +207,7 @@ private:
   ModelHealth vehicle_health_;
   ModelHealth armor_health_;
   TargetOutput output_;
-  Eigen::VectorXd p0_diag_;  // 构造时 P0 对角，整车模型重同步时恢复几何维协方差
+  Eigen::VectorXd p0_diag_;  // 几何没有可信缓存时使用的构造协方差
   TrackingModelType blend_from_model_ = TrackingModelType::Vehicle11D;
   int blend_remaining_frames_ = 0;
   int blend_total_frames_ = 0;
@@ -242,6 +276,9 @@ private:
   void update_model_health();
   void update_nominal_geometry();
   void evaluate_model_switch();
+  void update_vehicle_candidate(const std::vector<solver::Armor_pose> & poses);
+  bool observation_matches_vehicle(const solver::Armor_pose & pose, int slot) const;
+  bool debounce_ready(int frames, double seconds) const;
   void refresh_output_cache();
   void switch_active_model(TrackingModelType next_model, const std::string & reason, bool blend);
   void resync_armor_model_from_vehicle(int observed_id, double timestamp);

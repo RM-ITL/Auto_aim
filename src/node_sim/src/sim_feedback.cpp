@@ -128,8 +128,15 @@ Json make_feedback(
         info["switch_count"] = d.model_switch_count;
         info["switch_reason"] = d.last_switch_reason;
         info["time_since_other_class"] = number(d.time_since_other_class);
+        info["recovering_vehicle"] = d.recovering_vehicle;
+        info["recovery_good_frames"] = d.recovery_good_frames;
+        info["valid_slot_count"] = d.valid_slot_count;
+        info["transitioning"] = t.transitioning();
+        info["switch_timing"] = {{"single_observation_time", config.single_observation_time},
+          {"debounce_time", config.model_switch_debounce_time},
+          {"cooldown_time", config.model_switch_cooldown_time}, {"blend_time", config.switch_blend_time}};
         info["vehicle_geometry"] = {{"r", number(d.r)}, {"l", number(d.l)}, {"h", number(d.h)},
-                                    {"P_h", number(d.P_h)}};
+                                    {"P_h", number(d.P_h)}, {"P_r", number(d.P_r)}, {"P_l", number(d.P_l)}};
         info["single_armor"] = {
           {"initialized", d.armor_initialized}, {"healthy", d.armor_healthy},
           {"confidence", number(d.armor_confidence)}, {"nis_fail_rate", number(d.armor_nis_fail_rate)},

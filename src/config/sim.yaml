@@ -115,6 +115,13 @@ Tracker:
   switch_max_xy_jump: 0.15
   switch_max_yaw_jump: 0.20
   switch_blend_frames: 3
+  # Seconds override legacy frame timing only in this simulation configuration.
+  single_observation_time: 0.90
+  model_switch_debounce_time: 0.23
+  model_switch_cooldown_time: 0.45
+  switch_blend_time: 0.14
+  switch_max_z_jump: 0.10
+  switch_max_aim_jump: 0.04
   q_h: 0.12
   max_var_h: 0.01
   unobs_timeout: 1.0
@@ -139,6 +146,9 @@ Shooter:
 # Planner：仿真枪口从云台原点沿实际姿态出膛，相机与枪管无安装偏差 → offset 置 0。
 # 仿真重力 9.7833 与 utils/trajectory.cpp 一致；弹速取 state.weapon.speed（默认 23 m/s）。
 Planner:
+  plate_switch_margin: 0.03
+  plate_switch_hold_time: 0.15
+  max_fire_aim_jump: 0.04
   fire_thresh: 0.003
   max_yaw_acc: 20
   Q_yaw: [9e6, 0]

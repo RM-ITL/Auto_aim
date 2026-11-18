@@ -137,7 +137,16 @@ void test_pipeline(const app_config::AppConfig & config, bool enabled, bool forc
   check(result["armors"][0]["pnp"]["success"] == true, "independent diagnostic PnP succeeds");
   check(result["predicted_armors"].size() == 4, "four-slot compatibility output");
   check(result["tracker"]["active_model"] == (single ? "SingleArmor" : "Vehicle11D"), "actual model is reported");
+  if (forced) {
+    check(result["tracker"]["switch_count"].get<int>() == 1,
+          "forced debug does not bounce through Vehicle11D on every observation");
+  }
   check(result["tracker"].contains("single_armor"), "single-model shadow diagnostics are reported");
+  check(result["tracker"].contains("recovering_vehicle") &&
+        result["tracker"].contains("valid_slot_count") &&
+        result["tracker"]["vehicle_geometry"].contains("P_l") &&
+        result["tracker"]["switch_timing"].contains("debounce_time"),
+        "recovery diagnostics and effective timing are reported");
   int synthetic = 0;
   for (const auto & plate : result["predicted_armors"]) {
     if (plate["synthetic"].get<bool>()) ++synthetic;

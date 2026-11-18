@@ -418,4 +418,12 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_model_switch tests/test_model_switch.cpp)
+  target_link_libraries(test_model_switch PRIVATE auto_aim_predictor auto_aim_planner)
+  add_test(NAME test_model_switch COMMAND test_model_switch
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
+endif()
+
 ament_package()

@@ -10,6 +10,7 @@
 #include "app_config/validator.hpp"
 
 #include <cstdlib>
+#include <cmath>
 #include <string>
 #include <utility>
 #include <vector>
@@ -70,6 +71,13 @@ public:
         value,
         reference_field,
         reference_value));
+    }
+  }
+
+  void check_finite_non_negative(const std::string & field, double value)
+  {
+    if (!std::isfinite(value) || value < 0.0) {
+      errors_.push_back(fmt::format("{} = {} must be finite and non-negative", field, value));
     }
   }
 
@@ -139,6 +147,9 @@ void validate_planner_common(ConfigValidator & v, const std::string & prefix, co
 void validate_planner(ConfigValidator & v, const PlannerConfig & p)
 {
   validate_planner_common(v, "planner", p);
+  v.check_finite_non_negative("planner.plate_switch_margin", p.plate_switch_margin);
+  v.check_finite_non_negative("planner.plate_switch_hold_time", p.plate_switch_hold_time);
+  v.check_range("planner.max_fire_aim_jump", p.max_fire_aim_jump, 1e-6, 3.141592653589793);
 }
 
 void validate_aim_planner(ConfigValidator & v, const AimPlannerConfig & p)
@@ -197,6 +208,12 @@ void validate_tracker(ConfigValidator & v, const TrackerConfig & t)
   v.check_positive("tracker.switch_max_xy_jump", t.switch_max_xy_jump);
   v.check_positive("tracker.switch_max_yaw_jump", t.switch_max_yaw_jump);
   v.check_non_negative("tracker.switch_blend_frames", t.switch_blend_frames);
+  v.check_finite_non_negative("tracker.single_observation_time", t.single_observation_time);
+  v.check_finite_non_negative("tracker.model_switch_debounce_time", t.model_switch_debounce_time);
+  v.check_finite_non_negative("tracker.model_switch_cooldown_time", t.model_switch_cooldown_time);
+  v.check_finite_non_negative("tracker.switch_blend_time", t.switch_blend_time);
+  v.check_range("tracker.switch_max_z_jump", t.switch_max_z_jump, 1e-6, 1.0);
+  v.check_range("tracker.switch_max_aim_jump", t.switch_max_aim_jump, 1e-6, 3.141592653589793);
   v.check_positive("tracker.q_h", t.q_h);
   v.check_positive("tracker.max_var_h", t.max_var_h);
   v.check_positive("tracker.unobs_timeout", t.unobs_timeout);
