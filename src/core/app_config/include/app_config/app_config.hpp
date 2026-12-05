@@ -180,7 +180,7 @@ struct CoordConverterConfig
 
 // 使用：solver::YawOptimizer 构造的非内参配置。
 //
-// 注意：search_range = 70 deg、search_step = 1 deg 在模块中硬编码（启动日志带
+// 注意：search_range = 80 deg、search_step = 1 deg 在模块中硬编码（启动日志带
 //       (HARDCODED) 标注），不进 SubConfig。
 // 注意：YawOptimizer 不再持有内参字段；内参由 SolverConfig.camera_intri 提供。
 struct YawOptimizerConfig

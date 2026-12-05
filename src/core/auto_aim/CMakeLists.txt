@@ -424,6 +424,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_model_switch PRIVATE auto_aim_predictor auto_aim_planner)
   add_test(NAME test_model_switch COMMAND test_model_switch
     ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
+
+  add_executable(test_yaw_optimizer tests/test_yaw_optimizer.cpp)
+  target_link_libraries(test_yaw_optimizer PRIVATE auto_aim_solver)
+  add_test(NAME test_yaw_optimizer COMMAND test_yaw_optimizer
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
 endif()
 
 ament_package()

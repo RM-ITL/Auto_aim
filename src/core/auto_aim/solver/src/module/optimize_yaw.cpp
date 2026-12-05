@@ -12,7 +12,7 @@ YawOptimizer::YawOptimizer(const app_config::CameraIntriConfig & config, CoordCo
     : CoordConverter_(CoordConverter_),
       camera_matrix_(),
       dist_coeffs_(),
-      search_range_(70.0),
+      search_range_(80.0),
       search_step_(1.0),
       last_optimization_error_(0.0),
       last_optimized_yaw_(0.0) {
@@ -66,7 +66,7 @@ YawOptimizer::YawOptimizer(
     : CoordConverter_(CoordConverter_),
       camera_matrix_(camera_matrix.clone()),
       dist_coeffs_(dist_coeffs.clone()),
-      search_range_(70.0),
+      search_range_(80.0),
       search_step_(1.0),
       last_optimization_error_(0.0),
       last_optimized_yaw_(0.0) {
@@ -81,57 +81,49 @@ YawOptimizer::YawOptimizer(
 
 Eigen::Matrix3d YawOptimizer::optimize_yaw(
     const Eigen::Vector3d& world_position,
-    const Eigen::Matrix3d& R_armor_to_world,
+    [[maybe_unused]] const Eigen::Matrix3d& R_armor_to_world,
     ArmorType armor_type,
     ArmorName armor_name,
     const std::vector<cv::Point2f>& detected_corners,
-    [[maybe_unused]] const CoordConverter& converter) {
-    
-    double prior_yaw, prior_pitch, prior_roll;
-    extractWorldEulerAngles(R_armor_to_world, prior_yaw, prior_pitch, prior_roll);
-    
-    auto pitch_to_use = (armor_name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
-    double roll_to_use = 0.0;
-    
-    double best_yaw = prior_yaw;
-    double min_error = 1e10;
-    
-    double search_range_rad = search_range_ * M_PI / 180.0;
-    double search_step_rad = search_step_ * M_PI / 180.0;
-        
-    Eigen::Matrix3d constrained_prior = utils::rotation_matrix_zyx(prior_yaw, pitch_to_use, roll_to_use); // 构建旋转矩阵
-    // 这没问题
+    const CoordConverter& converter) {
+    const double pitch_to_use =
+        (armor_name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
+    const double roll_to_use = 0.0;
 
-    // utils::logger()->debug("构建的装甲板到相机的旋转矩阵是");
-    // for (int i = 0; i < 3; ++i) {
-    //     // 使用 Eigen 的括号运算符来访问矩阵元素
-    //     utils::logger()->debug("  [{:.3f}, {:.3f}, {:.3f}]", 
-    //        constrained_prior(i,0), constrained_prior(i,1), constrained_prior(i,2));
-    // }
-
-    double prior_error = ReprojectionError(
-        world_position,
-        constrained_prior,
-        armor_type,
-        detected_corners
-    );
-    
-    if (prior_error < min_error) {
-        min_error = prior_error;
-        best_yaw = prior_yaw;
+    // 以相机光心到装甲板中心的水平视线方位角作为搜索中心：
+    // 装甲板外法向为 -R.col(0)，正对相机时世界 yaw == atan2(dy, dx)。
+    // 相比以单帧 PnP 朝向为中心，可避免 IPPE 平面镜像翻转导致真值落出搜索窗；
+    // 相比以云台 yaw 为中心，离轴目标在大 FOV 边缘仍保持正面可见域对称覆盖。
+    const Eigen::Vector3d cam_world = converter.transform(
+        Eigen::Vector3d::Zero(), CoordinateFrame::CAMERA, CoordinateFrame::WORLD);
+    const Eigen::Vector3d cam_to_armor = world_position - cam_world;
+    double search_center_yaw = 0.0;
+    if (cam_to_armor.head<2>().squaredNorm() > 1e-12) {
+        search_center_yaw = std::atan2(cam_to_armor.y(), cam_to_armor.x());
+    } else {
+        search_center_yaw = utils::limit_rad(converter.getCurrentAngles().yaw);
     }
-    
-    // 网格搜索：逐个记录采样点重投影误差，供后续三点抛物线插值使用。
+
+    const double search_step_deg = (search_step_ > 1e-6) ? search_step_ : 1.0;
+    const double search_range_deg = std::max(0.0, search_range_);
+    const double search_step_rad = search_step_deg * M_PI / 180.0;
+    const int half_steps = static_cast<int>(std::floor(search_range_deg / search_step_deg + 1e-9));
+    const int total_samples = 2 * half_steps + 1;
+
+    double best_yaw = search_center_yaw;
+    double min_error = std::numeric_limits<double>::infinity();
+
+    // 整数索引对称网格搜索：消除浮点步长累计误差，并记录采样点误差供三点抛物线插值。
     std::vector<double> sample_errors;
+    sample_errors.reserve(static_cast<size_t>(total_samples));
     int best_index = -1;
 
-    for (double yaw = prior_yaw - search_range_rad;
-         yaw <= prior_yaw + search_range_rad;
-         yaw += search_step_rad) {
+    for (int k = -half_steps; k <= half_steps; ++k) {
+        const double yaw = utils::limit_rad(search_center_yaw + k * search_step_rad);
+        const Eigen::Matrix3d test_rotation =
+            utils::rotation_matrix_zyx(yaw, pitch_to_use, roll_to_use);
 
-        Eigen::Matrix3d test_rotation = utils::rotation_matrix_zyx(yaw, pitch_to_use, roll_to_use);
-
-        double error = ReprojectionError(
+        const double error = ReprojectionError(
             world_position,
             test_rotation,
             armor_type,
@@ -143,7 +135,7 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
         if (error < min_error) {
             min_error = error;
             best_yaw = yaw;
-            best_index = static_cast<int>(sample_errors.size()) - 1;
+            best_index = k + half_steps;
         }
     }
 
@@ -151,17 +143,17 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
     // 重投影误差在极小值附近近似抛物线 e(k)=a·k²+b·k+c，取相邻三点拟合，顶点即亚格点最优。
     // 仅当最优点落在网格内部（左右都有邻居）时插值；边界点无从拟合，保持原值。
     if (best_index > 0 && best_index + 1 < static_cast<int>(sample_errors.size())) {
-        double e_prev = sample_errors[best_index - 1];  // 低 yaw 侧邻居
-        double e_curr = sample_errors[best_index];
-        double e_next = sample_errors[best_index + 1];  // 高 yaw 侧邻居
+        const double e_prev = sample_errors[best_index - 1];  // 低 yaw 侧邻居
+        const double e_curr = sample_errors[best_index];
+        const double e_next = sample_errors[best_index + 1];  // 高 yaw 侧邻居
 
-        double denom = e_prev - 2.0 * e_curr + e_next;
+        const double denom = e_prev - 2.0 * e_curr + e_next;
         // denom > 0 才是开口向上的抛物线（真极小）；接近 0 说明局部平坦，跳过避免除零放大误差。
         if (denom > 1e-12) {
-            double delta = 0.5 * (e_prev - e_next) / denom;  // 单位：格，理论落在 (-0.5, 0.5)
-            if (delta > -0.5 && delta < 0.5) {               // 数值兜底：不外推超过半格
-                double refined_yaw = best_yaw + delta * search_step_rad;
-                double refined_error = ReprojectionError(
+            const double delta = 0.5 * (e_prev - e_next) / denom;  // 单位：格，理论落在 (-0.5, 0.5)
+            if (delta > -0.5 && delta < 0.5) {                     // 数值兜底：不外推超过半格
+                const double refined_yaw = utils::limit_rad(best_yaw + delta * search_step_rad);
+                const double refined_error = ReprojectionError(
                     world_position,
                     utils::rotation_matrix_zyx(refined_yaw, pitch_to_use, roll_to_use),
                     armor_type,
@@ -177,9 +169,9 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
     }
 
     last_optimization_error_ = min_error;
-    last_optimized_yaw_ = best_yaw;     // 最优yaw（含亚度级插值修正）
+    last_optimized_yaw_ = utils::limit_rad(best_yaw);  // 最优yaw（含亚度级插值修正）
 
-    return utils::rotation_matrix_zyx(best_yaw, pitch_to_use, roll_to_use);
+    return utils::rotation_matrix_zyx(last_optimized_yaw_, pitch_to_use, roll_to_use);
 }
 
 void YawOptimizer::extractWorldEulerAngles(const Eigen::Matrix3d& R, 
