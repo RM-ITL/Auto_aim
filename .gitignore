@@ -1,20 +1,73 @@
-# IDE和编辑器配置
-.claude/
-.vscode/
+# ROS2 / colcon build and runtime output
+/build/
+/install/
+/log/
+/logs/
+/save/
+/Picture/
+/Camera/
+*.log
 
-# 构建输出
-build/
-install/
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
 
-# 日志文件
-log/
-logs/
-save/
-Picture/
+# Editor and operating system temporary files
+/.vscode/
+/.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
 
-Camera/
+# Local tools, agent state, and private working directories
+/.claude/
+/.codex/
+/.agents/
+/.aws/
+/.ssh/
+/local/
+/private/
 
-# scripts 下默认全部忽略，只保留 3 个自启动相关文件
+# Private environment configuration; keep shareable templates
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Private notes and local AI context
+/AGENTS.md
+/record.md
+/docs/
+
+# Raw captures, calibration samples, and test data
+# Keep the logo referenced by README.md
+/assets/*
+!/assets/Picture.png
+/test/
+/bags/
+/captures/
+/datasets/
+
+# Video and ROS recordings
+*.mp4
+*.avi
+*.bag
+*.mcap
+*.db3
+*.db3-shm
+*.db3-wal
+
+# Personal configuration copies; load explicitly when needed
+/src/config/local/
+/src/config/*.local.yaml
+/src/config/*.local.yml
+
+# Keep only the explicitly shared deployment scripts
 /scripts/*
 !/scripts/auto_aim.service
 !/scripts/start_node.sh
@@ -23,16 +76,6 @@ Camera/
 !/scripts/setup_mindvision_udev.sh
 !/scripts/串口设备映射.txt
 !/scripts/99-gimbal.rules
-.vscode/settings.json
-
-# 标定样本和一次性诊断产物,不入库
-assets/calib_standard3/
-assets/q_diag/
-scripts/handeye_pnp_diag.py
-
-bags/
-
-/home/hou/Auto_aim/AGENTS.md
-
-tools/model_compare
-tools/latency/__pycache__/
+# Local tools
+/tools/model_compare
+/.github/workflows/
