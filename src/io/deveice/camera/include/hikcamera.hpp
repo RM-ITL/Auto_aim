@@ -12,6 +12,7 @@
 #include "MvCameraControl.h"
 #include "app_config/app_config.hpp"
 #include "device_clock_mapper.hpp"
+#include "hik_frame_audit.hpp"
 #include "performance_monitor.hpp"
 #include "thread_safe_queue.hpp"
 
@@ -27,6 +28,8 @@ struct CameraData
 class HikCamera
 {
 public:
+  using OutputQueue = tools::ThreadSafeQueue<CameraData, true>;
+
   explicit HikCamera(const app_config::CameraHikConfig & config);
   ~HikCamera();
 
@@ -45,6 +48,8 @@ private:
   void set_camera_parameters();
   cv::Mat convert_bayer(const cv::Mat & raw, unsigned int type);
   void reset_usb() const;
+  void log_frame_audit_if_needed(const HikFrameAudit::FrameDelta & delta);
+  const char * describe_error(int ret) const;
 
   void * camera_handle_ = nullptr;
   unsigned int payload_size_ = 0;
@@ -58,10 +63,14 @@ private:
   std::atomic<bool> capturing_{false};
   std::atomic<bool> shutdown_{false};
 
-  tools::ThreadSafeQueue<CameraData> queue_;
+  OutputQueue queue_;
+  HikFrameAudit frame_audit_;
   utils::PerformanceMonitor perf_monitor_;
   tools::DeviceClockMapper clock_mapper_;  // 设备硬件戳→主机 steady_clock 映射(采集线程内单线程用)
   unsigned long diag_frame_count_ = 0;     // 诊断 log 限频计数
+  std::chrono::steady_clock::time_point last_audit_log_time_;
+  uint32_t consecutive_capture_no_data_ = 0;
+  uint32_t consecutive_capture_hard_failures_ = 0;
 
   double exposure_us_ = 0.0;
   double gain_ = 0.0;
