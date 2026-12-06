@@ -362,4 +362,18 @@ install(
   DESTINATION share/${PROJECT_NAME}
 )
 
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+
+  add_executable(test_hik_frame_audit camera/test/test_hik_frame_audit.cpp)
+  target_include_directories(test_hik_frame_audit PRIVATE camera/include)
+  target_link_libraries(test_hik_frame_audit deveice_camera)
+
+  install(TARGETS test_hik_frame_audit
+    RUNTIME DESTINATION lib/${PROJECT_NAME}
+  )
+
+  ament_lint_auto_find_test_dependencies()
+endif()
+
 ament_package()
