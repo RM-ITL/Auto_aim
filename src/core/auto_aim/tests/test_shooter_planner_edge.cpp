@@ -8,6 +8,7 @@
 #include <Eigen/Geometry>
 
 #include "app_config/app_config.hpp"
+#include "bridge_time_sync.hpp"
 #include "imu_snapshot_buffer.hpp"
 #include "math_tools.hpp"
 #include "outpost_target.hpp"
@@ -179,6 +180,36 @@ void test_imu_snapshot_buffer_interpolation_gap_and_clear()
   check(buf.empty() && !buf.interpolate(t_reconnect).has_value(), "clear() 后必须清空历史样本");
 }
 
+void test_resolve_bridge_sample_time()
+{
+  const auto rx_steady = Clock::now();
+  const auto rx_sys = std::chrono::system_clock::now();
+  const int64_t rx_sys_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    rx_sys.time_since_epoch()).count();
+
+  // 正常同机传输延迟（2.5 ms）：必须精确回退 2.5 ms
+  const int64_t normal_stamp = rx_sys_ns - 2500000LL;
+  const auto resolved = tools::resolve_bridge_sample_time(rx_steady, rx_sys, normal_stamp);
+  const auto delta_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    rx_steady - resolved).count();
+  check(delta_ns == 2500000LL, "正常同机传输延迟应精确回退 2.5 ms");
+
+  // 零时间戳（未打标）：安全回退至 rx_steady
+  check(
+    tools::resolve_bridge_sample_time(rx_steady, rx_sys, 0) == rx_steady,
+    "零时间戳应回退至接收时刻");
+
+  // 未来时间戳（系统时钟回拨/超前）：安全回退至 rx_steady
+  check(
+    tools::resolve_bridge_sample_time(rx_steady, rx_sys, rx_sys_ns + 5000000LL) == rx_steady,
+    "未来时间戳应回退至接收时刻");
+
+  // 超出最大传输窗口（如 use_sim_time 仿真时间或严重卡顿）：安全回退至 rx_steady
+  check(
+    tools::resolve_bridge_sample_time(rx_steady, rx_sys, 10000000000LL) == rx_steady,
+    "超出窗口（如 sim time）应回退至接收时刻");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -192,6 +223,7 @@ int main(int argc, char ** argv)
     test_shooter_checkfire_pi_wrap_and_nonfinite();
     test_planner_nonfinite_bullet_speed(argv[1]);
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
+    test_resolve_bridge_sample_time();
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

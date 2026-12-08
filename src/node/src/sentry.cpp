@@ -296,6 +296,11 @@ void PipelineApp::request_stop()
       camera_->stop();
     }
 
+    // 唤醒阻塞在 bridge_executor_->spin() 中的 ROS 回调线程
+    if (bridge_executor_) {
+      bridge_executor_->cancel();
+    }
+
     utils::logger()->info("[Pipeline] 正在停止...");
   }
 }
@@ -311,11 +316,12 @@ void PipelineApp::start_threads()
     visualization_thread_ = std::thread(&PipelineApp::visualization_loop, this);
   }
   if (run_mode_ == SentryRunMode::Bridge) {
+    bridge_executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+    bridge_executor_->add_node(ros_node_);
+    bridge_executor_has_node_ = true;
     spin_thread_ = std::thread([this]() {
-      while (!quit_.load() && rclcpp::ok()) {
-        rclcpp::spin_some(ros_node_);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      }
+      // 阻塞式事件驱动 spin（底层 waitset/epoll），消除 1 ms sleep 轮询抖动
+      bridge_executor_->spin();
     });
   }
 }
@@ -330,6 +336,13 @@ void PipelineApp::join_threads()
   }
   if (spin_thread_.joinable()) {
     spin_thread_.join();
+  }
+  if (bridge_executor_) {
+    if (bridge_executor_has_node_ && ros_node_) {
+      bridge_executor_->remove_node(ros_node_);
+      bridge_executor_has_node_ = false;
+    }
+    bridge_executor_.reset();
   }
 }
 
@@ -374,6 +387,18 @@ void PipelineApp::visualization_loop()
 void PipelineApp::planner_loop()
 {
   utils::logger()->info("[Pipeline] 规划线程启动");
+  constexpr auto kPlanPeriod = std::chrono::milliseconds(10);
+  auto next_tick = std::chrono::steady_clock::now() + kPlanPeriod;
+  const auto sleep_next_tick = [&next_tick, kPlanPeriod]() {
+    const auto now = std::chrono::steady_clock::now();
+    if (next_tick <= now) {
+      // 超期则以当前时刻重锚，避免连续追赶导致控制脉冲拥塞
+      next_tick = now + kPlanPeriod;
+      return;
+    }
+    std::this_thread::sleep_until(next_tick);
+    next_tick += kPlanPeriod;
+  };
 
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
@@ -382,6 +407,7 @@ void PipelineApp::planner_loop()
 
     if (!planner_) {
       std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      next_tick = std::chrono::steady_clock::now() + kPlanPeriod;
       continue;
     }
 
@@ -397,12 +423,12 @@ void PipelineApp::planner_loop()
         hold_plan.fire = false;
         output_control(hold_plan, gs);
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      sleep_next_tick();
       continue;
     }
 
     if (target_queue.empty()) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      sleep_next_tick();
       continue;
     }
 
@@ -502,8 +528,7 @@ void PipelineApp::planner_loop()
       debug_pub_->publish(msg);
     }
 
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    sleep_next_tick();
   }
 
   utils::logger()->info("[Pipeline] 规划线程退出");
@@ -511,7 +536,14 @@ void PipelineApp::planner_loop()
 
 void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::SharedPtr msg)
 {
-  const auto rx_time = std::chrono::steady_clock::now();
+  const auto rx_steady = std::chrono::steady_clock::now();
+  const auto rx_sys = std::chrono::system_clock::now();
+  const int64_t msg_stamp_ns =
+    static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
+    static_cast<int64_t>(msg->header.stamp.nanosec);
+  // 还原 sentry_bridge 串口收到 0xB1 瞬间的 steady_clock 时刻，剥离 DDS 投递与调度抖动
+  const auto sample_time = tools::resolve_bridge_sample_time(rx_steady, rx_sys, msg_stamp_ns);
+
   const bool scalars_finite =
     std::isfinite(msg->yaw) && std::isfinite(msg->pitch) &&
     std::isfinite(msg->yaw_vel) && std::isfinite(msg->pitch_vel) &&
@@ -526,9 +558,9 @@ void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::Sh
     msg->orientation.z);
   const double q_norm = q_raw.norm();
   if (!scalars_finite || !quat_finite || !std::isfinite(q_norm) || q_norm < 1e-6) {
-    if (rx_time - bridge_last_invalid_warn_ > std::chrono::seconds(1)) {
+    if (rx_steady - bridge_last_invalid_warn_ > std::chrono::seconds(1)) {
       utils::logger()->warn("[Pipeline/Bridge] 丢弃非有限或零四元数的 /gimbal/state 样本");
-      bridge_last_invalid_warn_ = rx_time;
+      bridge_last_invalid_warn_ = rx_steady;
     }
     return;
   }
@@ -537,7 +569,7 @@ void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::Sh
   bool clear_stale_imu = false;
   {
     std::lock_guard<std::mutex> lock(bridge_state_mutex_);
-    if (bridge_has_state_ && (rx_time - bridge_last_state_time_) > bridge_state_timeout_) {
+    if (bridge_has_state_ && (rx_steady - bridge_last_state_time_) > bridge_state_timeout_) {
       clear_stale_imu = true;
     }
     bridge_state_.yaw = msg->yaw;
@@ -546,14 +578,14 @@ void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::Sh
     bridge_state_.pitch_vel = msg->pitch_vel;
     bridge_state_.bullet_speed = msg->bullet_speed;
     bridge_state_.bullet_count = msg->bullet_count;
-    bridge_last_state_time_ = rx_time;
+    bridge_last_state_time_ = rx_steady;
     bridge_has_state_ = true;
   }
   if (bridge_imu_buffer_) {
     if (clear_stale_imu) {
       bridge_imu_buffer_->clear();
     }
-    bridge_imu_buffer_->push(q_corrected, rx_time);
+    bridge_imu_buffer_->push(q_corrected, sample_time);
   }
 }
 

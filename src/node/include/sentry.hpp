@@ -18,6 +18,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include "app_config/app_config.hpp"
+#include "bridge_time_sync.hpp"
 #include "camera.hpp"
 #include "detect_node.hpp"
 #include "imu_snapshot_buffer.hpp"
@@ -85,6 +86,8 @@ private:
   std::unique_ptr<io::Sentry> sentry_;
   std::unique_ptr<shooter::Shooter> shooter_;
   rclcpp::Node::SharedPtr ros_node_;
+  std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> bridge_executor_;
+  bool bridge_executor_has_node_{false};
 
   // Debug所用的Topic
   rclcpp::Publisher<autoaim_msgs::msg::Debug>::SharedPtr debug_pub_;
