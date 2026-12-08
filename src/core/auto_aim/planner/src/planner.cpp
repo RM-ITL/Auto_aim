@@ -43,9 +43,9 @@ Planner::Planner(const app_config::PlannerConfig & config)
 // 子弹飞行时间补偿
 Plan Planner::plan(predict::Target target, double bullet_speed)
 {
-  // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 25) {
-    bullet_speed = 22;
+  // 0. Check bullet speed (显式拦截 NaN/Inf，避免非有限值绕过区间比较污染弹道)
+  if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
+    bullet_speed = 22.0;
   }
 
   // 1. Predict fly_time
@@ -329,13 +329,13 @@ Trajectory Planner::get_trajectory(predict::Target & target, double yaw0, double
 Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
 {
   reset_selection();
-  // 0. Check bullet speed
-  if (bullet_speed < 10 || bullet_speed > 25) {
-    bullet_speed = 22;
+  // 0. Check bullet speed (显式拦截 NaN/Inf)
+  if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
+    bullet_speed = 22.0;
   }
 
   // 1. Predict fly_time
-  Eigen::Vector3d xyz;
+  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   auto min_dist = 1e10;
   for (auto & xyza : target.armor_xyza_list()) {
     auto dist = xyza.head<2>().norm();
@@ -344,7 +344,9 @@ Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
       xyz = xyza.head<3>();
     }
   }
+  if (min_dist >= 1e10 || !xyz.allFinite()) { return {false}; }
   auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+  if (bullet_traj.unsolvable) { return {false}; }
   target.predict(bullet_traj.fly_time);
 
   // 2. Get trajectory

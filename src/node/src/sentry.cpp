@@ -60,10 +60,24 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   last_state_wait_log_time_(std::chrono::steady_clock::now())
 {
   ros_node_ = std::make_shared<rclcpp::Node>("sentry_node");
-  run_mode_name_ = ros_node_->declare_parameter<std::string>("run_mode", "direct");
+  // 哨兵默认走 bridge 模式（由 sentry_bridge 独占 /dev/gimbal，兼容单调自瞄与导航共机）；
+  // legacy direct 模式保留显式参数回退并打印弃用告警。
+  run_mode_name_ = ros_node_->declare_parameter<std::string>("run_mode", "bridge");
   run_mode_ = parse_run_mode(run_mode_name_);
   enable_visualization_ = ros_node_->declare_parameter<bool>(
-    "enable_visualization", run_mode_ == SentryRunMode::Direct);
+    "enable_visualization", false);
+  const double bridge_state_timeout_s =
+    ros_node_->declare_parameter<double>("bridge_state_timeout_s", 0.3);
+  const double bridge_imu_clamp_tolerance_s =
+    ros_node_->declare_parameter<double>("bridge_imu_clamp_tolerance_s", 0.02);
+  if (!std::isfinite(bridge_state_timeout_s) || bridge_state_timeout_s <= 0.0) {
+    throw std::invalid_argument("bridge_state_timeout_s 必须是有限正数");
+  }
+  if (!std::isfinite(bridge_imu_clamp_tolerance_s) || bridge_imu_clamp_tolerance_s < 0.0) {
+    throw std::invalid_argument("bridge_imu_clamp_tolerance_s 必须是有限非负数");
+  }
+  bridge_state_timeout_ = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(bridge_state_timeout_s));
   log_app_config("Pipeline", app_config);
 
   // Debug Topics
@@ -83,8 +97,28 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   shooter_ = std::make_unique<shooter::Shooter>(app_config.shooter);
 
   if (run_mode_ == SentryRunMode::Direct) {
+    utils::logger()->warn(
+      "[Pipeline] run_mode=direct 已弃用（哨兵串口统一由 sentry_bridge wire v4 独占）；"
+      "日常单调请使用 sentry_bridge autoaim_debug.launch.py + run_mode:=bridge");
     sentry_ = std::make_unique<io::Sentry>(app_config.sentry);
   } else {
+    if (app_config.sentry.q_calib) {
+      bridge_q_calib_ = app_config.sentry.q_calib->normalized();
+      utils::logger()->info(
+        "[Pipeline/Bridge] q_calib = ({:.6f}, {:.6f}, {:.6f}, {:.6f})",
+        bridge_q_calib_.w(), bridge_q_calib_.x(), bridge_q_calib_.y(), bridge_q_calib_.z());
+    } else {
+      bridge_q_calib_ = Eigen::Quaterniond::Identity();
+      utils::logger()->info("[Pipeline/Bridge] q_calib = identity (未配置 q_calib)");
+    }
+    bridge_image_imu_offset_ = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double>(app_config.sentry.image_imu_offset));
+    bridge_imu_buffer_ = std::make_unique<tools::ImuSnapshotBuffer>(
+      1000, bridge_imu_clamp_tolerance_s);
+    utils::logger()->info(
+      "[Pipeline/Bridge] image_imu_offset = {:.6f} s, state_timeout = {:.3f} s, imu_clamp = {:.3f} s",
+      app_config.sentry.image_imu_offset, bridge_state_timeout_s, bridge_imu_clamp_tolerance_s);
+
     gimbal_cmd_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::GimbalCmd>(
       "/gimbal/cmd", rclcpp::QoS(10));
     gimbal_state_sub_ = ros_node_->create_subscription<autoaim_msgs::msg::GimbalState>(
@@ -136,7 +170,7 @@ int PipelineApp::run()
 
     if (!has_runtime_state()) {
       auto now = std::chrono::steady_clock::now();
-      if (utils::delta_time(last_state_wait_log_time_, now) >= 1.0) {
+      if (utils::delta_time(now, last_state_wait_log_time_) >= 1.0) {
         utils::logger()->warn("[Pipeline] 尚未收到有效状态输入，等待中...");
         last_state_wait_log_time_ = now;
       }
@@ -351,6 +385,22 @@ void PipelineApp::planner_loop()
       continue;
     }
 
+    if (!has_runtime_state()) {
+      // 状态缺失或超时：fail-closed 停止输出追踪与开火，并清空过期目标缓存与选板状态，
+      // 防止重连瞬间把断流前残留目标做长跨度外推。
+      target_queue.clear();
+      planner_->plan(std::optional<tracker::TargetVariant>{std::nullopt}, 0.0);
+      if (run_mode_ == SentryRunMode::Bridge && gimbal_cmd_pub_) {
+        auto gs = runtime_state();
+        plan::Plan hold_plan{};
+        hold_plan.control = false;
+        hold_plan.fire = false;
+        output_control(hold_plan, gs);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+
     if (target_queue.empty()) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
@@ -362,21 +412,26 @@ void PipelineApp::planner_loop()
 
     auto plan_result = planner_->plan(target, gs.bullet_speed);
 
-    if (target.has_value()) {
+    // 先做有限性安全兜底，再进入 checkfire，避免非有限规划角进入角度归约
+    bool safe = plan_result.control
+        && std::isfinite(static_cast<float>(plan_result.yaw))
+        && std::isfinite(static_cast<float>(plan_result.pitch));
+
+    if (safe && target.has_value()) {
       bool enable_shoot = shooter_->checkfire(
         plan_result.yaw, plan_result.pitch, gs, target.value());
       plan_result.fire = plan_result.fire && enable_shoot;
+    } else {
+      plan_result.fire = false;
     }
 
-    // 安全兜底：control=true 但值含 NaN 时回退到 gs
-    bool safe = plan_result.control
-        && std::isfinite(plan_result.yaw)
-        && std::isfinite(plan_result.pitch);
-
     const bool fire = plan_result.fire && safe;
-    const float send_yaw = safe ? static_cast<float>(plan_result.yaw) : gs.yaw;
-    const float send_pitch = safe ? static_cast<float>(plan_result.pitch) : gs.pitch;
-    const float send_yaw_vel = safe ? static_cast<float>(plan_result.yaw_vel) : 0.0f;
+    const float send_yaw = safe ? static_cast<float>(plan_result.yaw)
+                                : (std::isfinite(gs.yaw) ? gs.yaw : 0.0f);
+    const float send_pitch = safe ? static_cast<float>(plan_result.pitch)
+                                  : (std::isfinite(gs.pitch) ? gs.pitch : 0.0f);
+    const float send_yaw_vel = safe && std::isfinite(static_cast<float>(plan_result.yaw_vel))
+                                 ? static_cast<float>(plan_result.yaw_vel) : 0.0f;
     if (!safe && plan_result.control) {
       utils::logger()->warn(
         "[Pipeline] 安全回退: plan值异常 yaw={:.4f} pitch={:.4f}, 回退到gs yaw={:.4f} pitch={:.4f}",
@@ -425,8 +480,12 @@ void PipelineApp::planner_loop()
       msg.enable_control = safe;
       msg.fire = fire;
       msg.fire_rate = fire_rate;
-      msg.yaw_offest = send_yaw - gs.yaw;
-      msg.pitch_offset = send_pitch - gs.pitch;
+      msg.yaw_offest = (std::isfinite(send_yaw) && std::isfinite(gs.yaw))
+                         ? static_cast<float>(utils::limit_rad(send_yaw - gs.yaw))
+                         : 0.0f;
+      msg.pitch_offset = (std::isfinite(send_pitch) && std::isfinite(gs.pitch))
+                           ? (send_pitch - gs.pitch)
+                           : 0.0f;
       msg.yaw = send_yaw;
       msg.pitch = send_pitch;
       msg.yaw_gimbal = gs.yaw;
@@ -452,27 +511,50 @@ void PipelineApp::planner_loop()
 
 void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::SharedPtr msg)
 {
-  std::lock_guard<std::mutex> lock(bridge_state_mutex_);
-
-  bridge_state_.yaw = msg->yaw;
-  bridge_state_.pitch = msg->pitch;
-  bridge_state_.yaw_vel = msg->yaw_vel;
-  bridge_state_.pitch_vel = msg->pitch_vel;
-  bridge_state_.bullet_speed = msg->bullet_speed;
-  bridge_state_.bullet_count = msg->bullet_count;
-
-  Eigen::Quaterniond q(
+  const auto rx_time = std::chrono::steady_clock::now();
+  const bool scalars_finite =
+    std::isfinite(msg->yaw) && std::isfinite(msg->pitch) &&
+    std::isfinite(msg->yaw_vel) && std::isfinite(msg->pitch_vel) &&
+    std::isfinite(msg->bullet_speed);
+  const bool quat_finite =
+    std::isfinite(msg->orientation.w) && std::isfinite(msg->orientation.x) &&
+    std::isfinite(msg->orientation.y) && std::isfinite(msg->orientation.z);
+  const Eigen::Quaterniond q_raw(
     msg->orientation.w,
     msg->orientation.x,
     msg->orientation.y,
     msg->orientation.z);
-  if (q.norm() < 1e-6) {
-    bridge_orientation_ = Eigen::Quaterniond::Identity();
-  } else {
-    bridge_orientation_ = q.normalized();
+  const double q_norm = q_raw.norm();
+  if (!scalars_finite || !quat_finite || !std::isfinite(q_norm) || q_norm < 1e-6) {
+    if (rx_time - bridge_last_invalid_warn_ > std::chrono::seconds(1)) {
+      utils::logger()->warn("[Pipeline/Bridge] 丢弃非有限或零四元数的 /gimbal/state 样本");
+      bridge_last_invalid_warn_ = rx_time;
+    }
+    return;
   }
 
-  bridge_has_state_ = true;
+  const Eigen::Quaterniond q_corrected = (bridge_q_calib_ * q_raw.normalized()).normalized();
+  bool clear_stale_imu = false;
+  {
+    std::lock_guard<std::mutex> lock(bridge_state_mutex_);
+    if (bridge_has_state_ && (rx_time - bridge_last_state_time_) > bridge_state_timeout_) {
+      clear_stale_imu = true;
+    }
+    bridge_state_.yaw = msg->yaw;
+    bridge_state_.pitch = msg->pitch;
+    bridge_state_.yaw_vel = msg->yaw_vel;
+    bridge_state_.pitch_vel = msg->pitch_vel;
+    bridge_state_.bullet_speed = msg->bullet_speed;
+    bridge_state_.bullet_count = msg->bullet_count;
+    bridge_last_state_time_ = rx_time;
+    bridge_has_state_ = true;
+  }
+  if (bridge_imu_buffer_) {
+    if (clear_stale_imu) {
+      bridge_imu_buffer_->clear();
+    }
+    bridge_imu_buffer_->push(q_corrected, rx_time);
+  }
 }
 
 bool PipelineApp::has_runtime_state() const
@@ -481,7 +563,10 @@ bool PipelineApp::has_runtime_state() const
     return sentry_ != nullptr;
   }
   std::lock_guard<std::mutex> lock(bridge_state_mutex_);
-  return bridge_has_state_;
+  if (!bridge_has_state_) {
+    return false;
+  }
+  return (std::chrono::steady_clock::now() - bridge_last_state_time_) <= bridge_state_timeout_;
 }
 
 io::GimbalState PipelineApp::runtime_state() const
@@ -498,23 +583,43 @@ std::optional<Eigen::Quaterniond> PipelineApp::runtime_orientation(std::chrono::
   if (run_mode_ == SentryRunMode::Direct) {
     return sentry_->q_for_image(timestamp);  // optional：无有效样本则 nullopt
   }
-  std::lock_guard<std::mutex> lock(bridge_state_mutex_);
-  return bridge_orientation_;  // 桥接模式姿态来自 ROS 话题，始终有值
+  if (!bridge_imu_buffer_) {
+    return std::nullopt;
+  }
+  auto q_opt = bridge_imu_buffer_->interpolate(timestamp - bridge_image_imu_offset_);
+  if (!q_opt) {
+    const auto fail_count = bridge_interp_fail_count_.fetch_add(1) + 1;
+    const auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> warn_lock(bridge_warn_mutex_);
+    if (now - bridge_last_interp_warn_ > std::chrono::seconds(1)) {
+      utils::logger()->warn(
+        "[Pipeline/Bridge] 图像时刻姿态插值无有效样本，丢帧(累计 {} 次)——检查 /gimbal/state 频率与延迟",
+        fail_count);
+      bridge_last_interp_warn_ = now;
+    }
+  }
+  return q_opt;
 }
 
 void PipelineApp::output_control(const plan::Plan & plan_result, const io::GimbalState & gs)
 {
   const bool safe = plan_result.control &&
-    std::isfinite(plan_result.yaw) &&
-    std::isfinite(plan_result.pitch);
+    std::isfinite(static_cast<float>(plan_result.yaw)) &&
+    std::isfinite(static_cast<float>(plan_result.pitch));
 
   const bool fire = plan_result.fire && safe;
-  const float send_yaw = safe ? static_cast<float>(plan_result.yaw) : gs.yaw;
-  const float send_pitch = safe ? static_cast<float>(plan_result.pitch) : gs.pitch;
-  const float send_yaw_vel = safe ? static_cast<float>(plan_result.yaw_vel) : 0.0f;
-  const float send_pitch_vel = safe ? static_cast<float>(plan_result.pitch_vel) : 0.0f;
-  const float send_yaw_acc = safe ? static_cast<float>(plan_result.yaw_acc) : 0.0f;
-  const float send_pitch_acc = safe ? static_cast<float>(plan_result.pitch_acc) : 0.0f;
+  const auto finite_or_zero = [](double v) {
+    const float f = static_cast<float>(v);
+    return std::isfinite(f) ? f : 0.0f;
+  };
+  const float send_yaw = safe ? static_cast<float>(plan_result.yaw)
+                              : (std::isfinite(gs.yaw) ? gs.yaw : 0.0f);
+  const float send_pitch = safe ? static_cast<float>(plan_result.pitch)
+                                : (std::isfinite(gs.pitch) ? gs.pitch : 0.0f);
+  const float send_yaw_vel = safe ? finite_or_zero(plan_result.yaw_vel) : 0.0f;
+  const float send_pitch_vel = safe ? finite_or_zero(plan_result.pitch_vel) : 0.0f;
+  const float send_yaw_acc = safe ? finite_or_zero(plan_result.yaw_acc) : 0.0f;
+  const float send_pitch_acc = safe ? finite_or_zero(plan_result.pitch_acc) : 0.0f;
 
   if (run_mode_ == SentryRunMode::Direct) {
     const uint8_t send_mode = safe ? static_cast<uint8_t>(fire ? 2 : 1) : static_cast<uint8_t>(0);
@@ -557,7 +662,8 @@ int main(int argc, char ** argv)
   }
 
   if (show_help) {
-    std::cout << "用法: ros2 run pipeline sentry_node [config-path] [--ros-args -p run_mode:=direct|bridge]\n";
+    std::cout << "用法: ros2 run pipeline sentry_node [config-path] [--ros-args -p run_mode:=bridge|direct]\n";
+    std::cout << "默认 run_mode:=bridge（串口由 ITL_SentryNav/sentry_bridge 独占）\n";
     return 0;
   }
 

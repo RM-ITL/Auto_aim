@@ -2,15 +2,15 @@
 # ============================================================
 # ITL_AutoAim 节点启动脚本
 #
-# 默认面向哨兵直连自瞄入口：
+# 默认面向哨兵桥接自瞄入口（串口由 ITL_SentryNav/sentry_bridge 独占）：
 #   ./scripts/start_node.sh
 #   ./scripts/start_node.sh pipeline sentry_node
 #
 # 普通车入口示例：
 #   ./scripts/start_node.sh pipeline standard3_node
 #
-# 哨兵桥接模式示例：
-#   ./scripts/start_node.sh pipeline sentry_node src/config/sentry.yaml --ros-args -p run_mode:=bridge
+# 哨兵历史直连回退示例（已弃用，与 sentry_bridge 互斥）：
+#   ./scripts/start_node.sh pipeline sentry_node src/config/sentry.yaml --ros-args -p run_mode:=direct
 # ============================================================
 
 set -euo pipefail
@@ -82,10 +82,13 @@ should_wait_for_serial() {
         always) return 0 ;;
         never) return 1 ;;
         auto)
-            if [[ "${NODE}" == "sentry_node" && "${extra_args_joined}" == *"run_mode:=bridge"* ]]; then
+            if [[ "${NODE}" == "sentry_node" ]]; then
+                if [[ "${extra_args_joined}" == *"run_mode:=direct"* ]]; then
+                    return 0
+                fi
                 return 1
             fi
-            if [[ "${NODE}" == "sentry_node" || "${NODE}" == "standard3_node" || "${NODE}" == "hero_node" ]]; then
+            if [[ "${NODE}" == "standard3_node" || "${NODE}" == "hero_node" ]]; then
                 return 0
             fi
             return 1
@@ -115,6 +118,14 @@ check_workspace() {
 # ==================== 主流程 ====================
 
 main() {
+    case "${WAIT_FOR_SERIAL}" in
+        auto|always|never) ;;
+        *)
+            log "错误: WAIT_FOR_SERIAL 只能是 auto / always / never（当前: ${WAIT_FOR_SERIAL}）"
+            exit 2
+            ;;
+    esac
+
     log "========== ITL_AutoAim 启动脚本 =========="
     log "工作区: ${WORKSPACE_DIR}"
     log "目标: ros2 run ${PACKAGE} ${NODE} ${EXTRA_ARGS[*]:-}"

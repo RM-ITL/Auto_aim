@@ -20,6 +20,7 @@
 #include "app_config/app_config.hpp"
 #include "camera.hpp"
 #include "detect_node.hpp"
+#include "imu_snapshot_buffer.hpp"
 #include "solver_node.hpp"
 #include "thread_safe_queue.hpp"
 #include "tracker.hpp"
@@ -70,7 +71,7 @@ private:
   void gimbal_state_callback(const autoaim_msgs::msg::GimbalState::SharedPtr msg);
   bool has_runtime_state() const;
   io::GimbalState runtime_state() const;
-  // Direct 模式下姿态来自 sentry_->q_for_image，无有效样本时返回 nullopt（上层丢帧）。
+  // Direct 与 Bridge 模式均通过 ImuSnapshotBuffer 按图像曝光时刻插值，无有效样本时返回 nullopt（上层丢帧）。
   std::optional<Eigen::Quaterniond> runtime_orientation(std::chrono::steady_clock::time_point timestamp) const;
   void output_control(const plan::Plan & plan_result, const io::GimbalState & gs);
 
@@ -124,13 +125,21 @@ private:
   std::chrono::steady_clock::time_point last_gs_time_;
   bool gs_initialized_{false};
 
-  SentryRunMode run_mode_{SentryRunMode::Direct};
-  std::string run_mode_name_{"direct"};
+  SentryRunMode run_mode_{SentryRunMode::Bridge};
+  std::string run_mode_name_{"bridge"};
 
   mutable std::mutex bridge_state_mutex_;
   bool bridge_has_state_{false};
+  std::chrono::steady_clock::time_point bridge_last_state_time_{};
+  std::chrono::steady_clock::duration bridge_state_timeout_{std::chrono::milliseconds(300)};
   io::GimbalState bridge_state_{};
-  Eigen::Quaterniond bridge_orientation_{Eigen::Quaterniond::Identity()};
+  Eigen::Quaterniond bridge_q_calib_{Eigen::Quaterniond::Identity()};
+  std::chrono::steady_clock::duration bridge_image_imu_offset_{0};
+  std::unique_ptr<tools::ImuSnapshotBuffer> bridge_imu_buffer_;
+  mutable std::atomic<uint64_t> bridge_interp_fail_count_{0};
+  mutable std::mutex bridge_warn_mutex_;
+  mutable std::chrono::steady_clock::time_point bridge_last_interp_warn_{};
+  std::chrono::steady_clock::time_point bridge_last_invalid_warn_{};
 };
 
 }  // namespace Application

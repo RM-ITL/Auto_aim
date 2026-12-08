@@ -28,10 +28,21 @@ namespace tools
 class ImuSnapshotBuffer
 {
 public:
-  // capacity: 环形缓冲深度；clamp_tolerance_s: 允许零阶保持外推的最大间隙(秒)。
-  explicit ImuSnapshotBuffer(std::size_t capacity = 1000, double clamp_tolerance_s = 0.010)
-  : capacity_(capacity == 0 ? 1 : capacity), clamp_tolerance_s_(clamp_tolerance_s)
+  // capacity: 环形缓冲深度；clamp_tolerance_s: 允许零阶保持外推的最大间隙(秒)；
+  // max_interp_gap_s: 区间内相邻两样本允许 slerp 的最大间隔(秒)，防止断流重连后跨大缺口伪插值。
+  explicit ImuSnapshotBuffer(
+    std::size_t capacity = 1000, double clamp_tolerance_s = 0.010,
+    double max_interp_gap_s = 0.10)
+  : capacity_(capacity == 0 ? 1 : capacity),
+    clamp_tolerance_s_(clamp_tolerance_s),
+    max_interp_gap_s_(std::max(max_interp_gap_s, 2.0 * clamp_tolerance_s))
   {
+  }
+
+  void clear()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    buf_.clear();
   }
 
   void push(const Eigen::Quaterniond & q, std::chrono::steady_clock::time_point t)
@@ -61,6 +72,14 @@ public:
       const Sample & b = *it;
       const Sample & a = *(it - 1);
       double denom = sec(b.t - a.t);
+      if (denom > max_interp_gap_s_) {
+        // 断流缺口过大：禁止跨缺口伪 slerp，仅在贴近某一端(<= clamp_tolerance_s_)时取最近端。
+        const double dist_a = sec(t - a.t);
+        const double dist_b = sec(b.t - t);
+        if (dist_a <= clamp_tolerance_s_ && dist_a <= dist_b) return a.q;
+        if (dist_b <= clamp_tolerance_s_) return b.q;
+        return std::nullopt;
+      }
       double k = denom > 1e-9 ? sec(t - a.t) / denom : 0.0;
       k = std::clamp(k, 0.0, 1.0);
       return a.q.slerp(k, b.q).normalized();
@@ -106,6 +125,7 @@ private:
   std::deque<Sample> buf_;
   std::size_t capacity_;
   double clamp_tolerance_s_;
+  double max_interp_gap_s_;
 };
 
 }  // namespace tools

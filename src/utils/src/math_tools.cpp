@@ -7,9 +7,14 @@ namespace utils
 {
 double limit_rad(double angle)
 {
-  while (angle > CV_PI) angle -= 2 * CV_PI;
-  while (angle <= -CV_PI) angle += 2 * CV_PI;
-  return angle;
+  if (!std::isfinite(angle)) {
+    return angle;
+  }
+  double r = std::remainder(angle, 2.0 * CV_PI);
+  if (r <= -CV_PI) {
+    r += 2.0 * CV_PI;
+  }
+  return r;
 }
 
 Eigen::Vector3d eulers(Eigen::Quaterniond q, int axis0, int axis1, int axis2, bool extrinsic)

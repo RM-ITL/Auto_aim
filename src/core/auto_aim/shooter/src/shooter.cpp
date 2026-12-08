@@ -37,10 +37,17 @@ bool Shooter::shoot(
   // 获取aimer的debug_aim_point来判断瞄准点是否有效
   const auto & aim_point = aimer.debug_aim_point;
 
+  if (
+    !std::isfinite(command.yaw) || !std::isfinite(last_command_.yaw) ||
+    !std::isfinite(gimbal_pos[0]) || !std::isfinite(tolerance) || tolerance <= 0.0) {
+    last_command_ = command;
+    return false;
+  }
+
   // tools::logger()->debug("d(command.yaw) is {:.4f}", std::abs(last_command_.yaw - command.yaw));
   if (
-    std::abs(last_command_.yaw - command.yaw) < tolerance * 2 &&  //此时认为command突变不应该射击
-    std::abs(gimbal_pos[0] - last_command_.yaw) < tolerance &&    //应该减去上一次command的yaw值
+    std::abs(utils::limit_rad(last_command_.yaw - command.yaw)) < tolerance * 2 &&  // 此时认为command突变不应该射击
+    std::abs(utils::limit_rad(gimbal_pos[0] - last_command_.yaw)) < tolerance &&    // 应该减去上一次command的yaw值
     aim_point.valid) {
     last_command_ = command;
     return true;
@@ -55,15 +62,23 @@ bool Shooter::checkfire(
   const io::GimbalState & gs,
   const TargetVariant & target)
 {
+  if (
+    !std::isfinite(cmd_yaw) || !std::isfinite(cmd_pitch) ||
+    !std::isfinite(gs.yaw) || !std::isfinite(gs.pitch)) {
+    return false;
+  }
   auto ekf_x = std::visit([](const auto & t) { return t.ekf_x(); }, target);
   double distance = std::sqrt(utils::square(ekf_x[0]) + utils::square(ekf_x[2]));
   double tolerance = distance > judge_distance_ ? second_tolerance_ : first_tolerance_;
+  if (!std::isfinite(tolerance) || tolerance <= 0.0) {
+    return false;
+  }
 
-  double yaw_offset = cmd_yaw - gs.yaw;
+  double yaw_offset = utils::limit_rad(cmd_yaw - gs.yaw);
   double pitch_offset = cmd_pitch - gs.pitch;
   double normalized_error =
     (yaw_offset * yaw_offset + pitch_offset * pitch_offset) / (tolerance * tolerance);
-  return normalized_error < 1.0;
+  return std::isfinite(normalized_error) && normalized_error < 1.0;
 }
 
 }  // namespace shooter

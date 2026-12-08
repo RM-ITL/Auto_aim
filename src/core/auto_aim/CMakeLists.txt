@@ -429,6 +429,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_yaw_optimizer PRIVATE auto_aim_solver)
   add_test(NAME test_yaw_optimizer COMMAND test_yaw_optimizer
     ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
+
+  add_executable(test_shooter_planner_edge tests/test_shooter_planner_edge.cpp)
+  target_link_libraries(test_shooter_planner_edge PRIVATE auto_aim_shooter auto_aim_planner app_config::app_config)
+  add_test(NAME test_shooter_planner_edge COMMAND test_shooter_planner_edge
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sentry.yaml)
 endif()
 
 ament_package()
