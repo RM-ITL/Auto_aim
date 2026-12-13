@@ -48,32 +48,53 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
     bullet_speed = 22.0;
   }
 
-  // 1. Predict fly_time
-  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
-  auto min_dist = 1e10;
-  const auto plates = target.armor_xyza_list();
-  for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
-    if (target.single_plate_mode && i != target.last_id) continue;
-    const double distance = plates[i].head<2>().norm();
-    if (distance < min_dist) { min_dist = distance; xyz = plates[i].head<3>(); }
+  // 1. Predict fly_time（3 轮不动点迭代闭合飞行时间与目标位移，收敛阈 1 ms，强拦截非有限/零距/发散飞时）
+  constexpr double kMinPlanDistance = 1e-3;
+  constexpr double kMaxFlyTime = 2.0;
+  double fly_time = 0.0;
+  for (int iter = 0; iter < 3; ++iter) {
+    predict::Target pred = target;
+    if (fly_time > 0.0) pred.predict(fly_time);
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    double min_dist = 1e10;
+    const auto plates = pred.armor_xyza_list();
+    for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
+      if (pred.single_plate_mode && i != pred.last_id) continue;
+      if (!plates[i].allFinite()) continue;
+      const double distance = plates[i].head<2>().norm();
+      if (distance < min_dist) { min_dist = distance; xyz = plates[i].head<3>(); }
+    }
+    if (!std::isfinite(min_dist) || min_dist <= kMinPlanDistance || min_dist >= 1e10 || !xyz.allFinite()) {
+      reset_selection();
+      return {false};
+    }
+    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+    if (
+      bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
+      !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
+      bullet_traj.fly_time > kMaxFlyTime) {
+      reset_selection();
+      return {false};
+    }
+    const double next_fly_time = bullet_traj.fly_time;
+    const bool converged = std::abs(next_fly_time - fly_time) < 1e-3;
+    fly_time = next_fly_time;
+    if (converged) break;
   }
-  if (min_dist >= 1e10 || !xyz.allFinite()) { reset_selection(); return {false}; }
-  auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
-  if (bullet_traj.unsolvable) { reset_selection(); return {false}; }
-  target.predict(bullet_traj.fly_time);
+  target.predict(fly_time);
 
   // 2. Get trajectory
   double yaw0;
   int plan_aim_id = -1;
+  double aim_plate_dist = 0.0;
+  double aim_plate_cos_inc = 1.0;
   Trajectory traj;
   try {
     select_plate(target);  // Assess visibility at the predicted projectile arrival time.
     yaw0 = aim(target, bullet_speed)(0);
     plan_aim_id = aim_sel_id_;
-    // utils::logger()->debug(
-    //   "yaw0为:{:.3f}",
-    //   yaw0
-    // );
+    aim_plate_dist = debug_xyza.head<2>().norm();
+    aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
@@ -99,6 +120,8 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
   Plan plan;
   plan.control = true;
   plan.aim_plate_index = plan_aim_id;
+  plan.aim_plate_dist = static_cast<float>(aim_plate_dist);
+  plan.aim_plate_cos_inc = static_cast<float>(aim_plate_cos_inc);
 
   plan.target_yaw = utils::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
@@ -120,7 +143,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
   const bool command_jump = command_valid_ &&
     (std::abs(utils::limit_rad(plan.yaw - last_command_yaw_)) > max_fire_aim_jump_ ||
      std::abs(plan.pitch - last_command_pitch_) > max_fire_aim_jump_);
-  const bool settling = utils::delta_time(target.observed_at(), selected_since_) < plate_switch_hold_time_;
+  const bool settling = utils::delta_time(target.observed_at(), selected_since_) < selection_settling_time_;
   plan.fire = plan.fire && !target.transitioning() && !settling && !command_jump;
   last_command_yaw_ = plan.yaw;
   last_command_pitch_ = plan.pitch;
@@ -223,13 +246,21 @@ void Planner::reset_selection()
 {
   selected_plate_ = pending_plate_ = -1;
   have_selection_ = command_valid_ = false;
+  selection_settling_time_ = plate_switch_hold_time_;
+}
+
+double Planner::plate_cos_incidence(const Eigen::Vector4d & p) const
+{
+  if (!p.allFinite()) return -1.0;
+  const double dist = p.head<2>().norm();
+  if (dist <= 1e-6) return -1.0;
+  // The model's outward normal is -[cos(yaw), sin(yaw)], ray from plate to origin is -p.head<2>() / dist.
+  return (p[0] * std::cos(p[3]) + p[1] * std::sin(p[3])) / dist;
 }
 
 bool Planner::plate_visible(const Eigen::Vector4d & p) const
 {
-  // The model's outward normal is -[cos(yaw), sin(yaw)].
-  return p.allFinite() && p.head<2>().norm() > 1e-6 &&
-    p[0] * std::cos(p[3]) + p[1] * std::sin(p[3]) > 0.0;
+  return plate_cos_incidence(p) > 0.0;
 }
 
 void Planner::select_plate(const predict::Target & target)
@@ -246,30 +277,61 @@ void Planner::select_plate(const predict::Target & target)
   if (new_track) reset_selection();
   int best = -1;
   double best_distance = 1e10;
+  int best_facing = -1;
+  double best_cos = -1.0;
   for (std::size_t i = 0; i < plates.size(); ++i) {
-    if (!plate_visible(plates[i])) continue;
+    const double c = plate_cos_incidence(plates[i]);
+    if (c <= 0.0) continue;
     const double distance = plates[i].head<2>().norm();
     if (distance < best_distance) { best_distance = distance; best = static_cast<int>(i); }
+    if (c > best_cos) { best_cos = c; best_facing = static_cast<int>(i); }
   }
   if (best < 0) best = target.last_id;
   if (best < 0 || best >= static_cast<int>(plates.size()))
     throw std::runtime_error("No valid plate for planning");
+
+  // 转速自适应切板滞回：静态/低速保留完整 plate_switch_hold_time_ 防临界抖动；
+  // 随 |omega| 平滑收窄滞回并在旋转旧板转入 >60° 侧刃时直接切向最正对的新板（不受长短轴距离差阻挡）。
+  const double abs_omega = std::abs(target.ekf_x()[7]);
+  const bool spinning = std::isfinite(abs_omega) && abs_omega >= 1.0;
+  const double omega_scale = std::isfinite(abs_omega) && abs_omega > 1e-3 ? abs_omega : 1e-3;
+  const double smooth_hold = std::min(plate_switch_hold_time_, std::max(0.015, 0.10 / omega_scale));
+  const double alpha = std::isfinite(abs_omega) ? std::clamp((abs_omega - 0.5) / 1.0, 0.0, 1.0) : 0.0;
+  const double eff_hold = plate_switch_hold_time_ * (1.0 - alpha) + smooth_hold * alpha;
+  const double eff_margin =
+    plate_switch_margin_ * (1.0 - alpha) + std::min(plate_switch_margin_, 0.01) * alpha;
+
   const bool force_observed = target.single_plate_mode || model_changed || target.transitioning();
   int next = selected_plate_;
-  if (force_observed) next = target.last_id;
-  else if (new_track || selected_plate_ < 0 || selected_plate_ >= static_cast<int>(plates.size()) ||
-           !plate_visible(plates[selected_plate_])) next = best;
-  else if (best != selected_plate_ &&
-           plates[best].head<2>().norm() + plate_switch_margin_ < plates[selected_plate_].head<2>().norm()) {
+  if (force_observed) {
+    next = target.last_id;
+  } else if (
+    new_track || selected_plate_ < 0 || selected_plate_ >= static_cast<int>(plates.size()) ||
+    !plate_visible(plates[selected_plate_])) {
+    next = best;
+  } else if (
+    spinning && best_facing >= 0 && best_facing != selected_plate_ &&
+    plate_cos_incidence(plates[selected_plate_]) < 0.5 &&
+    best_cos > plate_cos_incidence(plates[selected_plate_]) + 0.05) {
+    // 旋转中旧板入射角已超过 60°（有效水平宽度萎缩 >50%），立即切往最正对的新板。
+    next = best_facing;
+  } else if (
+    best != selected_plate_ &&
+    plates[best].head<2>().norm() + eff_margin < plates[selected_plate_].head<2>().norm()) {
     if (pending_plate_ != best) { pending_plate_ = best; pending_since_ = stamp; }
-    if (utils::delta_time(stamp, pending_since_) >= plate_switch_hold_time_ &&
-        utils::delta_time(stamp, selected_since_) >= plate_switch_hold_time_) next = best;
-  } else pending_plate_ = -1;
+    if (utils::delta_time(stamp, pending_since_) >= eff_hold &&
+        utils::delta_time(stamp, selected_since_) >= eff_hold) next = best;
+  } else {
+    pending_plate_ = -1;
+  }
 
   if (next != selected_plate_ || model_changed || new_track) {
     selected_plate_ = next;
     selected_since_ = stamp;
     pending_plate_ = -1;
+    // 模型切换/新起跟保持完整 settling 禁火保护；高速小陀螺正常切板仅保持 eff_hold，
+    // 云台是否物理到位由 Shooter::checkfire 的物理弦宽容差把关。
+    selection_settling_time_ = (model_changed || new_track) ? plate_switch_hold_time_ : eff_hold;
   }
   if (force_observed) pending_plate_ = -1;
   have_selection_ = true;
@@ -285,14 +347,21 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double 
   double yaw;
 
   const auto xyza = target.armor_xyza_list().at(selected_plate_);
+  if (!xyza.allFinite()) throw std::runtime_error("Non-finite armor pose!");
   xyz = xyza.head<3>();
   yaw = xyza[3];
   aim_sel_id_ = selected_plate_;
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
+  const double horiz_dist = xyz.head<2>().norm();
+  if (!std::isfinite(horiz_dist) || horiz_dist <= 1e-3) {
+    throw std::runtime_error("Degenerate target distance!");
+  }
   auto azim = std::atan2(xyz.y(), xyz.x());
-  auto bullet_traj = utils::Trajectory(bullet_speed, xyz.head<2>().norm(), xyz.z());
-  if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
+  auto bullet_traj = utils::Trajectory(bullet_speed, horiz_dist, xyz.z());
+  if (bullet_traj.unsolvable || !std::isfinite(bullet_traj.pitch) || !std::isfinite(bullet_traj.fly_time)) {
+    throw std::runtime_error("Unsolvable bullet trajectory!");
+  }
 
   return {utils::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }
@@ -338,24 +407,36 @@ Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
   Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   auto min_dist = 1e10;
   for (auto & xyza : target.armor_xyza_list()) {
+    if (!xyza.allFinite()) continue;
     auto dist = xyza.head<2>().norm();
     if (dist < min_dist) {
       min_dist = dist;
       xyz = xyza.head<3>();
     }
   }
-  if (min_dist >= 1e10 || !xyz.allFinite()) { return {false}; }
+  if (!std::isfinite(min_dist) || min_dist <= 1e-3 || min_dist >= 1e10 || !xyz.allFinite()) {
+    return {false};
+  }
   auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
-  if (bullet_traj.unsolvable) { return {false}; }
+  if (
+    bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
+    !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
+    bullet_traj.fly_time > 2.0) {
+    return {false};
+  }
   target.predict(bullet_traj.fly_time);
 
   // 2. Get trajectory
   double yaw0;
   int plan_aim_id = -1;
+  double aim_plate_dist = 0.0;
+  double aim_plate_cos_inc = 1.0;
   Trajectory traj;
   try {
     yaw0 = aim(target, bullet_speed)(0);
     plan_aim_id = aim_sel_id_;
+    aim_plate_dist = debug_xyza.head<2>().norm();
+    aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
     traj = get_trajectory(target, yaw0, bullet_speed);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable outpost target {:.2f}", bullet_speed);
@@ -380,6 +461,8 @@ Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
   Plan plan;
   plan.control = true;
   plan.aim_plate_index = plan_aim_id;
+  plan.aim_plate_dist = static_cast<float>(aim_plate_dist);
+  plan.aim_plate_cos_inc = static_cast<float>(aim_plate_cos_inc);
 
   plan.target_yaw = utils::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   
@@ -405,13 +488,14 @@ Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
 
 Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, double bullet_speed)
 {
-  Eigen::Vector3d xyz;
-  double yaw;
+  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+  double yaw = 0.0;
   auto min_dist = 1e10;
 
   const auto armor_xyza_list = target.armor_xyza_list();
   for (int i = 0; i < static_cast<int>(armor_xyza_list.size()); ++i) {
     const auto & xyza = armor_xyza_list[i];
+    if (!xyza.allFinite()) continue;
     auto dist = xyza.head<2>().norm();
     if (dist < min_dist) {
       min_dist = dist;
@@ -420,11 +504,16 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, 
       aim_sel_id_ = i;
     }
   }
+  if (!std::isfinite(min_dist) || min_dist <= 1e-3 || min_dist >= 1e10) {
+    throw std::runtime_error("Degenerate outpost distance!");
+  }
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
   auto azim = std::atan2(xyz.y(), xyz.x());
   auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
-  if (bullet_traj.unsolvable) throw std::runtime_error("Unsolvable bullet trajectory!");
+  if (bullet_traj.unsolvable || !std::isfinite(bullet_traj.pitch) || !std::isfinite(bullet_traj.fly_time)) {
+    throw std::runtime_error("Unsolvable bullet trajectory!");
+  }
 
   return {utils::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }

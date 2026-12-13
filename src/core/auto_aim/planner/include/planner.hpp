@@ -34,6 +34,8 @@ struct Plan
   float pitch_vel = 0.F;
   float pitch_acc = 0.F;
   int aim_plate_index = -1;
+  float aim_plate_dist = 0.F;     // 预测到达时刻被选装甲板水平距离 (m)，<=0 表示未提供
+  float aim_plate_cos_inc = 1.F;  // 预测到达时刻被选装甲板法向入射余弦
 };
 
 class Planner
@@ -63,12 +65,14 @@ private:
   std::chrono::steady_clock::time_point pending_since_{}, selected_since_{};
   predict::TrackingModelType selection_model_ = predict::TrackingModelType::Vehicle11D;
   int selection_switch_count_ = 0;
+  double selection_settling_time_ = 0.0;
   double plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_;
   double last_command_yaw_ = 0.0, last_command_pitch_ = 0.0;
 
   void reset_selection();
   void select_plate(const predict::Target & target);
   bool plate_visible(const Eigen::Vector4d & plate) const;
+  double plate_cos_incidence(const Eigen::Vector4d & plate) const;
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;

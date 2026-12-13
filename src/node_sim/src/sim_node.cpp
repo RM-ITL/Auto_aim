@@ -193,7 +193,9 @@ int main(int argc, char ** argv)
       auto plan = planner->plan(target, gs.bullet_speed);
       bool fire = false;
       if (allow_fire && target.has_value())
-        fire = plan.fire && shooter->checkfire(plan.yaw, plan.pitch, gs, target.value());
+        fire = plan.fire && shooter->checkfire(
+          plan.yaw, plan.pitch, gs, target.value(),
+          plan.aim_plate_dist, plan.aim_plate_cos_inc);
 
       const bool safe = plan.control && std::isfinite(plan.yaw) && std::isfinite(plan.pitch);
       const bool live = safe && client.fresh() && !client.paused() && client.enabled();

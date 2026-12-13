@@ -223,6 +223,136 @@ void test_resolve_bridge_sample_time()
     "超出窗口（如 sim time）应回退至接收时刻");
 }
 
+void test_shooter_physical_chord_tolerance()
+{
+  app_config::ShooterConfig cfg;
+  cfg.first_tolerance = 2.0;   // deg
+  cfg.second_tolerance = 1.5;  // deg (~0.0262 rad)
+  cfg.judge_distance = 2.0;
+  cfg.auto_fire = true;
+  shooter::Shooter shooter(cfg);
+
+  // 5.0 m 远距小装甲（半宽 0.0675 m，安全系数 0.85 -> 0.0574 m，物理容差 ~0.66 deg < 1.5 deg）
+  const shooter::TargetVariant far_small = make_static_target(5.0);
+  io::GimbalState gs{};
+  gs.yaw = 0.0f;
+  gs.pitch = 0.0f;
+  // 1.2 deg (0.0209 rad) 虽小于旧 1.5 deg，但在 5 m 处横向已偏 10.5 cm > 小装甲半宽 6.75 cm -> 必须拒火
+  check(
+    !shooter.checkfire(1.2 * M_PI / 180.0, 0.0, gs, far_small),
+    "5 m 远距小装甲 1.2 deg 偏差超出物理弦宽，checkfire 必须拒火");
+  // 0.45 deg (0.00785 rad) 在物理半宽以内 -> 必须放行
+  check(
+    shooter.checkfire(0.45 * M_PI / 180.0, 0.0, gs, far_small),
+    "5 m 远距小装甲 0.45 deg 偏差在物理弦宽内，checkfire 必须放行");
+
+  // 同 5.0 m 处大装甲（半宽 0.115 m -> 物理容差 ~1.12 deg）：0.95 deg 对大装甲应放行、对小装甲拒火
+  predict::Target far_big_t = make_static_target(5.0);
+  far_big_t.armor_type = armor_auto_aim::big;
+  const shooter::TargetVariant far_big = far_big_t;
+  check(
+    shooter.checkfire(0.95 * M_PI / 180.0, 0.0, gs, far_big),
+    "5 m 远距大装甲 0.95 deg 偏差在物理弦宽内，checkfire 应放行");
+  check(
+    !shooter.checkfire(0.95 * M_PI / 180.0, 0.0, gs, far_small),
+    "5 m 远距小装甲 0.95 deg 偏差超出物理弦宽，checkfire 应拒火");
+
+  // 透传 Planner 预测板斜角（cos_inc = 0.5 -> 60 deg 侧斜，物理容差收窄至 ~0.46 deg 保底）：0.55 deg 必须拒火
+  check(
+    !shooter.checkfire(0.55 * M_PI / 180.0, 0.0, gs, far_small, 5.0, 0.5),
+    "斜入射板（cos_inc=0.5）在 5 m 处 0.55 deg 偏差应被物理弦宽收窄拦截");
+
+  // 远距 8 m（超过 6.0 m 冻结距离）：0.40 deg 仍应放行，不因无限收窄死锁
+  const shooter::TargetVariant very_far = make_static_target(8.0);
+  check(
+    shooter.checkfire(0.40 * M_PI / 180.0, 0.0, gs, very_far, 8.0, 1.0),
+    "8 m 远距应在 6 m 处冻结等效角宽，0.40 deg 偏差放行");
+
+  // YAML 紧容差上限（如 standard3 的 0.1 deg）：不得被 kMinAngleTol (0.46 deg) 抬高
+  app_config::ShooterConfig tight_cfg = cfg;
+  tight_cfg.first_tolerance = 0.1;
+  tight_cfg.second_tolerance = 0.1;
+  shooter::Shooter tight_shooter(tight_cfg);
+  check(
+    !tight_shooter.checkfire(0.2 * M_PI / 180.0, 0.0, gs, far_small, 5.0, 1.0),
+    "YAML 紧容差上限 0.1 deg 必须严格生效，不得被下限抬高");
+
+  // P1-1 fail-closed 边界：目标状态含 NaN / Inf / 零距离时必须拒火（严禁 NaN 穿透 std::min）
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  {
+    predict::Target nan_t = make_static_target(4.0);
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(nan_t.ekf());
+    ekf.x[0] = nan;
+    nan_t.predict(0.0);
+    check(!shooter.checkfire(0.0, 0.0, gs, shooter::TargetVariant(nan_t)), "目标 NaN 位置必须 fail-closed 拒火");
+  }
+  {
+    predict::Target inf_t = make_static_target(4.0);
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(inf_t.ekf());
+    ekf.x[0] = inf;
+    inf_t.predict(0.0);
+    check(!shooter.checkfire(0.0, 0.0, gs, shooter::TargetVariant(inf_t)), "目标 Inf 位置必须 fail-closed 拒火");
+  }
+  {
+    predict::Target zero_t = make_static_target(4.0);
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(zero_t.ekf());
+    ekf.x[0] = 0.0;
+    ekf.x[2] = 0.0;
+    zero_t.predict(0.0);
+    check(!shooter.checkfire(0.0, 0.0, gs, shooter::TargetVariant(zero_t)), "目标零距离必须 fail-closed 拒火");
+  }
+  check(!shooter.checkfire(0.0, 0.0, gs, far_small, nan, 1.0), "透传 NaN aim_plate_dist 必须 fail-closed");
+  check(!shooter.checkfire(0.0, 0.0, gs, far_small, 5.0, nan), "透传 NaN aim_plate_cos_inc 必须 fail-closed");
+}
+
+void test_planner_spin_adaptive_plate_switch()
+{
+  app_config::PlannerConfig cfg;
+  cfg.max_yaw_acc = cfg.max_pitch_acc = 20.0;
+  cfg.Q_yaw = cfg.Q_pitch = {9e6, 0};
+  cfg.R_yaw = cfg.R_pitch = {1};
+  cfg.fire_thresh = 0.003;
+  cfg.decision_speed = 7.0;
+  cfg.plate_switch_margin = 0.03;
+  cfg.plate_switch_hold_time = 0.15;
+  cfg.max_fire_aim_jump = 0.04;
+  plan::Planner planner(cfg);
+
+  predict::Target t = make_static_target(4.0);
+  t.dual_model_enabled = false;
+  auto step_target = [&](double dt, double angle, double omega) {
+    t.predict(t.observed_at() + std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(dt)));
+    t.update(std::vector<solver::Armor_pose>{});
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
+    ekf.x << 4.0, 0, 0, 0, 0.10, 0, angle, omega, 0.24, 0, 0;
+    t.predict(0.0);
+    return planner.plan(t, 23.0);
+  };
+
+  // omega = +4.0 rad/s、4 m 处 fly_time ≈ 0.174 s（预测角推进约 +0.70 rad）：
+  // 先给 angle = -0.50 rad -> 到达时刻约 +0.20 rad，正对板 0
+  auto p0 = step_target(0.02, -0.50, 4.0);
+  check(p0.control && p0.aim_plate_index == 0, "旋转目标初始应选中正对板 0");
+
+  // 再给 angle = +0.60 rad -> 到达时刻板 0 转至约 +1.30 rad (> 74 deg 侧刃)，板 3 位于 -0.27 rad 正对：
+  // 仅 0.02 s 后即应立即切向板 3，不再被静态 0.15 s 滞回卡死
+  auto p1 = step_target(0.02, +0.60, 4.0);
+  check(p1.control && p1.aim_plate_index == 3, "旋转目标旧板转入 >60 deg 侧刃时应立即切向更正对的新板");
+  check(p1.aim_plate_dist > 3.0f && p1.aim_plate_cos_inc > 0.8f, "Plan 应输出到达时刻被选装甲板的有效距离与入射余弦");
+
+  // P1-2 fail-closed：目标退化到零水平距离时 Planner 不得输出 control=true + NaN
+  predict::Target zero_t = make_static_target(4.0);
+  {
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(zero_t.ekf());
+    ekf.x << 0.0, 0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0;
+    zero_t.predict(0.0);
+    const auto zp = planner.plan(zero_t, 23.0);
+    check(!zp.control && !zp.fire, "目标退化至零水平距离时 Planner 必须 fail-closed 返回 control=false");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -234,6 +364,8 @@ int main(int argc, char ** argv)
   try {
     test_limit_rad_nonfinite_and_bounds();
     test_shooter_checkfire_pi_wrap_and_nonfinite();
+    test_shooter_physical_chord_tolerance();
+    test_planner_spin_adaptive_plate_switch();
     test_planner_nonfinite_bullet_speed(argv[1]);
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
     test_resolve_bridge_sample_time();

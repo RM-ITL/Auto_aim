@@ -192,7 +192,8 @@ void Standard3App::planner_loop()
       plan_result.fire = false;
     } else if (target.has_value()) {
       bool enable_shoot = shooter_->checkfire(
-        plan_result.yaw, plan_result.pitch, gs, target.value());
+        plan_result.yaw, plan_result.pitch, gs, target.value(),
+        plan_result.aim_plate_dist, plan_result.aim_plate_cos_inc);
       plan_result.fire = plan_result.fire && enable_shoot;
     }
     if (plan_result.control) {
