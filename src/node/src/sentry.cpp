@@ -80,12 +80,21 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     std::chrono::duration<double>(bridge_state_timeout_s));
   log_app_config("Pipeline", app_config);
 
+  camera_uncalibrated_ = app_config.solver.camera_intri.uncalibrated;
+  if (camera_uncalibrated_) {
+    utils::logger()->error(
+      "[Pipeline] 警告：当前相机内参 profile='{}' 标记为 uncalibrated: true（理论占位初值）！"
+      "已进入只读安全模式（硬锁 control=false, fire=false，仅保留感知、可视化与 /debug /target 诊断输出）；"
+      "请先完成内参标定并删除 uncalibrated: true 后再启用云台控制与火控",
+      app_config.camera.lens);
+  }
+
   // Debug Topics
   debug_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Debug>(
     "debug", rclcpp::QoS(10));
   orientation_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>(
     "orientation", rclcpp::QoS(10));
-  target_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Outpost>(
+  target_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Target>(
     "target", rclcpp::QoS(10));
 
   camera_ = std::make_unique<camera::Camera>(app_config.camera);
@@ -161,7 +170,9 @@ int PipelineApp::run()
     double timestamp_sec{0.0};
     Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
 
-    camera_->read(img, timestamp);
+    if (!camera_->read(img, timestamp, std::chrono::milliseconds(100))) {
+      continue;
+    }
 
     // camera shutdown 后 read() 会返回空帧，检查退出
     if (quit_.load() || g_stop_requested.load() || img.empty()) {
@@ -214,6 +225,25 @@ int PipelineApp::run()
     std::list<armor_auto_aim::Armor> armor_list(
       armor.begin(), armor.end());
     auto targets = tracker_->track(armor_list, timestamp);
+
+    // 图像<->IMU 偏移标定：核对 last_pnp.success 且本帧确实执行过 PnP
+    // （注意 tracker.cpp 传给 solver_.processArmor() 的是 steady_clock 绝对秒数而非相对 start_time_ 的秒数）。
+    {
+      const double steady_epoch_sec =
+        std::chrono::duration<double>(timestamp.time_since_epoch()).count();
+      const auto last_pnp = solver_->getLastPnPResult();
+      const auto last_pose = solver_->getLastpose();
+      if (last_pnp.success && std::abs(last_pose.timestamp - steady_epoch_sec) < 1e-6) {
+        const float armor_yaw = static_cast<float>(last_pose.world_spherical.yaw);
+        const float gimbal_yaw = static_cast<float>(solver_->getCurrentAngles().yaw);
+        if (std::isfinite(armor_yaw) && std::isfinite(gimbal_yaw)) {
+          std::lock_guard<std::mutex> lk(raw_calib_mutex_);
+          raw_calib_armor_yaw_ = armor_yaw;
+          raw_calib_gimbal_yaw_ = gimbal_yaw;
+          ++raw_calib_seq_;
+        }
+      }
+    }
 
     if (!targets.empty())
       target_queue.push(targets.front());
@@ -371,7 +401,8 @@ void PipelineApp::visualization_loop()
     try {
       cv::Mat canvas = packet.rgb_image.clone();
       const int frame_index = visualization_frame_counter_.fetch_add(1) + 1;
-      detector_->visualize_results(canvas, packet.reprojected_armors, visualization_center_point_, frame_index);
+      const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
+      detector_->visualize_results(canvas, packet.reprojected_armors, dynamic_center, frame_index);
 
       cv::imshow(visualization_window_name_, canvas);
       cv::waitKey(1);
@@ -438,10 +469,11 @@ void PipelineApp::planner_loop()
 
     auto plan_result = planner_->plan(target, gs.bullet_speed);
 
-    // 先做有限性安全兜底，再进入 checkfire，避免非有限规划角进入角度归约
-    bool safe = plan_result.control
-        && std::isfinite(static_cast<float>(plan_result.yaw))
-        && std::isfinite(static_cast<float>(plan_result.pitch));
+    // 先做未标定硬锁与有限性安全兜底，再进入 checkfire，避免未标定内参或非有限规划角驱动云台/开火
+    const bool plan_finite =
+      std::isfinite(static_cast<float>(plan_result.yaw)) &&
+      std::isfinite(static_cast<float>(plan_result.pitch));
+    const bool safe = !camera_uncalibrated_ && plan_result.control && plan_finite;
 
     if (safe && target.has_value()) {
       bool enable_shoot = shooter_->checkfire(
@@ -458,7 +490,7 @@ void PipelineApp::planner_loop()
                                   : (std::isfinite(gs.pitch) ? gs.pitch : 0.0f);
     const float send_yaw_vel = safe && std::isfinite(static_cast<float>(plan_result.yaw_vel))
                                  ? static_cast<float>(plan_result.yaw_vel) : 0.0f;
-    if (!safe && plan_result.control) {
+    if (!camera_uncalibrated_ && !plan_finite && plan_result.control) {
       utils::logger()->warn(
         "[Pipeline] 安全回退: plan值异常 yaw={:.4f} pitch={:.4f}, 回退到gs yaw={:.4f} pitch={:.4f}",
         plan_result.yaw, plan_result.pitch, gs.yaw, gs.pitch);
@@ -525,7 +557,65 @@ void PipelineApp::planner_loop()
       msg.pitch_vel_gimbal = gs.pitch_vel;
       msg.yaw_acc_gimbal = yaw_acc_gimbal;
       msg.pitch_acc_gimbal = pitch_acc_gimbal;
+
+      // 小陀螺观测与选板字段（复用 Debug.msg 既有字段）
+      msg.target_valid = target.has_value();
+      msg.aim_plate_index = plan_result.aim_plate_index;
+      msg.target_yaw = static_cast<float>(plan_result.target_yaw);
+      msg.theta = 0.0f;
+      msg.omega = 0.0f;
+      msg.center_yaw = 0.0f;
+      msg.radius = 0.0f;
+      msg.single_plate = false;
+      if (target.has_value()) {
+        std::visit([&msg](const auto & t) {
+          const auto x = t.ekf_x();
+          if (x.size() >= 9) {
+            msg.theta = static_cast<float>(x[6]);
+            msg.omega = static_cast<float>(x[7]);
+            msg.center_yaw = static_cast<float>(std::atan2(x[2], x[0]));
+            msg.radius = static_cast<float>(x[8]);
+          }
+        }, target.value());
+        if (const auto * tracked_target = std::get_if<predict::Target>(&target.value())) {
+          msg.single_plate = tracked_target->single_plate_mode;
+        }
+      }
+
+      // 图像<->IMU 偏移标定：保持最近有效角不归零，仅在新视觉帧首次消费拍置 raw_armor_valid=true
+      {
+        std::lock_guard<std::mutex> lk(raw_calib_mutex_);
+        msg.raw_armor_yaw = raw_calib_armor_yaw_;
+        msg.raw_gimbal_yaw = raw_calib_gimbal_yaw_;
+        if (raw_calib_seq_ != last_published_raw_seq_) {
+          msg.raw_armor_valid = true;
+          last_published_raw_seq_ = raw_calib_seq_;
+        } else {
+          msg.raw_armor_valid = false;
+        }
+      }
       debug_pub_->publish(msg);
+    }
+
+    // 发布 /target（读取当前激活模型的 ekf_x()，支撑 PlotJuggler 5 姿态法）
+    if (target_pub_ && target.has_value()) {
+      auto target_msg = autoaim_msgs::msg::Target{};
+      bool valid_target_msg = false;
+      std::visit([&target_msg, &valid_target_msg](const auto & t) {
+        const auto x = t.ekf_x();
+        if (x.size() >= 6) {
+          target_msg.x = static_cast<float>(x[0]);
+          target_msg.vx = static_cast<float>(x[1]);
+          target_msg.y = static_cast<float>(x[2]);
+          target_msg.vy = static_cast<float>(x[3]);
+          target_msg.z = static_cast<float>(x[4]);
+          target_msg.vz = static_cast<float>(x[5]);
+          valid_target_msg = true;
+        }
+      }, target.value());
+      if (valid_target_msg) {
+        target_pub_->publish(target_msg);
+      }
     }
 
     sleep_next_tick();
@@ -635,7 +725,7 @@ std::optional<Eigen::Quaterniond> PipelineApp::runtime_orientation(std::chrono::
 
 void PipelineApp::output_control(const plan::Plan & plan_result, const io::GimbalState & gs)
 {
-  const bool safe = plan_result.control &&
+  const bool safe = !camera_uncalibrated_ && plan_result.control &&
     std::isfinite(static_cast<float>(plan_result.yaw)) &&
     std::isfinite(static_cast<float>(plan_result.pitch));
 
@@ -701,16 +791,19 @@ int main(int argc, char ** argv)
 
   rclcpp::init(argc, argv);
   std::signal(SIGINT, Application::handle_signal);
+  std::signal(SIGTERM, Application::handle_signal);
 
+  int ret = 1;
   try {
     Application::PipelineApp app(app_config::AppConfig::load(config_path));
-    int ret = app.run();
-    rclcpp::shutdown();
-    return ret;
+    ret = app.run();
   } catch (const std::exception & e) {
     utils::logger()->error("[Pipeline] 程序异常终止: {}", e.what());
+    ret = 1;
   }
 
-  rclcpp::shutdown();
-  return 1;
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+  return ret;
 }

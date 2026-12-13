@@ -111,6 +111,7 @@ private:
 
   std::chrono::steady_clock::time_point start_time_;
   const double bullet_speed_{20.0};
+  bool camera_uncalibrated_{false};
 
   // 系统延迟统计
   std::deque<double> delay_window_;

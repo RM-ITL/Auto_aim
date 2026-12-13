@@ -26,14 +26,10 @@ namespace Application
 namespace
 {
 std::atomic<bool> g_stop_requested{false};
-PipelineApp* g_app_instance{nullptr};
 
 void handle_signal(int)
 {
   g_stop_requested.store(true);
-  if (g_app_instance) {
-    g_app_instance->request_stop();
-  }
 }
 
 void log_app_config(const std::string & prefix, const app_config::AppConfig & app_config)
@@ -68,6 +64,14 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   utils::logger()->info("[Pipeline] 姿态来源: {}", imu_source_name_);
   log_app_config("Pipeline", app_config);
 
+  camera_uncalibrated_ = app_config.solver.camera_intri.uncalibrated;
+  if (camera_uncalibrated_) {
+    utils::logger()->error(
+      "[Pipeline] 警告：当前相机内参 profile='{}' 标记为 uncalibrated: true（理论占位初值）！"
+      "已进入只读安全模式（硬锁 control=false, fire=false，仅保留感知、可视化与 /debug /target 诊断输出）",
+      app_config.camera.lens);
+  }
+
   camera_ = std::make_unique<camera::Camera>(app_config.camera);
   if (imu_source_ == ImuSource::DmImu) {
     dm_imu_ = std::make_unique<io::DmImu>(app_config.dm_imu);
@@ -91,12 +95,10 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   }
 
   utils::logger()->info("[Pipeline] 模块初始化完成");
-  g_app_instance = this;
 }
 
 PipelineApp::~PipelineApp()
 {
-  g_app_instance = nullptr;
   request_stop();
   join_threads();
 }
@@ -116,7 +118,9 @@ int PipelineApp::run()
     double timestamp_sec{0.0};
     Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
 
-    camera_->read(img, timestamp);
+    if (!camera_->read(img, timestamp, std::chrono::milliseconds(100))) {
+      continue;
+    }
 
     // camera shutdown 后 read() 会返回空帧，检查退出
     if (quit_.load() || g_stop_requested.load() || img.empty()) {
@@ -418,7 +422,7 @@ void PipelineApp::sender_loop()
     plan_expired = !snapshot.valid || now - snapshot.time > latest_plan_timeout;
 
     const auto send_start_time = std::chrono::steady_clock::now();
-    if (!plan_expired && snapshot.plan.control) {
+    if (!camera_uncalibrated_ && !plan_expired && snapshot.plan.control) {
       gimbal_->send(
         snapshot.plan.control, snapshot.plan.fire, snapshot.plan.yaw, snapshot.plan.yaw_vel,
         snapshot.plan.yaw_acc, snapshot.plan.pitch, snapshot.plan.pitch_vel, snapshot.plan.pitch_acc);
@@ -543,7 +547,10 @@ void PipelineApp::planner_loop()
 
 
     const auto checkfire_start_time = std::chrono::steady_clock::now();
-    if (target.has_value()) {
+    if (camera_uncalibrated_) {
+      plan_result.control = false;
+      plan_result.fire = false;
+    } else if (target.has_value()) {
       bool enable_shoot = shooter_->checkfire(
         plan_result.yaw, plan_result.pitch, gs, target.value());
       plan_result.fire = plan_result.fire && enable_shoot;
@@ -767,16 +774,19 @@ int main(int argc, char ** argv)
 
   rclcpp::init(argc, argv);
   std::signal(SIGINT, Application::handle_signal);
+  std::signal(SIGTERM, Application::handle_signal);
 
+  int ret = 1;
   try {
     Application::PipelineApp app(app_config::AppConfig::load(config_path));
-    int ret = app.run();
-    rclcpp::shutdown();
-    return ret;
+    ret = app.run();
   } catch (const std::exception & e) {
     utils::logger()->error("[Pipeline] 程序异常终止: {}", e.what());
+    ret = 1;
   }
 
-  rclcpp::shutdown();
-  return 1;
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+  return ret;
 }

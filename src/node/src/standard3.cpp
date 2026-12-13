@@ -40,6 +40,14 @@ Standard3App::Standard3App(const app_config::AppConfig & app_config)
   utils::logger()->info("[Standard3] 正在初始化，配置文件: {}", app_config.source_path);
   log_app_config("Standard3", app_config);
 
+  camera_uncalibrated_ = app_config.solver.camera_intri.uncalibrated;
+  if (camera_uncalibrated_) {
+    utils::logger()->error(
+      "[Standard3] 警告：当前相机内参 profile='{}' 标记为 uncalibrated: true（理论占位初值）！"
+      "已进入只读安全模式（硬锁 control=false, fire=false）；请先完成内参标定并删除 uncalibrated: true",
+      app_config.camera.lens);
+  }
+
   camera_ = std::make_unique<camera::Camera>(app_config.camera);
   utils::logger()->info("[Standard3] 相机初始化完成");
 
@@ -86,7 +94,9 @@ int Standard3App::run()
     double timestamp_sec{0.0};
     Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
 
-    camera_->read(img, timestamp);
+    if (!camera_->read(img, timestamp, std::chrono::milliseconds(100))) {
+      continue;
+    }
 
     // camera shutdown 后 read() 会返回空帧，检查退出
     if (quit_.load() || g_stop_requested.load() || img.empty()) {
@@ -177,7 +187,10 @@ void Standard3App::planner_loop()
     auto plan_result = planner_->plan(target, gs.bullet_speed);
 
 
-    if (target.has_value()) {
+    if (camera_uncalibrated_) {
+      plan_result.control = false;
+      plan_result.fire = false;
+    } else if (target.has_value()) {
       bool enable_shoot = shooter_->checkfire(
         plan_result.yaw, plan_result.pitch, gs, target.value());
       plan_result.fire = plan_result.fire && enable_shoot;
@@ -216,6 +229,7 @@ int main(int argc, char ** argv)
   }
 
   std::signal(SIGINT, Application::handle_signal);
+  std::signal(SIGTERM, Application::handle_signal);
 
   try {
     const auto app_config = app_config::AppConfig::load(config_path);

@@ -31,7 +31,7 @@
 #include "autoaim_msgs/msg/gimbal_cmd.hpp"
 #include "autoaim_msgs/msg/gimbal_state.hpp"
 #include "autoaim_msgs/msg/orienta.hpp"
-#include "autoaim_msgs/msg/outpost.hpp"
+#include "autoaim_msgs/msg/target.hpp"
 #include "lower_sentry.hpp"
 #include "shooter.hpp"
 
@@ -92,7 +92,7 @@ private:
   // Debug所用的Topic
   rclcpp::Publisher<autoaim_msgs::msg::Debug>::SharedPtr debug_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr orientation_pub_;
-  rclcpp::Publisher<autoaim_msgs::msg::Outpost>::SharedPtr target_pub_;
+  rclcpp::Publisher<autoaim_msgs::msg::Target>::SharedPtr target_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::GimbalCmd>::SharedPtr gimbal_cmd_pub_;
   rclcpp::Subscription<autoaim_msgs::msg::GimbalState>::SharedPtr gimbal_state_sub_;
 
@@ -107,8 +107,15 @@ private:
 
   bool enable_visualization_{true};
   std::string visualization_window_name_{"armor_detection"};
-  cv::Point visualization_center_point_{640, 384};
   std::atomic<int> visualization_frame_counter_{0};
+
+  // 图像<->IMU 偏移标定缓存：检测线程写入同帧 (raw_armor_yaw, raw_gimbal_yaw) 与单调帧序号，
+  // planner_loop 按帧序号消费，保证每个真实视觉帧仅在首次下发 /debug 时置 raw_armor_valid=true。
+  mutable std::mutex raw_calib_mutex_;
+  uint64_t raw_calib_seq_{0};
+  uint64_t last_published_raw_seq_{0};
+  float raw_calib_armor_yaw_{0.0f};
+  float raw_calib_gimbal_yaw_{0.0f};
 
   std::chrono::steady_clock::time_point start_time_;
   const double bullet_speed_{20.0};
@@ -130,6 +137,7 @@ private:
 
   SentryRunMode run_mode_{SentryRunMode::Bridge};
   std::string run_mode_name_{"bridge"};
+  bool camera_uncalibrated_{false};
 
   mutable std::mutex bridge_state_mutex_;
   bool bridge_has_state_{false};
