@@ -665,6 +665,63 @@ Classifier: {}
   return 0;
 }
 
+int assert_camera_resolution_rules(const LoadedConfig & standard3)
+{
+  if (const int ret = expect_rejects(standard3, "camera resolution mismatch", [](auto & cfg) {
+        cfg.camera.hik.target_width = 1440;
+        cfg.camera.hik.target_height = 1080;
+      })) {
+    return ret;
+  }
+
+  if (const int ret = expect_rejects(standard3, "solver.camera_intri.img_width", [](auto & cfg) {
+        cfg.solver.camera_intri.has_img_size = true;
+        cfg.solver.camera_intri.img_width = 0;
+        cfg.solver.camera_intri.img_height = 0;
+      })) {
+    return ret;
+  }
+
+  if (const int ret = expect_rejects(
+        standard3, "solver.camera_intri.principal_point[0]", [](auto & cfg) {
+          cfg.solver.camera_intri.principal_point[0] = 1400.0;
+        })) {
+    return ret;
+  }
+
+  // sim / mindvision 不应因 hik.target_width == 0 触发误杀
+  {
+    auto cfg = standard3.cfg;
+    cfg.camera.type = "sim";
+    cfg.camera.hik.target_width = 0;
+    cfg.camera.hik.target_height = 0;
+    if (const int ret = assert_empty(
+          app_config::validate_collect_errors(cfg, standard3.root),
+          "sim camera skips hik target resolution match")) {
+      return ret;
+    }
+  }
+
+  // profile 级覆盖 1440x1080 + 匹配 hik 目标分辨率应通过
+  {
+    auto cfg = standard3.cfg;
+    cfg.camera.lens = "cs016_6mm";
+    cfg.camera.hik.target_width = 1440;
+    cfg.camera.hik.target_height = 1080;
+    cfg.solver.camera_intri.has_img_size = true;
+    cfg.solver.camera_intri.img_width = 1440;
+    cfg.solver.camera_intri.img_height = 1080;
+    cfg.solver.camera_intri.principal_point = {720.0, 540.0};
+    if (const int ret = assert_empty(
+          app_config::validate_collect_errors(cfg, standard3.root),
+          "profile-level 1440x1080 resolution matches hik target")) {
+      return ret;
+    }
+  }
+
+  return 0;
+}
+
 }  // namespace
 
 int main()
@@ -691,6 +748,9 @@ int main()
     return ret;
   }
   if (const int ret = assert_synthetic_yolo_rules()) {
+    return ret;
+  }
+  if (const int ret = assert_camera_resolution_rules(standard3)) {
     return ret;
   }
 

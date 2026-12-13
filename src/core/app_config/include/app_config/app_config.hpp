@@ -50,6 +50,7 @@ struct CameraHikConfig
   int target_width{};              // required
   int target_height{};             // required
   std::string image_topic{};       // required
+  bool hardware_roi = false;       // 可选：true 时通过 MVS SDK 设传感器居中硬件 ROI（零拉伸）
 };
 
 // 来源：yaml["camera"]["parameters"]（type=mindvision 时生效）
@@ -116,6 +117,7 @@ struct DetectorTraditionalConfig
   double max_armor_ratio{};          // required
   double max_side_ratio{};           // required
   double max_rectangular_error{};    // required（deg, 模块 / 57.3）
+  bool enable_pca_subpixel = false;  // 可选：true 时对胜出双灯条启用灰度加权二阶矩亚像素端点精修
 };
 
 // 来源：yaml["Classifier"]
@@ -157,6 +159,10 @@ struct CameraIntriConfig
   std::vector<double> focal_length{};     // required（取 [0]=fx, [1]=fy）
   std::vector<double> principal_point{};  // required（取 [0]=cx, [1]=cy）
   std::vector<double> disto_param{};      // 条件读；缺则 empty
+  int img_width = 0;                      // 优先 profiles.<lens>.img_width，回退 data.img_width
+  int img_height = 0;                     // 优先 profiles.<lens>.img_height，回退 data.img_height
+  bool has_img_size = false;              // YAML 是否显式声明了 img_width 或 img_height
+  bool uncalibrated = false;              // 可选：true 表示理论初值占位，尚未实机标定
 };
 
 // 使用：solver::PnPSolver 构造的非内参配置。

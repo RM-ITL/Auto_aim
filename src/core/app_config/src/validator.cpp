@@ -95,6 +95,11 @@ public:
     }
   }
 
+  void add_error(std::string msg)
+  {
+    errors_.push_back(std::move(msg));
+  }
+
   std::vector<std::string> take()
   {
     return std::move(errors_);
@@ -113,11 +118,38 @@ bool aim_planner_loaded(const YAML::Node & root)
   return pl["armor_hysteresis"] && pl["omega_threshold"] && pl["window_angle"];
 }
 
-void validate_camera_intri(ConfigValidator & v, const CameraIntriConfig & c)
+void validate_camera_intri(ConfigValidator & v, const CameraIntriConfig & c, const CameraConfig & cam)
 {
   v.check_size("solver.camera_intri.focal_length", c.focal_length.size(), 2);
   v.check_size("solver.camera_intri.principal_point", c.principal_point.size(), 2);
   v.check_size_or_empty("solver.camera_intri.disto_param", c.disto_param.size(), 5);
+
+  const bool check_img_size = c.has_img_size || c.img_width != 0 || c.img_height != 0;
+  if (check_img_size) {
+    v.check_positive("solver.camera_intri.img_width", c.img_width);
+    v.check_positive("solver.camera_intri.img_height", c.img_height);
+    if (c.img_width > 0 && c.img_height > 0) {
+      if (c.principal_point.size() == 2) {
+        if (!(c.principal_point[0] > 0.0 && c.principal_point[0] < static_cast<double>(c.img_width))) {
+          v.add_error(fmt::format(
+            "solver.camera_intri.principal_point[0] = {} out of (0, {})",
+            c.principal_point[0], c.img_width));
+        }
+        if (!(c.principal_point[1] > 0.0 && c.principal_point[1] < static_cast<double>(c.img_height))) {
+          v.add_error(fmt::format(
+            "solver.camera_intri.principal_point[1] = {} out of (0, {})",
+            c.principal_point[1], c.img_height));
+        }
+      }
+      if (cam.type == "hik" && cam.hik.target_width > 0 && cam.hik.target_height > 0) {
+        if (c.img_width != cam.hik.target_width || c.img_height != cam.hik.target_height) {
+          v.add_error(fmt::format(
+            "camera resolution mismatch for lens '{}': camera_intri={}x{}, hik.target={}x{}",
+            cam.lens, c.img_width, c.img_height, cam.hik.target_width, cam.hik.target_height));
+        }
+      }
+    }
+  }
 }
 
 void validate_coord_converter(ConfigValidator & v, const CoordConverterConfig & c)
@@ -283,7 +315,7 @@ std::vector<std::string> validate_collect_errors(const AppConfig & cfg, const YA
 {
   ConfigValidator v;
 
-  validate_camera_intri(v, cfg.solver.camera_intri);
+  validate_camera_intri(v, cfg.solver.camera_intri, cfg.camera);
 
   if (root["Solver"] && root["Solver"]["coord_converter"]) {
     validate_coord_converter(v, cfg.solver.coord_converter);

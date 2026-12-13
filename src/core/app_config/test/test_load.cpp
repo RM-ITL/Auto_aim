@@ -52,6 +52,7 @@ void dump(const app_config::AppConfig & c)
               << "  hik.fps          = " << c.camera.hik.fps << "\n"
               << "  hik.target_w x h = " << c.camera.hik.target_width << " x "
               << c.camera.hik.target_height << "\n"
+              << "  hik.hardware_roi = " << std::boolalpha << c.camera.hik.hardware_roi << "\n"
               << "  hik.image_topic  = " << c.camera.hik.image_topic << "\n";
   } else if (c.camera.type == "mindvision") {
     std::cout << "  mindvision.exposure_ms = " << c.camera.mindvision.exposure_ms << "\n"

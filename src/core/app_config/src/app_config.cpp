@@ -87,6 +87,8 @@ void load_camera(CameraConfig & out, const YAML::Node & root)
     out.hik.target_width = params["target_width"].as<int>();
     out.hik.target_height = params["target_height"].as<int>();
     out.hik.image_topic = params["image_topic"].as<std::string>();
+    out.hik.hardware_roi =
+      params["hardware_roi"] ? params["hardware_roi"].as<bool>() : out.hik.hardware_roi;
   } else if (out.type == "mindvision") {
     out.mindvision.exposure_ms =
       params["exposure_ms"] ? params["exposure_ms"].as<double>() : out.mindvision.exposure_ms;
@@ -136,6 +138,9 @@ void load_detector_traditional(DetectorTraditionalConfig & out, const YAML::Node
   out.max_armor_ratio = traditional_yaml["max_armor_ratio"].as<double>();
   out.max_side_ratio = traditional_yaml["max_side_ratio"].as<double>();
   out.max_rectangular_error = traditional_yaml["max_rectangular_error"].as<double>();
+  out.enable_pca_subpixel = traditional_yaml["enable_pca_subpixel"]
+                              ? traditional_yaml["enable_pca_subpixel"].as<bool>()
+                              : out.enable_pca_subpixel;
 }
 
 void load_classifier(ClassifierConfig & out, const YAML::Node & classifier_yaml)
@@ -167,7 +172,10 @@ void load_detector(DetectorConfig & out, const YAML::Node & root)
 // Solver / PnP / CoordConverter / YawOptimizer
 // ---------------------------------------------------------------------------------
 
-void load_camera_intri(CameraIntriConfig & out, const YAML::Node & selected_profile)
+void load_camera_intri(
+  CameraIntriConfig & out,
+  const YAML::Node & data_node,
+  const YAML::Node & selected_profile)
 {
   out.focal_length = utils::read<std::vector<double>>(selected_profile, "focal_length");
   out.principal_point = utils::read<std::vector<double>>(selected_profile, "principal_point");
@@ -175,6 +183,30 @@ void load_camera_intri(CameraIntriConfig & out, const YAML::Node & selected_prof
   if (selected_profile["disto_param"]) {
     out.disto_param = selected_profile["disto_param"].as<std::vector<double>>();
   }
+
+  // 分辨率元数据：优先读取 profiles.<lens>.img_width/height，缺失时回退顶层 data.img_width/height。
+  const bool has_profile_w = static_cast<bool>(selected_profile["img_width"]);
+  const bool has_profile_h = static_cast<bool>(selected_profile["img_height"]);
+  const bool has_data_w = static_cast<bool>(data_node["img_width"]);
+  const bool has_data_h = static_cast<bool>(data_node["img_height"]);
+
+  out.has_img_size = has_profile_w || has_profile_h || has_data_w || has_data_h;
+  out.img_width = 0;
+  out.img_height = 0;
+  if (has_profile_w) {
+    out.img_width = selected_profile["img_width"].as<int>();
+  } else if (has_data_w) {
+    out.img_width = data_node["img_width"].as<int>();
+  }
+  if (has_profile_h) {
+    out.img_height = selected_profile["img_height"].as<int>();
+  } else if (has_data_h) {
+    out.img_height = data_node["img_height"].as<int>();
+  }
+
+  out.uncalibrated = selected_profile["uncalibrated"]
+                       ? selected_profile["uncalibrated"].as<bool>()
+                       : false;
 }
 
 void load_coord_converter_non_intri(CoordConverterConfig & out, const YAML::Node & root)
@@ -229,7 +261,7 @@ void load_solver(SolverConfig & out, const YAML::Node & root, const std::string 
     std::exit(1);
   }
 
-  load_camera_intri(out.camera_intri, selected_profile);
+  load_camera_intri(out.camera_intri, data, selected_profile);
   load_coord_converter_non_intri(out.coord_converter, root);
 }
 
