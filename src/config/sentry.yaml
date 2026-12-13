@@ -51,19 +51,40 @@ CalibParam:
                     - -0.0035685183642176046
                     - 0.002876545526120485
                     - -0.594006385480322
+                # CS016 (IMX273, 3.45um, 原生 1440x1080) + 6mm 镜头待标定理论初值：
+                # fx = fy = 6.0 / 0.00345 = 1739.13 px, 主点 (720, 540), 畸变归零。
+                # 实机标定命令：camera_calib_node <采集目录> --lens=cs016_6mm --holdout=5
+                # 标定完成后用输出整段替换本块（并移除 uncalibrated: true）。
+                cs016_6mm:
+                  img_width: 1440
+                  img_height: 1080
+                  uncalibrated: true
+                  focal_length:
+                    - 1739.1304347826
+                    - 1739.1304347826
+                  principal_point:
+                    - 720.0
+                    - 540.0
+                  disto_param:
+                    - 0.0
+                    - 0.0
+                    - 0.0
+                    - 0.0
+                    - 0.0
   
 
 # 相机参数
 camera:
-  lens: "4mm"
+  lens: "cs016_6mm"
   type: "hik"  # 可选: "hik", "mindvision"
   parameters:
     exposure_ms: 2.0
     gain: 12.0
     gamma: 100.0
     fps: 120.0
-    target_width: 1280
-    target_height: 1024
+    target_width: 1440
+    target_height: 1080
+    hardware_roi: false
     image_topic: "image_topic"
     vid_pid: "2bdf:0283"  # MindVision相机的VID:PID
 
