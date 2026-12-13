@@ -262,6 +262,27 @@ void Target::set_uv_context(
   radius_min_ = radius_min;
   radius_max_ = radius_max;
   uv_jacobian_analytic_ = jacobian_analytic;
+  // UV 像素观测精度高、初始线性化误差大：将刚起跟时的几何先验方差限制在物理合理上限
+  // （动态高于 geom_var_threshold 与 max_var_h，确保必须经真实后验观测才判收敛），
+  // 采用对称行列缩放 S*P*S 保证任意情况下均维持半正定，避免首几帧把 r/l 直接踢到硬边界。
+  if (use_uv_ && update_count_ == 0 && vehicle_ekf_.P.rows() == 11 && vehicle_ekf_.P.cols() == 11) {
+    const double r_cap = std::max(0.05, geom_var_threshold * 1.25);
+    const double h_cap = std::max(0.02, max_var_h * 2.0);
+    const double caps[3] = {r_cap, r_cap, h_cap};
+    for (int i = 0; i < 3; ++i) {
+      const int idx = 8 + i;
+      const double cur = vehicle_ekf_.P(idx, idx);
+      if (std::isfinite(cur) && cur > caps[i] && caps[i] > 0.0) {
+        const double s = std::sqrt(caps[i] / cur);
+        vehicle_ekf_.P.row(idx) *= s;
+        vehicle_ekf_.P.col(idx) *= s;
+        vehicle_ekf_.P(idx, idx) = caps[i];
+      }
+      if (p0_diag_.size() == 11 && p0_diag_[idx] > caps[i]) {
+        p0_diag_[idx] = caps[i];
+      }
+    }
+  }
 }
 
 void Target::update(const solver::Armor_pose & armor_pose)
@@ -624,8 +645,18 @@ void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
 void Target::clamp_state()
 {
   // §9-F 状态 clamp：防半径穿负 / 速度爆炸。仅在 uv 路径调用，不影响 YPDA 行为。
-  vehicle_ekf_.x[8] = std::clamp(vehicle_ekf_.x[8], radius_min_, radius_max_);                          // r 前板半径
-  vehicle_ekf_.x[9] = std::clamp(vehicle_ekf_.x[9], radius_min_ - vehicle_ekf_.x[8], radius_max_ - vehicle_ekf_.x[8]);  // l：保证 r+l∈[min,max]
+  const double raw_r = vehicle_ekf_.x[8];
+  vehicle_ekf_.x[8] = std::clamp(raw_r, radius_min_, radius_max_);  // r 前板半径
+  const double raw_l = vehicle_ekf_.x[9];
+  vehicle_ekf_.x[9] = std::clamp(
+    raw_l, radius_min_ - vehicle_ekf_.x[8], radius_max_ - vehicle_ekf_.x[8]);  // l：保证 r+l∈[min,max]
+  // 若状态撞上硬边界，维持合理几何不确定度，避免 EKF 以极小 P 将错误边界半径永久锁死。
+  if (vehicle_ekf_.x[8] != raw_r && vehicle_ekf_.P.rows() == 11) {
+    vehicle_ekf_.P(8, 8) = std::max(vehicle_ekf_.P(8, 8), 0.05);
+  }
+  if (vehicle_ekf_.x[9] != raw_l && vehicle_ekf_.P.rows() == 11) {
+    vehicle_ekf_.P(9, 9) = std::max(vehicle_ekf_.P(9, 9), 0.05);
+  }
   vehicle_ekf_.x[10] = std::clamp(vehicle_ekf_.x[10], -0.2, 0.2);                                       // h 高度差
   vehicle_ekf_.x[1] = std::clamp(vehicle_ekf_.x[1], -10.0, 10.0);                                       // vx
   vehicle_ekf_.x[3] = std::clamp(vehicle_ekf_.x[3], -10.0, 10.0);                                       // vy
@@ -958,8 +989,13 @@ bool Target::vehicle_geometry_diverged() const
 bool Target::vehicle_geometry_near_bound() const
 {
   if (vehicle_ekf_.x.size() < 11) return true;
-  const double lo = kMinArmorRadius + radius_margin;
-  const double hi = kMaxArmorRadius - radius_margin;
+  double lo = kMinArmorRadius + radius_margin;
+  double hi = kMaxArmorRadius - radius_margin;
+  if (use_uv_) {
+    // 与 update_nominal_geometry() 保持单一真源：避免 clamp_state() 顶死在 [radius_min_, radius_max_] 时成为盲区
+    lo = std::max(lo, radius_min_ + 0.02);
+    hi = std::min(hi, radius_max_ - 0.02);
+  }
   const double r = vehicle_ekf_.x[8];
   const double r_plus_l = r + vehicle_ekf_.x[9];
   return r < lo || r > hi || r_plus_l < lo || r_plus_l > hi;
@@ -1195,6 +1231,13 @@ void Target::update_nominal_geometry()
   const double r = vehicle_ekf_.x[8];
   const double l = vehicle_ekf_.x[9];
   const double h = vehicle_ekf_.x[10];
+  const double r_plus_l = r + l;
+  // 拒绝将贴近硬边界的退化半径写入名义缓存，避免 resync_vehicle_model_from_armor() 永久锁死恢复。
+  if (use_uv_) {
+    const double safe_lo = radius_min_ + 0.02;
+    const double safe_hi = radius_max_ - 0.02;
+    if (r <= safe_lo || r >= safe_hi || r_plus_l <= safe_lo || r_plus_l >= safe_hi) return;
+  }
 
   if (!vehicle_ready() || !frame_both_classes_) return;
   const double values[] = {r, l, h};
@@ -1369,16 +1412,26 @@ void Target::evaluate_model_switch()
     std::string reason;
     bool urgent = false;
     bool no_blend = false;
+    // 起跟冷启动期（前 0.5 s 且观测帧数 < 15）：r/l 初始协方差尚未收敛，平移+旋转叠加易瞬时触碰
+    // radius_margin 边界；仅在真正越界发散(vehicle_diverged)或 NIS 逼近 Tracker 复位红线时急救降级，
+    // 既避免小陀螺起跟即误锁单板，又防止高 NIS 绕过单板降级直接被 Tracker 杀成 lost。
+    const bool vehicle_cold_start =
+      update_count_ < 15 && utils::delta_time(t_, started_at_) < 0.5;
+    const double nis_urgent_line = std::max(
+      vehicle_nis_warn_rate, vehicle_nis_fail_rate_threshold - 0.05);
     if (vehicle_geometry_diverged()) {
       reason = "vehicle_diverged";
       urgent = true;
       no_blend = true;
-    } else if (vehicle_geometry_near_bound()) {
+    } else if (vehicle_health_.recent_nis_failure_rate >= nis_urgent_line) {
+      reason = "vehicle_nis_high";
+      urgent = true;
+    } else if (!vehicle_cold_start && vehicle_geometry_near_bound()) {
       // 贴边：不做融合（旧输出已不可信），但仍受冷却约束——刚从单板切回时 r/l 协方差被放大，
       // 前几帧几何会大幅摆动，若立即再降级会在两模型间来回切。
       reason = "geom_near_bound";
       no_blend = true;
-    } else if (vehicle_health_.recent_nis_failure_rate > vehicle_nis_warn_rate) {
+    } else if (!vehicle_cold_start && vehicle_health_.recent_nis_failure_rate > vehicle_nis_warn_rate) {
       reason = "vehicle_nis_high";
     } else if (
       armor_num_ == 4 && time_since_other_class() > unobs_timeout && omega < model_switch_high_omega) {

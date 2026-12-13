@@ -214,6 +214,20 @@ void uv_recovery(const app_config::AppConfig & config)
   for (auto & p : invalid) for (auto & c : p.detected_corners) c.x += 10000.0F;
   for (int i = 0; i < 200; ++i) bad.step(invalid);
   check(bad.target.active_model() == Model::SingleArmor, "rejected UV observations cannot promote");
+
+  // UV 冷启动先验方差上限保护：构造阶段 r/l/h 方差应被约束至物理合理上限，同时仍严格高于收敛门限
+  Fixture cold;
+  cold.target.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+  check(cold.target.ekf().P(8, 8) <= 0.05 + 1e-9 && cold.target.ekf().P(8, 8) > cold.target.geom_var_threshold,
+        "UV cold-start P_r bounded yet above convergence threshold");
+  check(cold.target.ekf().P(9, 9) <= 0.05 + 1e-9 && cold.target.ekf().P(9, 9) > cold.target.geom_var_threshold,
+        "UV cold-start P_l bounded yet above convergence threshold");
+  check(cold.target.ekf().P(10, 10) <= 0.02 + 1e-9 && cold.target.ekf().P(10, 10) > cold.target.max_var_h,
+        "UV cold-start P_h bounded yet above convergence threshold");
+  // YPDA 模式(use_uv=false)不受 UV 方差收窄影响
+  Fixture ypda;
+  ypda.target.set_uv_context(&solver, false, 6.0, 0.10, 0.40);
+  check(ypda.target.ekf().P(8, 8) > 0.5, "YPDA P_r remains unchanged when use_uv=false");
 }
 void selection_hysteresis()
 {
