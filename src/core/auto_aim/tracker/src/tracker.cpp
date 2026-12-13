@@ -149,15 +149,23 @@ std::list<TargetVariant> Tracker::track(
     });
   }
 
-  // 按距离图像中心排序
-  armors.sort([](Armors & a, Armors & b) {
-    cv::Point2f img_center(1440 / 2, 1080 / 2);
-    cv::Point2f a_center(a.center.x, a.center.y);
-    cv::Point2f b_center(b.center.x, b.center.y);
-    auto distance_a = cv::norm(a_center - img_center);
-    auto distance_b = cv::norm(b_center - img_center);
-    return distance_a < distance_b;
-  });
+  // 按距离图像中心排序（优先使用与分辨率解耦的归一化 center_norm，整批一致回退保证严格弱序）
+  const bool all_have_valid_center_norm = std::all_of(
+    armors.begin(), armors.end(), [](const Armors & a) {
+      return std::isfinite(a.center_norm.x) && std::isfinite(a.center_norm.y) &&
+             (a.center_norm.x > 0.0f || a.center_norm.y > 0.0f);
+    });
+  if (all_have_valid_center_norm) {
+    const cv::Point2f norm_center(0.5f, 0.5f);
+    armors.sort([&norm_center](const Armors & a, const Armors & b) {
+      return cv::norm(a.center_norm - norm_center) < cv::norm(b.center_norm - norm_center);
+    });
+  } else {
+    const cv::Point2f fallback_center(720.0f, 540.0f);
+    armors.sort([&fallback_center](const Armors & a, const Armors & b) {
+      return cv::norm(a.center - fallback_center) < cv::norm(b.center - fallback_center);
+    });
+  }
 
   // 按优先级排序
   armors.sort([](Armors & a, Armors & b) {
