@@ -46,6 +46,10 @@ double vector_std(const std::vector<double> & values, double mean)
 struct Options
 {
   std::string input_folder;
+  std::string lens{"6mm"};
+  int pattern_cols{8};
+  int pattern_rows{11};
+  double square_size_mm{15.0};
   bool show_detection{false};
   int min_samples{15};
   double max_rms{1.0};
@@ -60,7 +64,18 @@ struct Options
 class CameraCalibApp
 {
 public:
-  explicit CameraCalibApp(Options options) : opt_(std::move(options)) {}
+  explicit CameraCalibApp(Options options)
+  : pattern_config_{{options.pattern_cols, options.pattern_rows}, options.square_size_mm},
+    opt_(std::move(options))
+  {
+    if (pattern_config_.pattern_size.width < 2 || pattern_config_.pattern_size.height < 2 ||
+        !(pattern_config_.square_size_mm > 0.0)) {
+      throw std::invalid_argument("pattern-cols/rows 必须 >= 2 且 square-mm 必须 > 0");
+    }
+    if (opt_.lens.empty()) {
+      throw std::invalid_argument("lens 不能为空");
+    }
+  }
 
   int run()
   {
@@ -277,7 +292,18 @@ public:
         report.rms_px, opt_.max_rms);
     }
 
-    std::cout << calibration::make_camera_yaml(camera_matrix, dist_coeffs, report, image_size)
+    const double fx = camera_matrix.at<double>(0, 0);
+    const double fy = camera_matrix.at<double>(1, 1);
+    const double max_f = std::max(std::abs(fx), std::abs(fy));
+    if (max_f > 1e-9 && std::abs(fx - fy) / max_f > 0.01) {
+      utils::logger()->warn(
+        "[CameraCalib] 检测到 fx={:.2f} 与 fy={:.2f} 差异 {:.2f}% (>1%)！请检查采集图像是否经过"
+        "非等比软件 resize 拉伸，或棋盘格尺寸参数是否写错",
+        fx, fy, 100.0 * std::abs(fx - fy) / max_f);
+    }
+
+    std::cout << calibration::make_camera_yaml(
+                   camera_matrix, dist_coeffs, report, image_size, opt_.lens)
               << std::endl;
     return 0;
   }
@@ -295,6 +321,10 @@ int main(int argc, char ** argv)
   const std::string keys =
     "{help h usage ? | | 输出命令行参数说明}"
     "{@input-folder   | assets/img_with_q | 输入数据文件夹}"
+    "{lens l          | 6mm   | 目标内参 profile 名称（如 6mm / cs016_6mm）}"
+    "{pattern-cols    | 8     | 棋盘格内角点列数}"
+    "{pattern-rows    | 11    | 棋盘格内角点行数}"
+    "{square-mm       | 15.0  | 棋盘格单格边长(mm)}"
     "{show s          | false | 是否显示棋盘格角点检测结果}"
     "{min-samples     | 15    | 最少有效样本数（建议 15-30）}"
     "{max-rms         | 1.0   | RMS 重投影误差告警阈值(px)，超过仅告警不失败}"
@@ -313,6 +343,10 @@ int main(int argc, char ** argv)
 
   Application::Options options;
   options.input_folder = cli.get<std::string>(0);
+  options.lens = cli.get<std::string>("lens");
+  options.pattern_cols = cli.get<int>("pattern-cols");
+  options.pattern_rows = cli.get<int>("pattern-rows");
+  options.square_size_mm = cli.get<double>("square-mm");
   options.show_detection = cli.get<bool>("show");
   options.min_samples = cli.get<int>("min-samples");
   options.max_rms = cli.get<double>("max-rms");

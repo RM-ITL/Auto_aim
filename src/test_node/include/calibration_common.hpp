@@ -264,13 +264,30 @@ inline std::string make_camera_yaml(
   const cv::Mat & camera_matrix,
   const cv::Mat & dist_coeffs,
   const CalibrationReport & report,
-  const cv::Size & image_size)
+  const cv::Size & image_size,
+  const std::string & lens = "6mm")
 {
   const auto camera_matrix_data = mat_to_row_major_vector(camera_matrix);
   const auto dist_coeffs_data = mat_to_row_major_vector(dist_coeffs.reshape(1, 1));
+  const double fx = camera_matrix_data[0];
+  const double fy = camera_matrix_data[4];
+  const double cx = camera_matrix_data[2];
+  const double cy = camera_matrix_data[5];
 
   std::ostringstream oss;
   oss << std::fixed << std::setprecision(10);
+  oss << "# 可直接粘贴至目标 YAML 的 CalibParam.INTRI.Camera[0].value.ptr_wrapper.data.profiles 下\n";
+  oss << "# rms_reprojection_error_px:  " << report.rms_px << "\n";
+  oss << "# mean_reprojection_error_px: " << report.mean_px << "\n";
+  oss << "# max_view_error_px:          " << report.max_view_px << "\n";
+  oss << "# std_view_error_px:          " << report.std_view_px << "\n";
+  oss << "# fx / fy ratio:              " << (fy > 1e-9 ? fx / fy : 0.0) << "\n";
+  oss << "# samples_used: " << report.used_samples << "  (dropped " << report.dropped_samples
+      << " outliers)\n";
+  if (report.holdout_mean_px >= 0.0) {
+    oss << "# holdout_mean_error_px: " << report.holdout_mean_px << "  (over "
+        << report.holdout_samples << " held-out samples)\n";
+  }
   oss << "CalibParam:\n";
   oss << "  INTRI:\n";
   oss << "    Camera:\n";
@@ -283,20 +300,19 @@ inline std::string make_camera_yaml(
   oss << "            data:\n";
   oss << "              img_width: " << image_size.width << "\n";
   oss << "              img_height: " << image_size.height << "\n";
-  oss << "              focal_length: "
-      << format_vector({camera_matrix_data[0], camera_matrix_data[4]}) << "\n";
-  oss << "              principal_point: "
-      << format_vector({camera_matrix_data[2], camera_matrix_data[5]}) << "\n";
-  oss << "              disto_param: " << format_vector(dist_coeffs_data) << "\n";
-  oss << "# rms_reprojection_error_px:  " << report.rms_px << "\n";
-  oss << "# mean_reprojection_error_px: " << report.mean_px << "\n";
-  oss << "# max_view_error_px:          " << report.max_view_px << "\n";
-  oss << "# std_view_error_px:          " << report.std_view_px << "\n";
-  oss << "# samples_used: " << report.used_samples << "  (dropped " << report.dropped_samples
-      << " outliers)\n";
-  if (report.holdout_mean_px >= 0.0) {
-    oss << "# holdout_mean_error_px: " << report.holdout_mean_px << "  (over "
-        << report.holdout_samples << " held-out samples)\n";
+  oss << "              profiles:\n";
+  oss << "                " << lens << ":\n";
+  oss << "                  img_width: " << image_size.width << "\n";
+  oss << "                  img_height: " << image_size.height << "\n";
+  oss << "                  focal_length:\n";
+  oss << "                    - " << fx << "\n";
+  oss << "                    - " << fy << "\n";
+  oss << "                  principal_point:\n";
+  oss << "                    - " << cx << "\n";
+  oss << "                    - " << cy << "\n";
+  oss << "                  disto_param:\n";
+  for (const double d : dist_coeffs_data) {
+    oss << "                    - " << d << "\n";
   }
   return oss.str();
 }

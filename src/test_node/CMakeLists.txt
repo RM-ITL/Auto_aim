@@ -173,6 +173,7 @@ ament_target_dependencies(capture_node
   utils
   app_config
   serial
+  autoaim_msgs
 )
 
 ament_target_dependencies(gimbal_comm_test

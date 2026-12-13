@@ -513,6 +513,9 @@ struct Options
 {
   std::string input_folder;
   std::string mode{"handeye"};
+  int pattern_cols{8};
+  int pattern_rows{11};
+  double square_size_mm{15.0};
   bool show_detection{false};
   bool use_ba{false};
   bool verify_only{false};
@@ -527,8 +530,14 @@ class HandeyeCalibApp
 {
 public:
   HandeyeCalibApp(app_config::AppConfig app_config, Options options)
-  : app_config_(std::move(app_config)), opt_(std::move(options))
+  : pattern_config_{{options.pattern_cols, options.pattern_rows}, options.square_size_mm},
+    app_config_(std::move(app_config)),
+    opt_(std::move(options))
   {
+    if (pattern_config_.pattern_size.width < 2 || pattern_config_.pattern_size.height < 2 ||
+        !(pattern_config_.square_size_mm > 0.0)) {
+      throw std::invalid_argument("pattern-cols/rows 必须 >= 2 且 square-mm 必须 > 0");
+    }
   }
 
   int run()
@@ -909,6 +918,9 @@ int main(int argc, char ** argv)
     "{@input-folder   | assets/img_with_q | 输入数据文件夹}"
     "{config-path c   | src/config/config.yaml | 配置文件路径}"
     "{mode m          | handeye | 标定模式: handeye 或 robotworld}"
+    "{pattern-cols    | 8     | 棋盘格内角点列数}"
+    "{pattern-rows    | 11    | 棋盘格内角点行数}"
+    "{square-mm       | 15.0  | 棋盘格单格边长(mm)}"
     "{show s          | false | 是否显示棋盘格角点检测结果}"
     "{ba              | false | 是否启用最小 BA（需 -m=robotworld 且编译期找到 Ceres）}"
     "{verify-only     | false | 固定使用配置外参，仅回代检查 board→world 自洽性，不重新求解}"
@@ -929,6 +941,9 @@ int main(int argc, char ** argv)
   Application::Options options;
   options.input_folder = cli.get<std::string>(0);
   options.mode = cli.get<std::string>("mode");
+  options.pattern_cols = cli.get<int>("pattern-cols");
+  options.pattern_rows = cli.get<int>("pattern-rows");
+  options.square_size_mm = cli.get<double>("square-mm");
   options.show_detection = cli.get<bool>("show");
   options.use_ba = cli.get<bool>("ba");
   options.verify_only = cli.get<bool>("verify-only");
