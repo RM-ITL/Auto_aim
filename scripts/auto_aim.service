@@ -1,14 +1,20 @@
 [Unit]
-Description=ITL_Auto_Aim Node Service
+Description=ITL_AutoAim Node Service
+# 哨兵默认 run_mode:=bridge，串口由 ITL_SentryNav/sentry_bridge 独占；
+# 若同时部署 sentry_bridge 服务，建议在 After= 中追加对应 unit。
 After=default.target
 
 [Service]
 Type=exec
-WorkingDirectory=/home/guo/ros_ws/ITL_AutoAim
-ExecStart=/home/guo/ros_ws/ITL_AutoAim/scripts/start_node.sh pipeline sentry_node
+# 部署前将 <WORKSPACE_DIR> 替换为车端实际 ITL_AutoAim 仓库路径
+WorkingDirectory=<WORKSPACE_DIR>
+ExecStart=<WORKSPACE_DIR>/scripts/start_node.sh pipeline sentry_node
 Restart=on-failure
 RestartSec=5
-Environment=DISPLAY=:0
+# 注意：车载无屏自启不设置 DISPLAY=:0，以免干扰节点无头检测；
+# 如需对齐 ROS 域/FastDDS 配置，可按车端实际环境追加：
+# Environment=ROS_DOMAIN_ID=0
+# Environment=FASTRTPS_DEFAULT_PROFILES_FILE=<PATH_TO_FASTDDS_XML>
 
 [Install]
 WantedBy=default.target

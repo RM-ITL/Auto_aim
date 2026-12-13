@@ -103,13 +103,19 @@ should_wait_for_serial() {
 # ==================== 环境检查 ====================
 
 check_workspace() {
+    local ros_setup="/opt/ros/humble/setup.bash"
     local setup_file="${WORKSPACE_DIR}/install/setup.bash"
+    if [ ! -f "$ros_setup" ]; then
+        log "错误: 未找到 ${ros_setup}，请确认 ROS 2 Humble 已安装"
+        return 1
+    fi
     if [ ! -f "$setup_file" ]; then
         log "错误: 未找到 ${setup_file}，请先编译工作空间"
         return 1
     fi
-    log "加载 ROS2 工作空间环境..."
+    log "加载 ROS2 Humble 与工作空间环境..."
     set +u
+    source "$ros_setup"
     source "$setup_file"
     set -u
     log "ROS2 环境已加载"

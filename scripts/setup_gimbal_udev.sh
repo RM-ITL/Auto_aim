@@ -36,8 +36,9 @@ for i in "${!devices[@]}"; do
     dev="${devices[$i]}"
     vid=$(udevadm info --name="$dev" --attribute-walk 2>/dev/null | grep 'ATTRS{idVendor}' | head -1 | sed 's/.*=="\(.*\)"/\1/')
     pid=$(udevadm info --name="$dev" --attribute-walk 2>/dev/null | grep 'ATTRS{idProduct}' | head -1 | sed 's/.*=="\(.*\)"/\1/')
+    serial=$(udevadm info --name="$dev" --attribute-walk 2>/dev/null | grep 'ATTRS{serial}' | head -1 | sed 's/.*=="\(.*\)"/\1/')
     product=$(udevadm info --name="$dev" --attribute-walk 2>/dev/null | grep 'ATTRS{product}' | head -1 | sed 's/.*=="\(.*\)"/\1/')
-    echo "  [$i] $dev  (VID:PID = $vid:$pid  $product)"
+    echo "  [$i] $dev  (VID:PID = $vid:$pid  serial=${serial:-N/A}  $product)"
 done
 echo "-------------------------------------------"
 
@@ -93,6 +94,8 @@ if [ -L "/dev/$SYMLINK_NAME" ]; then
     echo "======================================"
     echo ""
     echo "请确认 yaml 配置文件中 com_port 设为: \"/dev/$SYMLINK_NAME\""
+    echo "提示: 若同机挂载多个相同 VID:PID 的 USB 串口（例如未来并发接入 /dev/referee），"
+    echo "      请在 $RULES_FILE 中追加 ATTRS{serial}==\"<设备序列号>\" 以区分不同设备。"
 else
     echo ""
     echo "[警告] /dev/$SYMLINK_NAME 未出现，请尝试重新插拔USB后检查"
