@@ -260,6 +260,10 @@ void validate_tracker(ConfigValidator & v, const TrackerConfig & t)
     t.vehicle_nis_warn_rate);
   v.check_positive("tracker.single_assoc_max_xy", t.single_assoc_max_xy);
   v.check_positive("tracker.single_assoc_max_yaw", t.single_assoc_max_yaw);
+  v.check_positive("tracker.uv_pixel_std", t.uv_pixel_std);
+  v.check_positive("tracker.radius_min", t.radius_min);
+  v.check_positive("tracker.radius_max", t.radius_max);
+  v.check_greater_than("tracker.radius_max", t.radius_max, "tracker.radius_min", t.radius_min);
 }
 
 void validate_classifier(ConfigValidator & v, const ClassifierConfig & c)
