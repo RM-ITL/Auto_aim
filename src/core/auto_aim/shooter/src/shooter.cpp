@@ -62,6 +62,9 @@ bool Shooter::checkfire(
   const io::GimbalState & gs,
   const TargetVariant & target)
 {
+  if (!auto_fire_) {
+    return false;
+  }
   if (
     !std::isfinite(cmd_yaw) || !std::isfinite(cmd_pitch) ||
     !std::isfinite(gs.yaw) || !std::isfinite(gs.pitch)) {

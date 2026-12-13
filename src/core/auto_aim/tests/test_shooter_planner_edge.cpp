@@ -112,6 +112,19 @@ void test_shooter_checkfire_pi_wrap_and_nonfinite()
   io::GimbalState bad_gs = gs;
   bad_gs.yaw = std::numeric_limits<float>::infinity();
   check(!shooter.checkfire(0.0, -0.05, bad_gs, target), "checkfire(Inf gs.yaw) 必须返回 false");
+
+  // auto_fire=false 时，即便零误差瞄准也必须强制拒火
+  app_config::ShooterConfig disabled_cfg = cfg;
+  disabled_cfg.auto_fire = false;
+  shooter::Shooter disabled_shooter(disabled_cfg);
+  gs.yaw = 0.0f;
+  gs.pitch = -0.05f;
+  check(
+    !disabled_shooter.checkfire(0.0, -0.05, gs, target),
+    "Shooter::checkfire 在 auto_fire=false 时必须强制返回 false");
+  check(
+    shooter.checkfire(0.0, -0.05, gs, target),
+    "Shooter::checkfire 在 auto_fire=true 且零误差时应返回 true");
 }
 
 void test_planner_nonfinite_bullet_speed(const std::string & config_path)
