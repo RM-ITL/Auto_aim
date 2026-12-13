@@ -45,12 +45,13 @@ private:
   double max_side_ratio_;
   double min_confidence_;
   double max_rectangular_error_;
+  bool enable_pca_subpixel_{false};
 
   bool debug_;
   std::string save_path_;
 
-  // 利用PCA回归角点，参考自https://github.com/CSU-FYT-Vision/FYT2024_vision
-  void lightbar_points_corrector(Lightbar & lightbar, const cv::Mat & gray_img) const;
+  // 利用去背景灰度加权二阶中心矩主轴与双线性插值精修灯条上下端点（返回 true 表示两端点均成功精修）
+  bool lightbar_points_corrector(Lightbar & lightbar, const cv::Mat & gray_img) const;
 
   bool check_geometry(const Lightbar & lightbar) const;
   bool check_geometry(const Armor & armor) const;

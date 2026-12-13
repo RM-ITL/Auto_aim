@@ -434,6 +434,11 @@ if(BUILD_TESTING)
   target_link_libraries(test_shooter_planner_edge PRIVATE auto_aim_shooter auto_aim_planner app_config::app_config)
   add_test(NAME test_shooter_planner_edge COMMAND test_shooter_planner_edge
     ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sentry.yaml)
+
+  add_executable(test_corner_refine tests/test_corner_refine.cpp)
+  target_link_libraries(test_corner_refine PRIVATE auto_aim_detected app_config::app_config)
+  add_test(NAME test_corner_refine COMMAND test_corner_refine
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
 endif()
 
 ament_package()

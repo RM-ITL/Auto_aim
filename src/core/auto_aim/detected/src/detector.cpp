@@ -2,13 +2,94 @@
 
 #include <fmt/chrono.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
+#include <limits>
+#include <optional>
 
 #include "draw_tools.hpp"
 #include "logger.hpp"
 
 namespace armor_auto_aim
 {
+
+namespace
+{
+// 双线性插值采样（要求 pt 严格落在 [0, cols-1) × [0, rows-1)）
+bool sample_bilinear(const cv::Mat & gray_img, const cv::Point2f & pt, float & out_val)
+{
+  if (gray_img.empty() || gray_img.type() != CV_8UC1) {
+    return false;
+  }
+  if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) {
+    return false;
+  }
+  if (pt.x < 0.0f || pt.y < 0.0f ||
+      pt.x >= static_cast<float>(gray_img.cols - 1) ||
+      pt.y >= static_cast<float>(gray_img.rows - 1)) {
+    return false;
+  }
+  const int x0 = static_cast<int>(std::floor(pt.x));
+  const int y0 = static_cast<int>(std::floor(pt.y));
+  const float fx = pt.x - static_cast<float>(x0);
+  const float fy = pt.y - static_cast<float>(y0);
+
+  const float v00 = static_cast<float>(gray_img.at<uchar>(y0, x0));
+  const float v10 = static_cast<float>(gray_img.at<uchar>(y0, x0 + 1));
+  const float v01 = static_cast<float>(gray_img.at<uchar>(y0 + 1, x0));
+  const float v11 = static_cast<float>(gray_img.at<uchar>(y0 + 1, x0 + 1));
+
+  const float top = v00 * (1.0f - fx) + v10 * fx;
+  const float bot = v01 * (1.0f - fx) + v11 * fx;
+  out_val = top * (1.0f - fy) + bot * fy;
+  return true;
+}
+
+// 校验 OpenCV 图像坐标系（x 右、y 下）下 {tl, tr, br, bl} 为正有向面积凸四边形
+bool is_valid_convex_armor_quad(const std::vector<cv::Point2f> & pts, const cv::Size & img_size)
+{
+  if (pts.size() != 4) {
+    return false;
+  }
+  for (const auto & p : pts) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+      return false;
+    }
+    if (p.x < 0.0f || p.y < 0.0f ||
+        p.x > static_cast<float>(img_size.width) ||
+        p.y > static_cast<float>(img_size.height)) {
+      return false;
+    }
+  }
+  for (std::size_t i = 0; i < 4; ++i) {
+    const cv::Point2f e1 = pts[(i + 1) % 4] - pts[i];
+    const cv::Point2f e2 = pts[(i + 2) % 4] - pts[(i + 1) % 4];
+    const float cross = e1.x * e2.y - e1.y * e2.x;
+    if (!(cross > 1e-3f)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 两灯条主轴夹角差（弧度，[0, pi/2]）
+float lightbar_angle_diff_rad(const Lightbar & a, const Lightbar & b)
+{
+  cv::Point2f va = a.bottom - a.top;
+  cv::Point2f vb = b.bottom - b.top;
+  const float na = static_cast<float>(cv::norm(va));
+  const float nb = static_cast<float>(cv::norm(vb));
+  if (na < 1e-4f || nb < 1e-4f) {
+    return static_cast<float>(CV_PI / 2.0);
+  }
+  va /= na;
+  vb /= nb;
+  const float cos_val = std::clamp(std::abs(va.dot(vb)), 0.0f, 1.0f);
+  return std::acos(cos_val);
+}
+}  // namespace
+
 Traditional_Detector::Traditional_Detector(
   const app_config::DetectorTraditionalConfig & config,
   const app_config::ClassifierConfig & classifier_config,
@@ -25,6 +106,7 @@ Traditional_Detector::Traditional_Detector(
   max_side_ratio_ = config.max_side_ratio;
   min_confidence_ = classifier_config.min_confidence;
   max_rectangular_error_ = config.max_rectangular_error / 57.3;  // degree to rad
+  enable_pca_subpixel_ = config.enable_pca_subpixel;
 
   utils::logger()->info("[Traditional_Detector] threshold             = {:.3f}", threshold_);
   utils::logger()->info(
@@ -47,6 +129,8 @@ Traditional_Detector::Traditional_Detector(
   utils::logger()->info(
     "[Traditional_Detector] max_rectangular_error = {:.3f} deg ({:.6f} rad)",
     max_rectangular_error_ * 57.3, max_rectangular_error_);
+  utils::logger()->info(
+    "[Traditional_Detector] enable_pca_subpixel   = {}", enable_pca_subpixel_);
 
   save_path_ = "save/cv";
   std::filesystem::create_directories(save_path_);
@@ -144,113 +228,167 @@ std::list<Armor> Traditional_Detector::detect(const cv::Mat & bgr_img, int frame
 
 bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
 {
-  // 取得四个角点
-  auto tl = armor.points[0];
-  auto tr = armor.points[1];
-  auto br = armor.points[2];
-  auto bl = armor.points[3];
-  // 计算向量和调整后的点
-  auto lt2b = bl - tl;
-  auto rt2b = br - tr;
-  auto tl1 = (tl + bl) / 2 - lt2b;
-  auto bl1 = (tl + bl) / 2 + lt2b;
-  auto br1 = (tr + br) / 2 + rt2b;
-  auto tr1 = (tr + br) / 2 - rt2b;
-  auto tl2tr = tr1 - tl1;
-  auto bl2br = br1 - bl1;
-  auto tl2 = (tl1 + tr) / 2 - 0.75 * tl2tr;
-  auto tr2 = (tl1 + tr) / 2 + 0.75 * tl2tr;
-  auto bl2 = (bl1 + br) / 2 - 0.75 * bl2br;
-  auto br2 = (bl1 + br) / 2 + 0.75 * bl2br;
-  // 构造新的四个角点
-  std::vector<cv::Point> points = {tl2, tr2, br2, bl2};
-  auto armor_rotaterect = cv::minAreaRect(points);
-  cv::Rect boundingBox = armor_rotaterect.boundingRect();
-  // 检查boundingBox是否超出图像边界
-  if (
-    boundingBox.x < 0 || boundingBox.y < 0 || boundingBox.x + boundingBox.width > bgr_img.cols ||
-    boundingBox.y + boundingBox.height > bgr_img.rows) {
+  if (bgr_img.empty() || armor.points.size() != 4) {
     return false;
   }
 
-  // 在图像上裁剪出这个矩形区域（ROI）
+  // 取得 YOLO 原始四个角点（tl, tr, br, bl）
+  const auto tl = armor.points[0];
+  const auto tr = armor.points[1];
+  const auto br = armor.points[2];
+  const auto bl = armor.points[3];
+
+  // 沿左右灯条方向延展并沿横向扩窗构造 ROI（修正原代码混用未延展 tr/br 的笔误）
+  const auto lt2b = bl - tl;
+  const auto rt2b = br - tr;
+  const auto tl1 = (tl + bl) * 0.5f - lt2b;
+  const auto bl1 = (tl + bl) * 0.5f + lt2b;
+  const auto br1 = (tr + br) * 0.5f + rt2b;
+  const auto tr1 = (tr + br) * 0.5f - rt2b;
+  const auto tl2tr = tr1 - tl1;
+  const auto bl2br = br1 - bl1;
+  const auto tl2 = (tl1 + tr1) * 0.5f - 0.75f * tl2tr;
+  const auto tr2 = (tl1 + tr1) * 0.5f + 0.75f * tl2tr;
+  const auto bl2 = (bl1 + br1) * 0.5f - 0.75f * bl2br;
+  const auto br2 = (bl1 + br1) * 0.5f + 0.75f * bl2br;
+
+  const std::vector<cv::Point2f> roi_pts = {tl2, tr2, br2, bl2};
+  cv::Rect boundingBox = cv::minAreaRect(roi_pts).boundingRect();
+  // 与整图求交集裁剪，不再因目标贴边直接放弃精修
+  boundingBox &= cv::Rect(0, 0, bgr_img.cols, bgr_img.rows);
+  if (boundingBox.width < 4 || boundingBox.height < 4) {
+    return false;
+  }
+
   cv::Mat armor_roi = bgr_img(boundingBox);
   if (armor_roi.empty()) {
     return false;
   }
 
-  // 彩色图转灰度图
   cv::Mat gray_img;
   cv::cvtColor(armor_roi, gray_img, cv::COLOR_BGR2GRAY);
-  // 进行二值化
+
   cv::Mat binary_img;
   cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);
-  // cv::imshow("binary_img", binary_img);
-  // 获取轮廓点
+
   std::vector<std::vector<cv::Point>> contours;
   cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
-  // 获取灯条
+
   std::size_t lightbar_id = 0;
   std::list<Lightbar> lightbars;
   for (const auto & contour : contours) {
+    if (contour.size() < 4) continue;
     auto rotated_rect = cv::minAreaRect(contour);
     auto lightbar = Lightbar(rotated_rect, lightbar_id);
 
     if (!check_geometry(lightbar)) continue;
 
-    lightbar.color = get_color(bgr_img, contour);
-    // lightbar_points_corrector(lightbar, gray_img); //关闭PCA
+    // 修正：contour 位于 armor_roi 局部坐标系，必须索引 armor_roi 而非整图 bgr_img。
+    // 注：上游实机节点传入的是 RGB 通道，此处仅保持字段合法，不以 lightbar.color 做过滤。
+    lightbar.color = get_color(armor_roi, contour);
     lightbars.emplace_back(lightbar);
     lightbar_id += 1;
   }
 
   if (lightbars.size() < 2) return false;
 
-  // 将灯条从左到右排序
   lightbars.sort([](const Lightbar & a, const Lightbar & b) { return a.center.x < b.center.x; });
 
-  // 计算与 tl_roi, bl_roi 和 br_roi, tr_roi 距离最近的灯条
+  const cv::Point2f roi_offset(static_cast<float>(boundingBox.x), static_cast<float>(boundingBox.y));
   Lightbar * closest_left_lightbar = nullptr;
   Lightbar * closest_right_lightbar = nullptr;
   float min_distance_tl_bl = std::numeric_limits<float>::max();
   float min_distance_br_tr = std::numeric_limits<float>::max();
   for (auto & lightbar : lightbars) {
-    float distance_tl_bl =
-      cv::norm(tl - (lightbar.top + cv::Point2f(boundingBox.x, boundingBox.y))) +
-      cv::norm(bl - (lightbar.bottom + cv::Point2f(boundingBox.x, boundingBox.y)));
+    const float distance_tl_bl =
+      static_cast<float>(cv::norm(tl - (lightbar.top + roi_offset))) +
+      static_cast<float>(cv::norm(bl - (lightbar.bottom + roi_offset)));
     if (distance_tl_bl < min_distance_tl_bl) {
       min_distance_tl_bl = distance_tl_bl;
       closest_left_lightbar = &lightbar;
     }
-    float distance_br_tr =
-      cv::norm(br - (lightbar.bottom + cv::Point2f(boundingBox.x, boundingBox.y))) +
-      cv::norm(tr - (lightbar.top + cv::Point2f(boundingBox.x, boundingBox.y)));
+    const float distance_br_tr =
+      static_cast<float>(cv::norm(br - (lightbar.bottom + roi_offset))) +
+      static_cast<float>(cv::norm(tr - (lightbar.top + roi_offset)));
     if (distance_br_tr < min_distance_br_tr) {
       min_distance_br_tr = distance_br_tr;
       closest_right_lightbar = &lightbar;
     }
   }
 
-  // tools::logger()->debug(
-  // "min_distance_br_tr + min_distance_tl_bl is {}", min_distance_br_tr + min_distance_tl_bl);
-  // std::vector<cv::Point2f> points2f{
-  //   closest_left_lightbar->top, closest_left_lightbar->bottom, closest_right_lightbar->bottom,
-  //   closest_right_lightbar->top};
-  // tools::draw_points(armor_roi, points2f, {0, 0, 255}, 2);
-  // cv::imshow("armor_roi", armor_roi);
-
-  if (
-    closest_left_lightbar && closest_right_lightbar &&
-    min_distance_br_tr + min_distance_tl_bl < 15) {
-    // 将四个点从armor_roi坐标系转换到原始图像坐标系
-    armor.points[0] = closest_left_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[1] = closest_right_lightbar->top + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[2] = closest_right_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
-    armor.points[3] = closest_left_lightbar->bottom + cv::Point2f(boundingBox.x, boundingBox.y);
-    return true;
+  // 排重与左右顺序校验：禁止单灯条双配或左右反选镜像
+  if (!closest_left_lightbar || !closest_right_lightbar ||
+      closest_left_lightbar == closest_right_lightbar ||
+      closest_left_lightbar->center.x >= closest_right_lightbar->center.x) {
+    return false;
   }
 
-  return false;
+  // 按 YOLO 原始灯条尺度归一化容差门限，取代原硬编码 < 15 px
+  const float avg_yolo_len =
+    0.5f * (static_cast<float>(cv::norm(lt2b)) + static_cast<float>(cv::norm(rt2b)));
+  const float max_total_dist = std::clamp(0.45f * avg_yolo_len, 12.0f, 80.0f);
+  if (min_distance_br_tr + min_distance_tl_bl >= max_total_dist) {
+    return false;
+  }
+
+  // 几何终审回退护栏：长度比 >= 0.70 且主轴夹角差 <= 15 deg（兼顾 4mm/6mm 广角边缘透视汇聚）
+  const double max_len = std::max(closest_left_lightbar->length, closest_right_lightbar->length);
+  const double min_len = std::min(closest_left_lightbar->length, closest_right_lightbar->length);
+  if (max_len <= 1e-4 || (min_len / max_len) < 0.70) {
+    return false;
+  }
+  constexpr float kMaxLightbarAngleDiffRad = static_cast<float>(15.0 * CV_PI / 180.0);
+  if (lightbar_angle_diff_rad(*closest_left_lightbar, *closest_right_lightbar) > kMaxLightbarAngleDiffRad) {
+    return false;
+  }
+
+  // 仅在几何终审通过后，对胜出的左右两根灯条按配置开关做可选亚像素端点精修
+  Lightbar left_final = *closest_left_lightbar;
+  Lightbar right_final = *closest_right_lightbar;
+  if (enable_pca_subpixel_) {
+    auto refine_with_guard = [&](Lightbar & lb) {
+      const cv::Point2f orig_top = lb.top;
+      const cv::Point2f orig_bot = lb.bottom;
+      const float max_shift = std::max(4.0f, static_cast<float>(0.25 * lb.length));
+      if (!lightbar_points_corrector(lb, gray_img)) {
+        lb.top = orig_top;
+        lb.bottom = orig_bot;
+        return;
+      }
+      const bool in_roi =
+        lb.top.x >= 0.0f && lb.top.y >= 0.0f &&
+        lb.top.x < static_cast<float>(gray_img.cols) &&
+        lb.top.y < static_cast<float>(gray_img.rows) &&
+        lb.bottom.x >= 0.0f && lb.bottom.y >= 0.0f &&
+        lb.bottom.x < static_cast<float>(gray_img.cols) &&
+        lb.bottom.y < static_cast<float>(gray_img.rows);
+      const bool shift_ok =
+        static_cast<float>(cv::norm(lb.top - orig_top)) <= max_shift &&
+        static_cast<float>(cv::norm(lb.bottom - orig_bot)) <= max_shift;
+      if (!in_roi || !shift_ok) {
+        lb.top = orig_top;
+        lb.bottom = orig_bot;
+      }
+    };
+    refine_with_guard(left_final);
+    refine_with_guard(right_final);
+  }
+
+  const std::vector<cv::Point2f> refined_points = {
+    left_final.top + roi_offset,
+    right_final.top + roi_offset,
+    right_final.bottom + roi_offset,
+    left_final.bottom + roi_offset};
+
+  if (!is_valid_convex_armor_quad(refined_points, bgr_img.size())) {
+    return false;
+  }
+
+  armor.points = refined_points;
+  // 同步重算 armor.center，保证紧随其后的 yolov5.cpp center_norm 与精修后四角点一致
+  armor.center =
+    (armor.points[0] + armor.points[1] + armor.points[2] + armor.points[3]) * 0.25f;
+  return true;
 }
 
 bool Traditional_Detector::check_geometry(const Lightbar & lightbar) const
@@ -465,109 +603,130 @@ void Traditional_Detector::show_result(
   cv::imshow("detection", detection);
 }
 
-void Traditional_Detector::lightbar_points_corrector(Lightbar & lightbar, const cv::Mat & gray_img) const
+bool Traditional_Detector::lightbar_points_corrector(
+  Lightbar & lightbar, const cv::Mat & gray_img) const
 {
-  // 配置参数
-  constexpr float MAX_BRIGHTNESS = 25;  // 归一化最大亮度值
-  constexpr float ROI_SCALE = 0.07;     // ROI扩展比例
-  constexpr float SEARCH_START = 0.4;   // 搜索起始位置比例（原0.8/2）
-  constexpr float SEARCH_END = 0.6;     // 搜索结束位置比例（原1.2/2）
-
-  // 扩展并裁剪ROI
-  cv::Rect roi_box = lightbar.rotated_rect.boundingRect();
-  roi_box.x -= roi_box.width * ROI_SCALE;
-  roi_box.y -= roi_box.height * ROI_SCALE;
-  roi_box.width += 2 * roi_box.width * ROI_SCALE;
-  roi_box.height += 2 * roi_box.height * ROI_SCALE;
-
-  // 边界约束
-  roi_box &= cv::Rect(0, 0, gray_img.cols, gray_img.rows);
-
-  // 归一化ROI
-  cv::Mat roi = gray_img(roi_box);
-  const float mean_val = cv::mean(roi)[0];
-  roi.convertTo(roi, CV_32F);
-  cv::normalize(roi, roi, 0, MAX_BRIGHTNESS, cv::NORM_MINMAX);
-
-  // 计算质心
-  const cv::Moments moments = cv::moments(roi);
-  const cv::Point2f centroid(
-    moments.m10 / moments.m00 + roi_box.x, moments.m01 / moments.m00 + roi_box.y);
-
-  // 生成稀疏点云（优化性能）
-  std::vector<cv::Point2f> points;
-  for (int i = 0; i < roi.rows; ++i) {
-    for (int j = 0; j < roi.cols; ++j) {
-      const float weight = roi.at<float>(i, j);
-      if (weight > 1e-3) {          // 忽略极小值提升性能
-        points.emplace_back(j, i);  // 坐标相对于ROI区域
-      }
-    }
+  if (gray_img.empty() || gray_img.type() != CV_8UC1 || lightbar.length < 2.0) {
+    return false;
   }
 
-  // PCA计算对称轴方向
-  cv::PCA pca(cv::Mat(points).reshape(1), cv::Mat(), cv::PCA::DATA_AS_ROW);
-  cv::Point2f axis(pca.eigenvectors.at<float>(0, 0), pca.eigenvectors.at<float>(0, 1));
-  axis /= cv::norm(axis);
-  if (axis.y > 0) axis = -axis;  // 统一方向
+  constexpr float ROI_SCALE = 0.15f;
+  constexpr float SEARCH_START = 0.35f;
+  constexpr float SEARCH_END = 0.70f;
+  constexpr float STEP_PX = 0.5f;
 
-  const auto find_corner = [&](int direction) -> cv::Point2f {
-    const float dx = axis.x * direction;
-    const float dy = axis.y * direction;
-    const float search_length = lightbar.length * (SEARCH_END - SEARCH_START);
+  cv::Rect roi_box = lightbar.rotated_rect.boundingRect();
+  const int pad_x = std::max(2, static_cast<int>(std::ceil(roi_box.width * ROI_SCALE)));
+  const int pad_y = std::max(2, static_cast<int>(std::ceil(roi_box.height * ROI_SCALE)));
+  roi_box.x -= pad_x;
+  roi_box.y -= pad_y;
+  roi_box.width += 2 * pad_x;
+  roi_box.height += 2 * pad_y;
+  roi_box &= cv::Rect(0, 0, gray_img.cols, gray_img.rows);
+  if (roi_box.width < 2 || roi_box.height < 2) {
+    return false;
+  }
+
+  // 扣除背景均值构造前景权重图，并用二阶中心矩求灰度加权主轴（消除原无权背景点云 PCA 污染）
+  cv::Mat roi_f;
+  gray_img(roi_box).convertTo(roi_f, CV_32F);
+  const float mean_val = static_cast<float>(cv::mean(roi_f)[0]);
+  cv::Mat roi_fg;
+  cv::max(roi_f - mean_val, 0.0f, roi_fg);
+
+  const cv::Moments moments = cv::moments(roi_fg);
+  if (!(moments.m00 > 1e-6)) {
+    return false;
+  }
+
+  const cv::Point2f centroid(
+    static_cast<float>(moments.m10 / moments.m00) + static_cast<float>(roi_box.x),
+    static_cast<float>(moments.m01 / moments.m00) + static_cast<float>(roi_box.y));
+
+  const double diff_m = moments.mu20 - moments.mu02;
+  const double two_mu11 = 2.0 * moments.mu11;
+  if (std::hypot(two_mu11, diff_m) <= 1e-6) {
+    return false;
+  }
+  const double theta = 0.5 * std::atan2(two_mu11, diff_m);
+  cv::Point2f axis(static_cast<float>(std::cos(theta)), static_cast<float>(std::sin(theta)));
+  const float axis_norm = static_cast<float>(cv::norm(axis));
+  if (!(axis_norm > 1e-6f)) {
+    return false;
+  }
+  axis /= axis_norm;
+  if (axis.y > 0.0f) {
+    axis = -axis;  // 统一指向图像上方（top 方向）
+  }
+  const cv::Point2f normal(-axis.y, axis.x);
+
+  const auto find_corner = [&](int direction) -> std::optional<cv::Point2f> {
+    const float dx = axis.x * static_cast<float>(direction);
+    const float dy = axis.y * static_cast<float>(direction);
+    const cv::Point2f step_vec(dx, dy);
+    const float search_length =
+      static_cast<float>(lightbar.length) * (SEARCH_END - SEARCH_START);
+    if (!(search_length > 0.0f)) {
+      return std::nullopt;
+    }
 
     std::vector<cv::Point2f> candidates;
-
-    // 横向采样多个候选线
-    const int half_width = (lightbar.width - 2) / 2;
+    // 细灯条安全：half_width 至少为 0，且横向偏移沿法向量 normal 而非仅偏移 x
+    const int half_width = std::max(0, static_cast<int>((lightbar.width - 2.0) / 2.0));
     for (int i_offset = -half_width; i_offset <= half_width; ++i_offset) {
-      // 计算搜索起点
-      cv::Point2f start_point(
-        centroid.x + lightbar.length * SEARCH_START * dx + i_offset,
-        centroid.y + lightbar.length * SEARCH_START * dy);
+      const cv::Point2f start_point =
+        centroid +
+        step_vec * (static_cast<float>(lightbar.length) * SEARCH_START) +
+        normal * static_cast<float>(i_offset);
 
-      // 沿轴搜索亮度跳变点
-      cv::Point2f corner = start_point;
-      float max_diff = 0;
+      cv::Point2f best_corner = start_point;
+      float max_diff = 0.0f;
       bool found = false;
 
-      for (float step = 0; step < search_length; ++step) {
-        const cv::Point2f cur_point(start_point.x + dx * step, start_point.y + dy * step);
+      for (float step = 0.0f; step <= search_length; step += STEP_PX) {
+        const cv::Point2f cur_point = start_point + step_vec * step;
+        const cv::Point2f prev_point = cur_point - step_vec;
 
-        // 边界检查
-        if (
-          cur_point.x < 0 || cur_point.x >= gray_img.cols || cur_point.y < 0 ||
-          cur_point.y >= gray_img.rows) {
+        float prev_val = 0.0f;
+        float cur_val = 0.0f;
+        if (!sample_bilinear(gray_img, prev_point, prev_val) ||
+            !sample_bilinear(gray_img, cur_point, cur_val)) {
           break;
         }
 
-        // 计算亮度差（使用双线性插值提升精度）
-        const auto prev_val = gray_img.at<uchar>(cv::Point2i(cur_point - cv::Point2f(dx, dy)));
-        const auto cur_val = gray_img.at<uchar>(cv::Point2i(cur_point));
         const float diff = prev_val - cur_val;
-
         if (diff > max_diff && prev_val > mean_val) {
           max_diff = diff;
-          corner = cur_point - cv::Point2f(dx, dy);  // 跳变发生在上一位置
+          // 差分跨度为 1 px（prev = cur - step_vec），精确跳变中点取 cur - 0.5 * step_vec
+          best_corner = cur_point - 0.5f * step_vec;
           found = true;
         }
       }
 
       if (found) {
-        candidates.push_back(corner);
+        candidates.push_back(best_corner);
       }
     }
 
-    // 返回候选点均值
-    return candidates.empty()
-             ? cv::Point2f(-1, -1)
-             : std::accumulate(candidates.begin(), candidates.end(), cv::Point2f(0, 0)) /
-                 static_cast<float>(candidates.size());
+    if (candidates.empty()) {
+      return std::nullopt;
+    }
+    cv::Point2f sum(0.0f, 0.0f);
+    for (const auto & c : candidates) {
+      sum += c;
+    }
+    return sum / static_cast<float>(candidates.size());
   };
 
-  // 并行检测顶部和底部
-  lightbar.top = find_corner(1);
-  lightbar.bottom = find_corner(-1);
+  const auto top_opt = find_corner(1);
+  const auto bot_opt = find_corner(-1);
+  if (!top_opt.has_value() || !bot_opt.has_value()) {
+    return false;
+  }
+
+  lightbar.top = *top_opt;
+  lightbar.bottom = *bot_opt;
+  return true;
 }
 
 }  // namespace armor_auto_aim
