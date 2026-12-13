@@ -37,15 +37,25 @@ public:
   HikCamera & operator=(const HikCamera &) = delete;
 
   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp);
+  bool read(
+    cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+    std::chrono::milliseconds timeout);
   void stop();  // 停止采集，唤醒阻塞的 read()
   const std::string & image_topic() const { return image_topic_; }
 
 private:
+  enum class ParamApplyStatus
+  {
+    Ok,
+    TransientError,
+    FatalConfigError,
+  };
+
   void daemon_loop();
   void capture_loop();
   bool start_capture();
   void stop_capture();
-  void set_camera_parameters();
+  ParamApplyStatus set_camera_parameters(std::string & error_out);
   cv::Mat convert_bayer(const cv::Mat & raw, unsigned int type);
   void reset_usb() const;
   void log_frame_audit_if_needed(const HikFrameAudit::FrameDelta & delta);
@@ -62,6 +72,8 @@ private:
   std::atomic<bool> capture_quit_{false};
   std::atomic<bool> capturing_{false};
   std::atomic<bool> shutdown_{false};
+  std::atomic<bool> fatal_config_error_{false};
+  std::string fatal_config_error_msg_;
 
   OutputQueue queue_;
   HikFrameAudit frame_audit_;
@@ -76,9 +88,17 @@ private:
   double gain_ = 0.0;
   double fps_ = 0.0;
   cv::Size target_size_;
+  bool hardware_roi_ = false;
   std::string image_topic_;
-  int vid_ = 0x2bdf;
-  int pid_ = 0x0299;
+
+  // 从 MV_CC_EnumDevices 动态捕获的真实设备元数据（0 表示尚未捕获）
+  uint16_t usb_vid_ = 0;
+  uint16_t usb_pid_ = 0;
+  std::string model_name_;
+  std::string usb_serial_;
+  int sensor_max_width_ = 0;
+  int sensor_max_height_ = 0;
+  bool aspect_distortion_warned_ = false;
 };
 
 }  // namespace camera

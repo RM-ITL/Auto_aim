@@ -43,6 +43,20 @@ void Camera::read(cv::Mat & img, std::chrono::steady_clock::time_point & timesta
     camera_);
 }
 
+bool Camera::read(
+  cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+  std::chrono::milliseconds timeout)
+{
+  return std::visit(
+    [&img, &timestamp, timeout](auto & cam) -> bool {
+      if (!cam) {
+        return false;
+      }
+      return cam->read(img, timestamp, timeout);
+    },
+    camera_);
+}
+
 void Camera::stop()
 {
   std::visit(

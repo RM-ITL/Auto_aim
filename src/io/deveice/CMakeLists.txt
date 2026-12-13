@@ -368,8 +368,14 @@ if(BUILD_TESTING)
   add_executable(test_hik_frame_audit camera/test/test_hik_frame_audit.cpp)
   target_include_directories(test_hik_frame_audit PRIVATE camera/include)
   target_link_libraries(test_hik_frame_audit deveice_camera)
+  add_test(NAME test_hik_frame_audit COMMAND test_hik_frame_audit)
 
-  install(TARGETS test_hik_frame_audit
+  add_executable(test_hik_roi_policy camera/test/test_hik_roi_policy.cpp)
+  target_include_directories(test_hik_roi_policy PRIVATE camera/include)
+  target_link_libraries(test_hik_roi_policy deveice_camera)
+  add_test(NAME test_hik_roi_policy COMMAND test_hik_roi_policy)
+
+  install(TARGETS test_hik_frame_audit test_hik_roi_policy
     RUNTIME DESTINATION lib/${PROJECT_NAME}
   )
 

@@ -59,6 +59,20 @@ void MindVision::read(cv::Mat & img, std::chrono::steady_clock::time_point & tim
   timestamp = data.timestamp;
 }
 
+bool MindVision::read(
+  cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+  std::chrono::milliseconds timeout)
+{
+  CameraData data;
+  if (!queue_.try_pop(data, timeout)) {
+    return false;
+  }
+
+  img = data.img;
+  timestamp = data.timestamp;
+  return true;
+}
+
 void MindVision::stop()
 {
   quit_ = true;

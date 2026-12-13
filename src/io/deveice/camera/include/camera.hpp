@@ -27,6 +27,9 @@ public:
   Camera & operator=(const Camera &) = delete;
 
   void read(cv::Mat & img, std::chrono::steady_clock::time_point & timestamp);
+  bool read(
+    cv::Mat & img, std::chrono::steady_clock::time_point & timestamp,
+    std::chrono::milliseconds timeout);
 
   /// 停止相机，唤醒阻塞在 read() 上的线程
   void stop();
