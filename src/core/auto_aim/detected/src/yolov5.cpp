@@ -3,6 +3,7 @@
 #include <fmt/chrono.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <filesystem>
 
@@ -298,9 +299,46 @@ std::vector<Armor> YOLOV5Detector::parse(
   std::vector<int> indices;
   cv::dnn::NMSBoxes(boxes, confidences, score_threshold_, nms_threshold_, indices);
 
+  // 高 IoU (>0.90) 同色同类框关键点置信度加权融合（借鉴 awakening）：平滑单锚框关键点量化抖动
+  auto box_iou = [](const cv::Rect & a, const cv::Rect & b) -> float {
+    const int inter = (a & b).area();
+    if (inter <= 0) return 0.0f;
+    const int uni = a.area() + b.area() - inter;
+    return (uni > 0) ? (static_cast<float>(inter) / static_cast<float>(uni)) : 0.0f;
+  };
+
   std::vector<Armor> armors;
+  armors.reserve(indices.size());
   for (const auto & i : indices) {
-    armors.emplace_back(color_ids[i], num_ids[i], confidences[i], boxes[i], armors_key_points[i]);
+    std::vector<cv::Point2f> fused_pts = armors_key_points[i];
+    if (fused_pts.size() == 4) {
+      double w_sum = confidences[i];
+      std::array<double, 4> sx{}, sy{};
+      for (int k = 0; k < 4; ++k) {
+        sx[k] = w_sum * fused_pts[k].x;
+        sy[k] = w_sum * fused_pts[k].y;
+      }
+      for (std::size_t j = 0; j < boxes.size(); ++j) {
+        if (static_cast<int>(j) == i) continue;
+        if (color_ids[j] != color_ids[i] || num_ids[j] != num_ids[i]) continue;
+        if (armors_key_points[j].size() != 4) continue;
+        if (box_iou(boxes[i], boxes[j]) > 0.90f) {
+          const double w = confidences[j];
+          w_sum += w;
+          for (int k = 0; k < 4; ++k) {
+            sx[k] += w * armors_key_points[j][k].x;
+            sy[k] += w * armors_key_points[j][k].y;
+          }
+        }
+      }
+      if (w_sum > 0.0) {
+        for (int k = 0; k < 4; ++k) {
+          fused_pts[k].x = static_cast<float>(sx[k] / w_sum);
+          fused_pts[k].y = static_cast<float>(sy[k] / w_sum);
+        }
+      }
+    }
+    armors.emplace_back(color_ids[i], num_ids[i], confidences[i], boxes[i], fused_pts);
   }
 
   tmp_img_ = bgr_img;

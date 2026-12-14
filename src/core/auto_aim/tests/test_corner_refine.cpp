@@ -206,6 +206,66 @@ void test_subpixel_moments_refinement_and_dark_safety(const app_config::Classifi
   check(cv::norm(armor.points[3] - l_bot) < 3.0, "亚像素左下端点应精确收敛");
 }
 
+void test_low_light_adaptive_threshold(const app_config::ClassifierConfig & cls_cfg)
+{
+  // 配置固定高阈值 150，但合成暗光灯条（灰度值仅 115）：
+  // 旧固定阈值 150 会完全漏检（返回 false）；新局部自适应阈值沿 YOLO 灯条采样自动降阈，应成功精修。
+  auto det_cfg = make_trad_cfg(false);
+  det_cfg.threshold = 150.0;
+  armor_auto_aim::Traditional_Detector det(det_cfg, cls_cfg);
+
+  cv::Mat img(480, 640, CV_8UC3, cv::Scalar(15, 15, 15));
+  const cv::Point2f l_top(260.0f, 200.0f), l_bot(260.0f, 260.0f);
+  const cv::Point2f r_top(380.0f, 200.0f), r_bot(380.0f, 260.0f);
+  // 用精确矩形灯条（灰度 115 < 固定阈值 150），避免 cv::line 圆端帽伸长干扰端点精度测量
+  cv::rectangle(img, cv::Point(257, 200), cv::Point(263, 260), cv::Scalar(115, 115, 115), cv::FILLED);
+  cv::rectangle(img, cv::Point(377, 200), cv::Point(383, 260), cv::Scalar(115, 115, 115), cv::FILLED);
+
+  auto armor = make_yolo_armor(
+    l_top + cv::Point2f(-2.5f, 2.0f),
+    r_top + cv::Point2f(2.0f, -2.5f),
+    r_bot + cv::Point2f(2.5f, 2.0f),
+    l_bot + cv::Point2f(-2.0f, -2.0f));
+
+  check(det.detect(armor, img), "暗光灯条 (gray=115 < threshold=150) 应由局部自适应阈值挽救并精修成功");
+  check(cv::norm(armor.points[0] - l_top) < 4.0, "暗光自适应精修左上角点应贴合灯条");
+  check(cv::norm(armor.points[1] - r_top) < 4.0, "暗光自适应精修右上角点应贴合灯条");
+}
+
+void test_adaptive_pair_failure_fallback_to_fixed_threshold(const app_config::ClassifierConfig & cls_cfg)
+{
+  // 构造场景：真实灯条亮度 210（> threshold=150），周围存在灰度 105 的较宽贴纸/光晕底板，
+  // 且 YOLO 预测灯条轻微横偏 3 px 落在光晕上，导致采样均亮约 105 → 自适应降阈至 ~60，
+  // 在 th=60 下左右灯条与光晕连通形成宽块（长度/距离/角度终审不通过）；
+  // 回退固定 threshold=150 后应准确切出干净灯条并完成精修。
+  auto det_cfg = make_trad_cfg(false);
+  det_cfg.threshold = 150.0;
+  armor_auto_aim::Traditional_Detector det(det_cfg, cls_cfg);
+
+  cv::Mat img(480, 640, CV_8UC3, cv::Scalar(15, 15, 15));
+  const cv::Point2f l_top(260.0f, 200.0f), l_bot(260.0f, 260.0f);
+  const cv::Point2f r_top(380.0f, 200.0f), r_bot(380.0f, 260.0f);
+  // 灰度 105 的左右不对称光晕（低阈下左光晕长 95 px、右光晕长 58 px，两根轮廓均过 check_geometry，
+  // 但长度比 58/95=0.61 < 0.70，在自适应低阈下触发几何终审失败；固定阈值 150 下两灯条均为 60 px）
+  cv::rectangle(img, cv::Point(254, 180), cv::Point(266, 275), cv::Scalar(105, 105, 105), cv::FILLED);
+  cv::rectangle(img, cv::Point(374, 201), cv::Point(386, 259), cv::Scalar(105, 105, 105), cv::FILLED);
+  cv::rectangle(img, cv::Point(258, 200), cv::Point(262, 260), cv::Scalar(210, 210, 210), cv::FILLED);
+  cv::rectangle(img, cv::Point(378, 200), cv::Point(382, 260), cv::Scalar(210, 210, 210), cv::FILLED);
+
+  // YOLO 原始线段微偏 3 px 落在灰度 105 的光晕上
+  auto armor = make_yolo_armor(
+    l_top + cv::Point2f(-3.0f, 0.0f),
+    r_top + cv::Point2f(3.0f, 0.0f),
+    r_bot + cv::Point2f(3.0f, 0.0f),
+    l_bot + cv::Point2f(-3.0f, 0.0f));
+
+  check(
+    det.detect(armor, img),
+    "自适应低阈下几何终审失败时，必须回退固定 threshold_=150 并成功精修灯条");
+  check(cv::norm(armor.points[0] - l_top) < 3.0, "回退固定阈值精修后左上角点应贴合真实灯条");
+  check(cv::norm(armor.points[1] - r_top) < 3.0, "回退固定阈值精修后右上角点应贴合真实灯条");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -226,6 +286,8 @@ int main(int argc, char ** argv)
     test_single_lightbar_fallback(cls_cfg);
     test_bad_geometry_fallback(cls_cfg);
     test_subpixel_moments_refinement_and_dark_safety(cls_cfg);
+    test_low_light_adaptive_threshold(cls_cfg);
+    test_adaptive_pair_failure_fallback_to_fixed_threshold(cls_cfg);
     std::cout << "test_corner_refine: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

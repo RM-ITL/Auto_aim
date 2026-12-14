@@ -73,8 +73,18 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   // 注：这不是真 NEES(缺真值 x_true)，仅为更新步长的归一化量，参考用。
   double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
 
-  // 卡方检验阈值：dim z = 4 → χ²(4) 95% 上分位 = 9.488（NIS > 此值判失败）。
-  constexpr double nis_threshold = 9.488;
+  // 卡方检验阈值按观测维数动态确定（95% 上分位）：
+  // dim z = 4 → χ²(4) = 9.488；dim z = 8（联合双灯条 UV）→ χ²(8) = 15.507；
+  // 其余维度采用 Wilson-Hilferty 95% 近似（z_0.95 = 1.6448536）。
+  auto chi2_95 = [](int dof) -> double {
+    if (dof == 4) return 9.488;
+    if (dof == 8) return 15.507;
+    if (dof <= 0) return 9.488;
+    const double d = static_cast<double>(dof);
+    const double term = 1.0 - 2.0 / (9.0 * d) + 1.6448536 * std::sqrt(2.0 / (9.0 * d));
+    return d * term * term * term;
+  };
+  const double nis_threshold = chi2_95(static_cast<int>(z.size()));
   constexpr double nees_threshold = 9.488;
 
   if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
@@ -91,10 +101,12 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
   double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
 
-  data["residual_yaw"] = innovation[0];
-  data["residual_pitch"] = innovation[1];
-  data["residual_distance"] = innovation[2];
-  data["residual_angle"] = innovation[3];
+  if (innovation.size() >= 4) {
+    data["residual_yaw"] = innovation[0];
+    data["residual_pitch"] = innovation[1];
+    data["residual_distance"] = innovation[2];
+    data["residual_angle"] = innovation[3];
+  }
   // 逐维归一化新息：innovation[i]/sqrt(S(i,i))，pre-fit 口径。一致时每维应 ~N(0,1)。
   const char * nres_keys[4] = {"nres_yaw", "nres_pitch", "nres_distance", "nres_angle"};
   for (int i = 0; i < innovation.size() && i < 4; ++i) {

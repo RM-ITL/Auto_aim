@@ -27,14 +27,8 @@ const std::array<ArmorName, 9> LABEL_TO_NAME = {
 Classifier::Classifier(const app_config::ClassifierConfig & config)
 : model_path_(config.classify_model)
 {
-  utils::logger()->info("[Classifier] classify_model = {}", model_path_);
-  utils::logger()->info("[Classifier] openvino.device = CPU (LATENCY, InferRequest reused)");
-  auto ovmodel = core_.read_model(model_path_);
-  compiled_model_ = core_.compile_model(
-    ovmodel, "CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
-  infer_request_ = compiled_model_.create_infer_request();
-  ov_input_buf_ = cv::Mat(32, 32, CV_32FC1, cv::Scalar(0.0f));
-  infer_request_.set_input_tensor(ov::Tensor(ov::element::f32, {1, 1, 32, 32}, ov_input_buf_.data));
+  // OpenVINO 与 cv::dnn 均改为首次调用时惰性加载，避免 YOLOv5+传统精修路径无条件编译未使用的 tiny_resnet。
+  utils::logger()->info("[Classifier] classify_model = {} (lazy load)", model_path_);
 }
 
 void Classifier::classify(Armor & armor)
@@ -102,6 +96,16 @@ void Classifier::ovclassify(Armor & armor)
      armor.pattern.channels() != 4)) {
     armor.name = ArmorName::not_armor;
     return;
+  }
+  if (!ov_loaded_) {
+    utils::logger()->info("[Classifier] lazy compiling OpenVINO model on CPU (LATENCY): {}", model_path_);
+    auto ovmodel = core_.read_model(model_path_);
+    compiled_model_ = core_.compile_model(
+      ovmodel, "CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    infer_request_ = compiled_model_.create_infer_request();
+    ov_input_buf_ = cv::Mat(32, 32, CV_32FC1, cv::Scalar(0.0f));
+    infer_request_.set_input_tensor(ov::Tensor(ov::element::f32, {1, 1, 32, 32}, ov_input_buf_.data));
+    ov_loaded_ = true;
   }
 
   cv::Mat gray;

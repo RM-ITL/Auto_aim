@@ -25,6 +25,7 @@ private:
   std::string model_path_;
   cv::dnn::Net net_;
   bool dnn_loaded_ = false;
+  bool ov_loaded_ = false;
   ov::Core core_;
   ov::CompiledModel compiled_model_;
   // ov_input_buf_ 声明于 infer_request_ 之前，保证逆序析构安全

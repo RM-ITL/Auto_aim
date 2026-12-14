@@ -612,80 +612,131 @@ void Target::mark_slots_seen(const std::vector<int> & slots)
 
 void Target::update_uv(const solver::Armor_pose & armor_pose, int id)
 {
-  // uv 像素观测：单灯条 4 维、逐根序贯（左杆角点{0,3}、右杆角点{1,2}），复用 YawOptimizer 重投影作 h(x)。
+  // uv 像素观测：去畸变针孔一致联合 8D 一次更新（tl/tr/br/bl 四角点），复用 YawOptimizer 针孔投影作 h(x)。
   solver::YawOptimizer * yopt = solver_->getYawOptimizer();
   if (yopt == nullptr) { update_ypda(armor_pose, id); return; }
 
   const auto & corners = armor_pose.detected_corners;  // PW_SMALL 序：左上/右上/右下/左下
   const auto type = armor_pose.type;
-  const auto name = armor_pose.id;
+  const auto armor_name = armor_pose.id;
 
   // §9-B 可见性门控：若该槽位装甲板背向相机（多为快转时关联错到远侧槽位/极端斜视），
   //   其重投影与检测角点严重不符，用像素紧 R 会喷出巨大 innovation → 跳过该观测，防污染 EKF。
   if (!uv_slot_faces_camera(id)) return;
 
-  // h(x)：状态 -> 槽位 id 装甲板世界中心 + 世界 yaw -> 重投影 4 角点像素（内部钉死 ±15° pitch）。
-  auto reproject = [&](const Eigen::VectorXd & x) -> std::vector<cv::Point2f> {
+  // 去畸变到理想针孔像素系，使观测 h(x)=project_armor_pinhole 与解析雅可比 pixel_jacobian 严格一致，
+  // 消除广角镜头（6 mm / 8 mm）画幅边缘畸变导数失配。
+  const std::vector<cv::Point2f> undist_corners = yopt->undistort_corners(corners);
+  if (undist_corners.size() < 4) return;
+  for (int i = 0; i < 4; ++i) {
+    if (!std::isfinite(undist_corners[i].x) || !std::isfinite(undist_corners[i].y)) return;
+  }
+
+  // h_pinhole(x)：状态 -> 槽位 id 装甲板世界中心 + 世界 yaw -> 无畸变针孔 4 角点像素（内部钉死 ±15° pitch）。
+  auto project_pinhole = [&](const Eigen::VectorXd & x) -> std::vector<cv::Point2f> {
     Eigen::Vector3d c = h_armor_xyz(x, id);
     double yaw = utils::limit_rad(x[6] + id * 2.0 * CV_PI / armor_num_);
-    return yopt->reproject_armor_out(c, yaw, type, name);
+    return yopt->project_armor_pinhole(c, yaw, type, armor_name);
   };
 
-  // 观测只依赖 7 个几何维；速度维(1,3,5,7)对像素导数为 0（H 列留 0）。
+  // 先验角点必须在相机前方，避免任一背面角点污染 8D 更新；同时直接构造 zp_prior 避免重复投影。
+  const auto prior_pts = project_pinhole(vehicle_ekf_.x);
+  if (prior_pts.size() != 4) return;
+  Eigen::VectorXd zp_prior(8);
+  for (int k = 0; k < 4; ++k) {
+    zp_prior[2 * k] = prior_pts[k].x;
+    zp_prior[2 * k + 1] = prior_pts[k].y;
+  }
+  if (!zp_prior.allFinite()) return;
+
+  // 联合 8D 一次更新（tl, tr, br, bl 四角点）：
+  // 1) 消除原 2 次 4D 序贯更新将同板误当独立观测导致的后验协方差过自信与 NIS 窗口缩水；
+  // 2) 按去畸变灯条像素长度与预测入射余弦自适应缩放像素标准差 R，兼顾远近目标与斜视抑制。
+  Eigen::VectorXd z(8);
+  for (int k = 0; k < 4; ++k) {
+    z[2 * k] = undist_corners[k].x;
+    z[2 * k + 1] = undist_corners[k].y;
+  }
+
+  auto h = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
+    const auto pts = project_pinhole(x);
+    Eigen::VectorXd zp(8);
+    if (pts.size() != 4) {
+      zp.setConstant(std::numeric_limits<double>::quiet_NaN());
+      return zp;
+    }
+    for (int k = 0; k < 4; ++k) {
+      zp[2 * k] = pts[k].x;
+      zp[2 * k + 1] = pts[k].y;
+    }
+    return zp;
+  };
+
   static const int kGeoDims[] = {0, 2, 4, 6, 8, 9, 10};
   constexpr double kEps = 1e-4;
-
-  // 对一根灯条（上/下端点两个角点）做一次 4 维 EKF update。
-  auto update_bar = [&](int top_idx, int bot_idx) {
-    Eigen::VectorXd z(4);
-    z << corners[top_idx].x, corners[top_idx].y, corners[bot_idx].x, corners[bot_idx].y;
-
-    auto h = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
-      const auto pts = reproject(x);
-      Eigen::VectorXd zp(4);
-      zp << pts[top_idx].x, pts[top_idx].y, pts[bot_idx].x, pts[bot_idx].y;
-      return zp;
-    };
-
-    // 雅可比 H(4×11)：uv_jacobian_analytic_ ? §9-C 混合解析 : 数值中心差分（对拍/回退）。
-    Eigen::MatrixXd H = Eigen::MatrixXd::Zero(4, 11);
-    if (uv_jacobian_analytic_) {
-      // 投影解析 × world→camera 旋转 × (θ 数值 + xyz/r/l/h 解析)；逐角点 2×11。
-      const int idx[2] = {top_idx, bot_idx};
-      for (int e = 0; e < 2; ++e) {
-        const Eigen::Vector3d cw = uv_armor_corner_world(vehicle_ekf_.x, id, idx[e]);
-        const Eigen::Matrix<double, 2, 3> Jpix = yopt->pixel_jacobian(cw);
-        const Eigen::Matrix<double, 3, 11> Jcw = uv_corner_state_jacobian(id, idx[e]);
-        H.block<2, 11>(e * 2, 0) = Jpix * Jcw;
-      }
-    } else {
-      const Eigen::VectorXd x0 = vehicle_ekf_.x;
-      for (int d : kGeoDims) {
-        Eigen::VectorXd xp = x0, xm = x0;
-        xp[d] += kEps;
-        xm[d] -= kEps;
-        if (d == 6) { xp[6] = utils::limit_rad(xp[6]); xm[6] = utils::limit_rad(xm[6]); }
-        H.col(d) = (h(xp) - h(xm)) / (2.0 * kEps);
-      }
+  Eigen::MatrixXd H = Eigen::MatrixXd::Zero(8, 11);
+  if (uv_jacobian_analytic_) {
+    for (int k = 0; k < 4; ++k) {
+      const Eigen::Vector3d cw = uv_armor_corner_world(vehicle_ekf_.x, id, k);
+      const Eigen::Matrix<double, 2, 3> Jpix = yopt->pixel_jacobian(cw);
+      if (Jpix.isZero(0.0)) return;  // 角点深度过小，安全跳过本板
+      const Eigen::Matrix<double, 3, 11> Jcw = uv_corner_state_jacobian(id, k);
+      H.block<2, 11>(2 * k, 0) = Jpix * Jcw;
     }
-
-    Eigen::MatrixXd R = (uv_pixel_std_ * uv_pixel_std_) * Eigen::MatrixXd::Identity(4, 4);
-
-    // 观测级卡方门（robust）：mis-association / 坏帧会喷出巨大 innovation。若该次 NIS 超阈值，
-    //   丢弃此灯条 update，避免污染滤波并触发整目标重置（补足 §9-D 关联未上线前的鲁棒性）。
-    {
-      const Eigen::VectorXd innov = z - h(vehicle_ekf_.x);
-      const Eigen::MatrixXd S = H * vehicle_ekf_.P * H.transpose() + R;
-      const double nis = innov.transpose() * S.inverse() * innov;
-      if (!std::isfinite(nis) || nis > uv_nis_reject_) return;
+  } else {
+    const Eigen::VectorXd x0 = vehicle_ekf_.x;
+    for (int d : kGeoDims) {
+      Eigen::VectorXd xp = x0, xm = x0;
+      xp[d] += kEps;
+      xm[d] -= kEps;
+      if (d == 6) { xp[6] = utils::limit_rad(xp[6]); xm[6] = utils::limit_rad(xm[6]); }
+      const Eigen::VectorXd hp = h(xp);
+      const Eigen::VectorXd hm = h(xm);
+      if (!hp.allFinite() || !hm.allFinite()) return;
+      H.col(d) = (hp - hm) / (2.0 * kEps);
     }
+  }
 
-    vehicle_ekf_.update(z, H, R, h);  // 默认 z_subtract 直减（像素无需角度环绕）
-    clamp_state();            // 每根 update 后 clamp，并刷新下一根的线性化点
-  };
+  // 尺度与入射角自适应观测协方差 R（保持 uv_pixel_std_ 作为正面下限，绝不比标定值更紧以免放大高速角点噪声）：
+  // - 仅近距超大灯条 (L_px > 24 px) 温和放宽 [1.0, 1.6]；
+  // - 入射余弦 cos_inc 越斜噪声越大（1 / sqrt(clamp(cos_inc, 0.35, 1.0))），抑制极斜畸变板污染。
+  const double left_len = cv::norm(undist_corners[3] - undist_corners[0]);
+  const double right_len = cv::norm(undist_corners[2] - undist_corners[1]);
+  const double mean_bar_len = 0.5 * (left_len + right_len);
+  const double scale_factor =
+    (std::isfinite(mean_bar_len) && mean_bar_len > 1.0)
+      ? std::clamp(mean_bar_len / 24.0, 1.0, 1.6)
+      : 1.0;
 
-  update_bar(0, 3);  // 左灯条（y=+67.5）：上=左上(0)、下=左下(3)
-  update_bar(1, 2);  // 右灯条（y=-67.5）：上=右上(1)、下=右下(2)
+  double cos_inc = 1.0;
+  if (solver_->getCoordConverter() != nullptr) {
+    const Eigen::Vector3d p = h_armor_xyz(vehicle_ekf_.x, id);
+    const double yaw = utils::limit_rad(vehicle_ekf_.x[6] + id * 2.0 * CV_PI / armor_num_);
+    const double pitch =
+      (armor_name == armor_auto_aim::ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
+    const Eigen::Vector3d normal_world = -utils::rotation_matrix_zyx(yaw, pitch, 0.0).col(0);
+    const Eigen::Vector3d cam_world = solver_->getCoordConverter()->transform(
+      Eigen::Vector3d::Zero(), solver::CoordinateFrame::CAMERA, solver::CoordinateFrame::WORLD);
+    const Eigen::Vector3d to_cam = cam_world - p;
+    const double dist = to_cam.norm();
+    if (std::isfinite(dist) && dist > 1e-6) {
+      const double c = normal_world.dot(to_cam / dist);
+      if (std::isfinite(c)) cos_inc = c;
+    }
+  }
+  const double angle_factor = 1.0 / std::sqrt(std::clamp(cos_inc, 0.35, 1.0));
+  const double eff_std = uv_pixel_std_ * scale_factor * angle_factor;
+  const Eigen::MatrixXd R = (eff_std * eff_std) * Eigen::MatrixXd::Identity(8, 8);
+
+  // 8D 观测级卡方门控（按维度比例 2× uv_nis_reject_，与原单灯条 4D 门控宽严口径对齐）
+  const Eigen::VectorXd innov = z - zp_prior;
+  const Eigen::MatrixXd S = H * vehicle_ekf_.P * H.transpose() + R;
+  const double nis = innov.transpose() * S.inverse() * innov;
+  if (!std::isfinite(nis) || nis > 2.0 * uv_nis_reject_) return;
+
+  // ExtendedKalmanFilter::update 仅对当前先验 x 调用一次 h(x)，直接复用已计算的 zp_prior 避免重复投影。
+  vehicle_ekf_.update(z, H, R, [&](const Eigen::VectorXd &) { return zp_prior; });
+  clamp_state();
 }
 
 void Target::clamp_state()
@@ -1385,12 +1436,17 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
   for (const auto & assoc : recovery_observations_) {
     const auto & pose = poses[assoc.first];
     const int total_before = vehicle_ekf_.update_count();
-    if (use_uv_ && solver_ && pose.detected_corners.size() >= 4) update_uv(pose, assoc.second);
+    const bool use_uv_step =
+      use_uv_ && solver_ != nullptr && solver_->getYawOptimizer() != nullptr &&
+      pose.detected_corners.size() >= 4;
+    if (use_uv_step) update_uv(pose, assoc.second);
     else update_ypda(pose, assoc.second);
     // Rejected UV observations must not count as a successful recovery frame.
+    // 8D 联合 UV 更新的卡方门限与 update_uv 保持同口径 (2× uv_nis_reject_)，4D YPDA 维持 uv_nis_reject_。
+    const double step_nis_limit = use_uv_step ? (2.0 * uv_nis_reject_) : uv_nis_reject_;
     accepted = accepted && vehicle_ekf_.update_count() > total_before;
     accepted = accepted && std::isfinite(vehicle_ekf_.last_nis) &&
-      vehicle_ekf_.last_nis <= uv_nis_reject_;
+      vehicle_ekf_.last_nis <= step_nis_limit;
   }
   update_model_health();
   accepted = accepted && vehicle_ready() && !vehicle_geometry_near_bound();

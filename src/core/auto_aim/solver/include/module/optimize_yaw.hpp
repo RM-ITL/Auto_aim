@@ -49,8 +49,15 @@ public:
     std::vector<cv::Point2f> reproject_armor_out(const Eigen::Vector3d & xyz_in_world,
                                         double yaw, ArmorType type, ArmorName name) const;
 
+    // 去畸变角点至理想针孔像素系（与 project_armor_pinhole / pixel_jacobian 严格同口径）
+    std::vector<cv::Point2f> undistort_corners(const std::vector<cv::Point2f> & corners) const;
+
+    // 无畸变纯 Eigen 针孔重投影 4 角点（单位：px；任一角点在相机背面返回空向量）
+    std::vector<cv::Point2f> project_armor_pinhole(
+        const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const;
+
     // uv 观测解析雅可比用：∂像素/∂世界点 (2×3) = 针孔投影(2×3) × world→camera 旋转(3×3)。
-    // 忽略畸变导数（一阶线性化近似，与 A 库 robot.cpp:252-266 同款）。world_point 单位 m。
+    // 与 project_armor_pinhole() 严格解析一致，消除广角边缘畸变失配。world_point 单位 m。
     // 若深度过小返回全 0（该行由调用方跳过）。
     Eigen::Matrix<double, 2, 3> pixel_jacobian(const Eigen::Vector3d & world_point) const;
      

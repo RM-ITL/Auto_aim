@@ -464,8 +464,8 @@ void outpost_p0_bug_guards()
 
 void uv_duplicate_slot_dedup(const app_config::AppConfig & cfg)
 {
-  // 同帧两块近乎重合的观测（映射到同一槽位）：经 slot_taken 去重后最多仅 1 块更新该槽位
-  // （1 块装甲板 = 2 根灯条 = 恰好 +2 次 EKF update，绝不能变成 +4 次重复更新）。
+  // 同帧两块近乎重合的观测（映射到同一槽位）：经 slot_taken 去重 + 联合 8D 一次更新后，
+  // 最多仅 1 块更新该槽位（恰好 +1 次 EKF update，绝不能重复更新）。
   solver::Solver solver(cfg.solver);
   solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
   auto * yopt = solver.getYawOptimizer();
@@ -495,7 +495,7 @@ void uv_duplicate_slot_dedup(const app_config::AppConfig & cfg)
   target.set_uv_context(&solver, true, 6.0, 0.10, 0.40, true);
 
   // 构造同槽位偏移 12 px 的劣质重复观测，验证：
-  // 1) 去重后仅更新 1 块板（恰好 2 根灯条 -> update_count +2，而非 +4）；
+  // 1) 升级为联合 8D 一次更新 + slot_taken 去重后，仅更新 1 块板（恰好 update_count +1，而非 +2/+4）；
   // 2) 按误差升序保留更优观测 obs，不被劣质 dup 拉偏水平中心。
   solver::Armor_pose dup = obs;
   for (auto & pt : dup.detected_corners) {
@@ -506,12 +506,59 @@ void uv_duplicate_slot_dedup(const app_config::AppConfig & cfg)
   target.update(std::vector<solver::Armor_pose>{dup, obs});
   const int delta = target.ekf().update_count() - before;
   check(
-    delta == 2,
-    "UV duplicate-slot observations must be deduplicated to exactly 1 armor (2 lightbars), got " +
+    delta == 1,
+    "UV duplicate-slot observations must deduplicate to exactly 1 joint 8D update, got " +
       std::to_string(delta));
   check(
     std::abs(target.ekf_x()[2]) < 0.01,
     "UV dedup must keep the lower-reprojection-error observation (obs) instead of shifted dup");
+
+  // 强畸变广角画幅边缘 (k3=-1.522) 下验证去畸变针孔一致 8D UV 观测：
+  // 零噪声理想畸变角点送入 update_uv 后 NIS 必须极小 (< 1.0，无畸变雅可比失配导致的虚高 NIS)
+  auto dist_cfg = cfg.solver;
+  dist_cfg.camera_intri.focal_length = {1200.0, 1200.0};
+  dist_cfg.camera_intri.principal_point = {720.0, 540.0};
+  dist_cfg.camera_intri.disto_param = {-0.148, 0.787, 0.0012, -0.0008, -1.522};
+  solver::Solver dist_solver(dist_cfg);
+  dist_solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  const Eigen::Vector3d edge_pos(3.5, 1.35, 0.40);
+  const double edge_yaw = std::atan2(edge_pos.y(), edge_pos.x()) + 0.35;
+  const auto edge_corners = dist_solver.getYawOptimizer()->reproject_armor_out(
+    edge_pos, edge_yaw, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+  solver::Armor_pose edge_obs;
+  edge_obs.id = armor_auto_aim::ArmorName::three;
+  edge_obs.type = armor_auto_aim::ArmorType::small;
+  edge_obs.world_position = edge_pos;
+  const auto eypd = utils::xyz2ypd(edge_pos);
+  edge_obs.world_spherical.yaw = eypd[0];
+  edge_obs.world_spherical.pitch = eypd[1];
+  edge_obs.world_spherical.distance = eypd[2];
+  edge_obs.world_orientation.yaw = edge_yaw;
+  edge_obs.detected_corners = edge_corners;
+  edge_obs.timestamp = 0.0;
+
+  predict::Target edge_target(edge_obs, t0, 0.24, 4, p0);
+  edge_target.dual_model_enabled = false;
+  edge_target.set_uv_context(&dist_solver, true, 6.0, 0.10, 0.40, true);
+  edge_target.predict(0.01);
+  edge_target.update(std::vector<solver::Armor_pose>{edge_obs});
+  check(
+    edge_target.ekf().update_count() == 1 && edge_target.ekf().last_nis < 0.5,
+    "Undistorted pinhole 8D UV update at wide-angle distorted edge must have near-zero NIS");
+
+  // 验证 full_model.cpp 动态 χ²(8) 95% 阈值 (=15.507)：
+  // 对 8D 观测施加受控扰动使 NIS 落在 (9.488, 15.507) 内，不得误判 nis_fail。
+  Eigen::VectorXd x0_chi2(11);
+  x0_chi2.setZero();
+  Eigen::MatrixXd P0_chi2 = 1e-6 * Eigen::MatrixXd::Identity(11, 11);
+  motion_model::ExtendedKalmanFilter ekf8(x0_chi2, P0_chi2);
+  Eigen::MatrixXd H8 = Eigen::MatrixXd::Zero(8, 11);
+  Eigen::MatrixXd R8 = Eigen::MatrixXd::Identity(8, 8);
+  Eigen::VectorXd z8 = Eigen::VectorXd::Constant(8, std::sqrt(1.5));  // NIS = 8 * 1.5 = 12.0 ∈ (9.488, 15.507)
+  ekf8.update(z8, H8, R8);
+  check(
+    ekf8.last_nis > 9.488 && ekf8.last_nis < 15.507 && ekf8.data.at("nis_fail") == 0.0,
+    "8D EKF update with NIS=12.0 must pass chi2(8)=15.507 without false nis_fail");
 }
 
 void planner_nonfinite_recovery()

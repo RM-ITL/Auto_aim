@@ -268,83 +268,130 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   cv::Mat gray_img;
   cv::cvtColor(armor_roi, gray_img, cv::COLOR_BGR2GRAY);
 
-  cv::Mat binary_img;
-  cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);
-
-  std::vector<std::vector<cv::Point>> contours;
-  cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
-
-  std::size_t lightbar_id = 0;
-  std::list<Lightbar> lightbars;
-  for (const auto & contour : contours) {
-    if (contour.size() < 4) continue;
-    auto rotated_rect = cv::minAreaRect(contour);
-    auto lightbar = Lightbar(rotated_rect, lightbar_id);
-
-    if (!check_geometry(lightbar)) continue;
-
-    // 修正：contour 位于 armor_roi 局部坐标系，必须索引 armor_roi 而非整图 bgr_img。
-    // 注：上游实机节点传入的是 RGB 通道，此处仅保持字段合法，不以 lightbar.color 做过滤。
-    lightbar.color = get_color(armor_roi, contour);
-    lightbars.emplace_back(lightbar);
-    lightbar_id += 1;
-  }
-
-  if (lightbars.size() < 2) return false;
-
-  lightbars.sort([](const Lightbar & a, const Lightbar & b) { return a.center.x < b.center.x; });
-
+  // 网络灯条线段引导局部自适应二值化阈值（借鉴 awakening cal_light_threshold）：
+  // 沿 YOLO 预测左右灯条各采样 5 点亮度；画面偏暗时自动降阈挽救暗灯条，过曝时适度抬阈防膨胀粘连。
+  // 若自适应阈值未能通过完整配对与几何终审，自动无缝回退固定 threshold_，保证不劣于原策略。
   const cv::Point2f roi_offset(static_cast<float>(boundingBox.x), static_cast<float>(boundingBox.y));
-  Lightbar * closest_left_lightbar = nullptr;
-  Lightbar * closest_right_lightbar = nullptr;
-  float min_distance_tl_bl = std::numeric_limits<float>::max();
-  float min_distance_br_tr = std::numeric_limits<float>::max();
-  for (auto & lightbar : lightbars) {
-    const float distance_tl_bl =
-      static_cast<float>(cv::norm(tl - (lightbar.top + roi_offset))) +
-      static_cast<float>(cv::norm(bl - (lightbar.bottom + roi_offset)));
-    if (distance_tl_bl < min_distance_tl_bl) {
-      min_distance_tl_bl = distance_tl_bl;
-      closest_left_lightbar = &lightbar;
-    }
-    const float distance_br_tr =
-      static_cast<float>(cv::norm(br - (lightbar.bottom + roi_offset))) +
-      static_cast<float>(cv::norm(tr - (lightbar.top + roi_offset)));
-    if (distance_br_tr < min_distance_br_tr) {
-      min_distance_br_tr = distance_br_tr;
-      closest_right_lightbar = &lightbar;
-    }
-  }
-
-  // 排重与左右顺序校验：禁止单灯条双配或左右反选镜像
-  if (!closest_left_lightbar || !closest_right_lightbar ||
-      closest_left_lightbar == closest_right_lightbar ||
-      closest_left_lightbar->center.x >= closest_right_lightbar->center.x) {
-    return false;
-  }
-
-  // 按 YOLO 原始灯条尺度归一化容差门限，取代原硬编码 < 15 px
   const float avg_yolo_len =
     0.5f * (static_cast<float>(cv::norm(lt2b)) + static_cast<float>(cv::norm(rt2b)));
   const float max_total_dist = std::clamp(0.45f * avg_yolo_len, 12.0f, 80.0f);
-  if (min_distance_br_tr + min_distance_tl_bl >= max_total_dist) {
-    return false;
-  }
-
-  // 几何终审回退护栏：长度比 >= 0.70 且主轴夹角差 <= 15 deg（兼顾 4mm/6mm 广角边缘透视汇聚）
-  const double max_len = std::max(closest_left_lightbar->length, closest_right_lightbar->length);
-  const double min_len = std::min(closest_left_lightbar->length, closest_right_lightbar->length);
-  if (max_len <= 1e-4 || (min_len / max_len) < 0.70) {
-    return false;
-  }
   constexpr float kMaxLightbarAngleDiffRad = static_cast<float>(15.0 * CV_PI / 180.0);
-  if (lightbar_angle_diff_rad(*closest_left_lightbar, *closest_right_lightbar) > kMaxLightbarAngleDiffRad) {
-    return false;
+
+  auto try_match_pair = [&](double th, Lightbar & out_left, Lightbar & out_right) -> bool {
+    cv::Mat binary_img;
+    cv::threshold(gray_img, binary_img, th, 255, cv::THRESH_BINARY);
+
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(binary_img, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+
+    std::size_t lightbar_id = 0;
+    std::list<Lightbar> bars;
+    for (const auto & contour : contours) {
+      if (contour.size() < 4) continue;
+      auto rotated_rect = cv::minAreaRect(contour);
+      auto lightbar = Lightbar(rotated_rect, lightbar_id);
+
+      if (!check_geometry(lightbar)) continue;
+
+      // 修正：contour 位于 armor_roi 局部坐标系，必须索引 armor_roi 而非整图 bgr_img。
+      // 注：上游实机节点传入的是 RGB 通道，此处仅保持字段合法，不以 lightbar.color 做过滤。
+      lightbar.color = get_color(armor_roi, contour);
+      bars.emplace_back(lightbar);
+      lightbar_id += 1;
+    }
+
+    if (bars.size() < 2) return false;
+
+    bars.sort([](const Lightbar & a, const Lightbar & b) { return a.center.x < b.center.x; });
+
+    Lightbar * closest_left = nullptr;
+    Lightbar * closest_right = nullptr;
+    float min_distance_tl_bl = std::numeric_limits<float>::max();
+    float min_distance_br_tr = std::numeric_limits<float>::max();
+    for (auto & lightbar : bars) {
+      const float distance_tl_bl =
+        static_cast<float>(cv::norm(tl - (lightbar.top + roi_offset))) +
+        static_cast<float>(cv::norm(bl - (lightbar.bottom + roi_offset)));
+      if (distance_tl_bl < min_distance_tl_bl) {
+        min_distance_tl_bl = distance_tl_bl;
+        closest_left = &lightbar;
+      }
+      const float distance_br_tr =
+        static_cast<float>(cv::norm(br - (lightbar.bottom + roi_offset))) +
+        static_cast<float>(cv::norm(tr - (lightbar.top + roi_offset)));
+      if (distance_br_tr < min_distance_br_tr) {
+        min_distance_br_tr = distance_br_tr;
+        closest_right = &lightbar;
+      }
+    }
+
+    // 排重与左右顺序校验：禁止单灯条双配或左右反选镜像
+    if (!closest_left || !closest_right || closest_left == closest_right ||
+        closest_left->center.x >= closest_right->center.x) {
+      return false;
+    }
+
+    // 按 YOLO 原始灯条尺度归一化容差门限，取代原硬编码 < 15 px
+    if (min_distance_br_tr + min_distance_tl_bl >= max_total_dist) {
+      return false;
+    }
+
+    // 几何终审回退护栏：长度比 >= 0.70 且主轴夹角差 <= 15 deg（兼顾 4mm/6mm 广角边缘透视汇聚）
+    const double max_len = std::max(closest_left->length, closest_right->length);
+    const double min_len = std::min(closest_left->length, closest_right->length);
+    if (max_len <= 1e-4 || (min_len / max_len) < 0.70) {
+      return false;
+    }
+    if (lightbar_angle_diff_rad(*closest_left, *closest_right) > kMaxLightbarAngleDiffRad) {
+      return false;
+    }
+
+    out_left = *closest_left;
+    out_right = *closest_right;
+    return true;
+  };
+
+  double sample_sum = 0.0;
+  int sample_cnt = 0;
+  auto sample_segment = [&](const cv::Point2f & p0, const cv::Point2f & p1) {
+    for (int s = 0; s < 5; ++s) {
+      const float alpha = static_cast<float>(s + 1) / 6.0f;
+      const cv::Point2f pt = p0 + alpha * (p1 - p0) - roi_offset;
+      if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) continue;
+      const int ix = static_cast<int>(std::lround(pt.x));
+      const int iy = static_cast<int>(std::lround(pt.y));
+      if (ix >= 0 && ix < gray_img.cols && iy >= 0 && iy < gray_img.rows) {
+        const unsigned char v = gray_img.at<unsigned char>(iy, ix);
+        if (v > 40) {
+          sample_sum += static_cast<double>(v);
+          ++sample_cnt;
+        }
+      }
+    }
+  };
+  sample_segment(tl, bl);
+  sample_segment(tr, br);
+
+  double chosen_threshold = threshold_;
+  if (sample_cnt >= 4) {
+    const double mean_light = sample_sum / static_cast<double>(sample_cnt);
+    const double low_floor = std::min(threshold_, 55.0);
+    const double high_ceil = std::max(threshold_, 190.0);
+    if (mean_light < threshold_ + 35.0) {
+      chosen_threshold = std::clamp(mean_light - 45.0, low_floor, threshold_);
+    } else if (mean_light > threshold_ + 75.0) {
+      chosen_threshold = std::clamp(mean_light - 65.0, threshold_, high_ceil);
+    }
   }
 
   // 仅在几何终审通过后，对胜出的左右两根灯条按配置开关做可选亚像素端点精修
-  Lightbar left_final = *closest_left_lightbar;
-  Lightbar right_final = *closest_right_lightbar;
+  Lightbar left_final;
+  Lightbar right_final;
+  bool matched = try_match_pair(chosen_threshold, left_final, right_final);
+  if (!matched && std::abs(chosen_threshold - threshold_) > 1.0) {
+    matched = try_match_pair(threshold_, left_final, right_final);
+  }
+  if (!matched) return false;
   if (enable_pca_subpixel_) {
     auto refine_with_guard = [&](Lightbar & lb) {
       const cv::Point2f orig_top = lb.top;

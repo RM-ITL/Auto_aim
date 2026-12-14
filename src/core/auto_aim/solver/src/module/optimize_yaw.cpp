@@ -292,6 +292,58 @@ std::vector<cv::Point2f> YawOptimizer::reproject_armor(
 }
 
 
+std::vector<cv::Point2f> YawOptimizer::undistort_corners(
+    const std::vector<cv::Point2f> & corners) const
+{
+    if (corners.empty() || camera_matrix_.empty()) {
+        return corners;
+    }
+    if (dist_coeffs_.empty() || cv::countNonZero(dist_coeffs_) == 0) {
+        return corners;
+    }
+    std::vector<cv::Point2f> out;
+    cv::undistortPoints(corners, out, camera_matrix_, dist_coeffs_, cv::Mat(), camera_matrix_);
+    return out;
+}
+
+std::vector<cv::Point2f> YawOptimizer::project_armor_pinhole(
+    const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const
+{
+    if (CoordConverter_ == nullptr || camera_matrix_.empty() || !xyz_in_world.allFinite() || !std::isfinite(yaw)) {
+        return {};
+    }
+    const double pitch_to_use =
+        (name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
+    const Eigen::Matrix3d R_a2w = utils::rotation_matrix_zyx(yaw, pitch_to_use, 0.0);
+    const Eigen::Matrix3d R_a2c = CoordConverter_->transformRotation(
+        R_a2w, CoordinateFrame::WORLD, CoordinateFrame::CAMERA);
+    const Eigen::Vector3d t_cam_mm = CoordConverter_->transform(
+        xyz_in_world, CoordinateFrame::WORLD, CoordinateFrame::CAMERA) * 1000.0;
+    if (!R_a2c.allFinite() || !t_cam_mm.allFinite()) {
+        return {};
+    }
+
+    const double fx = camera_matrix_.at<double>(0, 0);
+    const double fy = camera_matrix_.at<double>(1, 1);
+    const double cx = camera_matrix_.at<double>(0, 2);
+    const double cy = camera_matrix_.at<double>(1, 2);
+    const auto & object_points = (type == ArmorType::big) ? PW_BIG : PW_SMALL;
+
+    std::vector<cv::Point2f> pts;
+    pts.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        const Eigen::Vector3d obj(object_points[i].x, object_points[i].y, object_points[i].z);
+        const Eigen::Vector3d p = R_a2c * obj + t_cam_mm;
+        if (p.z() <= 1e-3 || !p.allFinite()) {
+            return {};
+        }
+        pts.emplace_back(
+            static_cast<float>(fx * (p.x() / p.z()) + cx),
+            static_cast<float>(fy * (p.y() / p.z()) + cy));
+    }
+    return pts;
+}
+
 Eigen::Matrix<double, 2, 3> YawOptimizer::pixel_jacobian(const Eigen::Vector3d & world_point) const
 {
   const double fx = camera_matrix_.at<double>(0, 0);
