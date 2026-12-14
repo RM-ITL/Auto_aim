@@ -652,6 +652,183 @@ void aimer_high_spin_vyaw_index()
     "Aimer with |vyaw|=2.5 rad/s must enter high-spin branch (plate 3, y>0) while low-speed keeps plate 0 (y<0)");
 }
 
+void tracker_double_buffer_smooth_switch(const app_config::AppConfig & cfg)
+{
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto * yaw_opt = solver.getYawOptimizer();
+  check(yaw_opt != nullptr, "YawOptimizer must be available");
+
+  const auto enemy_color = (cfg.tracker.enemy_color == "red")
+                             ? armor_auto_aim::Color::red
+                             : armor_auto_aim::Color::blue;
+  auto make_armor = [&](const Eigen::Vector3d & world_pos, double yaw,
+                        armor_auto_aim::ArmorName name, armor_auto_aim::ArmorType type) {
+    auto pts = yaw_opt->reproject_armor_out(world_pos, yaw, type, name);
+    check(pts.size() == 4, "synthetic armor projection must yield 4 corners");
+    armor_auto_aim::Armor a;
+    a.color = enemy_color;
+    a.name = name;
+    a.type = type;
+    a.rank = armor_auto_aim::Armor::getRankFromName(name);
+    a.points = pts;
+    a.center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+    a.center_norm = {a.center.x / 1440.0f, a.center.y / 1080.0f};
+    a.confidence = 0.95f;
+    a.is_valid = true;
+    return a;
+  };
+
+  auto target_name_of = [](const tracker::TargetVariant & tv) {
+    return std::visit([](const auto & t) { return t.name; }, tv);
+  };
+
+  // 场景 1：长 temp_lost (20 帧) 下双缓冲平滑换目标（3 帧无缝热切换 + 零 lost + 备槽预热不污染 Solver）
+  {
+    auto tcfg = cfg.tracker;
+    tcfg.min_detect_count = 3;
+    tcfg.max_temp_lost_count = 20;
+    tracker::Tracker trk(tcfg, solver);
+
+    auto now = Clock::now();
+    const Eigen::Vector3d pos_a(3.5, -0.35, 0.10);
+    const Eigen::Vector3d pos_b0(3.6, 0.55, 0.10);
+
+    for (int i = 0; i < 4; ++i) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_a, 0.0, armor_auto_aim::three, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      if (i >= 2) {
+        check(trk.state() == "tracking" && !res.empty() &&
+              target_name_of(res.front()) == armor_auto_aim::three,
+              "scene1: primary target three must enter tracking");
+      }
+    }
+    const double saved_ts = solver.getLastpose().timestamp;
+
+    // 3 号消失，4 号（带横移速度）连续出现 3 帧：前 2 帧主槽保持 temp_lost 且不污染 Solver，第 3 帧无缝热切换
+    for (int f = 0; f < 3; ++f) {
+      now += std::chrono::milliseconds(15);
+      const Eigen::Vector3d pos_b = pos_b0 + Eigen::Vector3d(0.0, 0.015 * f, 0.0);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_b, 0.0, armor_auto_aim::four, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(!res.empty(), "scene1: double-buffer switch must NEVER drop into empty/lost gap");
+      if (f < 2) {
+        check(trk.state() == "temp_lost" &&
+              target_name_of(res.front()) == armor_auto_aim::three,
+              "scene1: before standby reaches min_detect_count, primary must stay temp_lost on three");
+        check(std::abs(solver.getLastpose().timestamp - saved_ts) < 1e-9,
+              "scene1: warming standby must NOT pollute solver last_armor_pose_");
+      } else {
+        check(trk.state() == "tracking" &&
+              target_name_of(res.front()) == armor_auto_aim::four,
+              "scene1: on 3rd consecutive frame, standby must seamlessly promote to tracking on four");
+        const auto * normal = std::get_if<predict::Target>(&res.front());
+        check(normal != nullptr && normal->ekf().update_count() >= 2,
+              "scene1: promoted target must already have warmed EKF updates (not cold-started)");
+        check(solver.getLastpose().id == armor_auto_aim::four,
+              "scene1: solver last_armor_pose_ must commit promoted target pose on switch");
+      }
+    }
+
+    // 场景 2：主目标瞬断 2 帧期间出现 5 号备槽预热，第 3 帧主目标 4 号闪回 -> 立即恢复 4 号且清零备槽
+    const Eigen::Vector3d pos_b_now = pos_b0 + Eigen::Vector3d(0.0, 0.045, 0.0);
+    const Eigen::Vector3d pos_c(3.5, -0.60, 0.10);
+    for (int f = 0; f < 2; ++f) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_c, 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(trk.state() == "temp_lost" && !res.empty() &&
+            target_name_of(res.front()) == armor_auto_aim::four,
+            "scene2: transient 2-frame dropout must keep primary four in temp_lost");
+    }
+    now += std::chrono::milliseconds(15);
+    {
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_b_now, 0.0, armor_auto_aim::four, armor_auto_aim::small),
+        make_armor(pos_c, 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(trk.state() == "tracking" && !res.empty() &&
+            target_name_of(res.front()) == armor_auto_aim::four,
+            "scene2: returning primary four must immediately recover tracking and clear standby");
+    }
+    // 紧接着 4 号再丢 1 帧出现 5 号：若上一轮备槽未清零会立刻切 5 号，必须停留在 temp_lost(four)
+    now += std::chrono::milliseconds(15);
+    {
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_c, 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(trk.state() == "temp_lost" && !res.empty() &&
+            target_name_of(res.front()) == armor_auto_aim::four,
+            "scene2: cleared standby must restart warming from 1 rather than switching on 1st dropout frame");
+    }
+  }
+
+  // 场景 3：短 max_temp_lost_count (2) < min_detect_count (3) 时，主槽超时退场当帧备槽直接热接管
+  {
+    auto tcfg = cfg.tracker;
+    tcfg.min_detect_count = 3;
+    tcfg.max_temp_lost_count = 2;
+    tracker::Tracker trk(tcfg, solver);
+
+    auto now = Clock::now();
+    const Eigen::Vector3d pos_a(3.5, -0.40, 0.10);
+    const Eigen::Vector3d pos_b(3.5, 0.50, 0.10);
+    for (int i = 0; i < 4; ++i) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_a, 0.0, armor_auto_aim::three, armor_auto_aim::small)};
+      trk.track(dets, now, true);
+    }
+    check(trk.state() == "tracking", "scene3: primary three must be tracking");
+
+    for (int f = 0; f < 3; ++f) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_b, 0.0, armor_auto_aim::four, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(!res.empty(), "scene3: standby takeover on primary timeout must avoid lost gap");
+      if (f == 2) {
+        check(trk.state() == "tracking" && target_name_of(res.front()) == armor_auto_aim::four,
+              "scene3: on primary temp_lost timeout frame, warmed standby must take over as tracking");
+      }
+    }
+  }
+
+  // 场景 4：前哨站主槽保护 —— 前哨站转入背面 temp_lost 期间，路过敌方小车不得在超时前抢占前哨站
+  {
+    auto tcfg = cfg.tracker;
+    tcfg.min_detect_count = 3;
+    tcfg.outpost_min_detect_count = 3;
+    tcfg.outpost_max_temp_lost_count = 20;
+    tracker::Tracker trk(tcfg, solver);
+
+    auto now = Clock::now();
+    const Eigen::Vector3d pos_op(4.0, 0.25, 0.45);
+    const Eigen::Vector3d pos_car(3.5, 0.65, 0.05);
+    for (int i = 0; i < 4; ++i) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_op, 0.20, armor_auto_aim::outpost, armor_auto_aim::small)};
+      trk.track(dets, now, true);
+    }
+    check(trk.state() == "tracking", "scene4: outpost must enter tracking");
+
+    for (int f = 0; f < 5; ++f) {
+      now += std::chrono::milliseconds(15);
+      std::list<armor_auto_aim::Armor> dets = {
+        make_armor(pos_car, 0.0, armor_auto_aim::three, armor_auto_aim::small)};
+      auto res = trk.track(dets, now, true);
+      check(trk.state() == "temp_lost" && !res.empty() &&
+            target_name_of(res.front()) == armor_auto_aim::outpost,
+            "scene4: passing infantry armor must NOT preempt outpost during temp_lost window");
+    }
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -667,6 +844,7 @@ int main(int argc, char ** argv)
     uv_recovery(cfg);
     uv_duplicate_slot_dedup(cfg);
     tracker_mislabel_tolerance(cfg);
+    tracker_double_buffer_smooth_switch(cfg);
     roi_hint_negative_k3_foldback_guard(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;

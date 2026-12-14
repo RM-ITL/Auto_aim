@@ -8,6 +8,7 @@
 #include <list>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 
 #include "app_config/app_config.hpp"
@@ -127,14 +128,11 @@ private:
   // 跟踪状态机参数
   int min_detect_count_;
   int max_temp_lost_count_;
-  int detect_count_;
-  int temp_lost_count_;
   int outpost_max_temp_lost_count_;
   int normal_temp_lost_count_;
   // 前哨站特化参数
   int outpost_min_detect_count_;
   int outpost_detect_fail_tolerance_;
-  int detect_fail_count_;
 
   // 单板观测模式参数
   int single_plate_threshold_;
@@ -148,21 +146,38 @@ private:
   double radius_max_ = 0.40;
   bool uv_jacobian_analytic_ = true;
 
-  // 每帧把 uv 观测上下文注入普通 Target（重投影能力 + 开关/噪声/clamp 参数）。
-  void inject_uv_context();
-
   // 双模型 / 单板切换参数，构造新 Target 时整体注入。
   app_config::TrackerConfig config_;
   void apply_target_config(predict::Target & target) const;
 
-  // 状态管理
-  std::string state_;
-  std::string pre_state_;
+  // 双缓冲目标槽（cur_ 主槽 + standby_ 预热备槽，借鉴 awakening cur/pre 平滑换目标）
+  struct TrackSlot
+  {
+    std::string state{"lost"};
+    std::string pre_state{"lost"};
+    TargetVariant target{};
+    bool is_tracking_outpost{false};
+    int detect_count{0};
+    int temp_lost_count{0};
+    int detect_fail_count{0};
+    int mislabel_fallback_count{0};  // 连续单帧数字误判容错计数器（防永久跨车劫持）
 
-  // 目标管理 - 使用 variant 支持两种目标类型
-  TargetVariant target_;
-  bool is_tracking_outpost_ = false;
-  int mislabel_fallback_count_ = 0;  // 连续单帧数字误判容错计数器（防永久跨车劫持）
+    void reset_to_lost()
+    {
+      state = "lost";
+      pre_state = "lost";
+      is_tracking_outpost = false;
+      detect_count = 0;
+      temp_lost_count = 0;
+      detect_fail_count = 0;
+      mislabel_fallback_count = 0;
+    }
+  };
+
+  using SolvedRecord = std::pair<solver::Armor_pose, solver::PnPResult>;
+
+  TrackSlot cur_;
+  TrackSlot standby_;
   std::chrono::steady_clock::time_point last_timestamp_;
 
   // // 识别率统计 (滑动窗口)
@@ -170,12 +185,25 @@ private:
   // static constexpr int DETECTION_WINDOW_SIZE = 120;  // 约1秒 (假设30fps)
 
   // 内部方法
-  void state_machine(bool found);
-  bool set_target(std::list<Armors> & armors,
-                  std::chrono::steady_clock::time_point t);
-  bool update_target(std::list<Armors> & armors,
-                     std::chrono::steady_clock::time_point t,
-                     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  // 每帧把 uv 观测上下文注入指定槽位的普通 Target（重投影能力 + 开关/噪声/clamp 参数）。
+  void inject_uv_context(TrackSlot & slot);
+  void state_machine(TrackSlot & slot, bool found, const char * slot_tag);
+  bool check_slot_health(TrackSlot & slot, const char * slot_tag) const;
+  bool set_target(
+    TrackSlot & slot,
+    std::list<Armors> & armors,
+    std::chrono::steady_clock::time_point t,
+    bool read_only = false,
+    const TrackSlot * exclude_slot = nullptr,
+    std::optional<SolvedRecord> * out_last_solved = nullptr);
+  bool update_target(
+    TrackSlot & slot,
+    std::list<Armors> & armors,
+    std::chrono::steady_clock::time_point t,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero(),
+    bool allow_mislabel_fallback = true,
+    bool read_only = false,
+    std::optional<SolvedRecord> * out_last_solved = nullptr);
 };
 
 }  // namespace tracker

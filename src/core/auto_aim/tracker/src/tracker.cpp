@@ -9,12 +9,7 @@ namespace tracker
 {
 Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solver)
 : solver_{solver},
-  detect_count_(0),
-  temp_lost_count_(0),
-  detect_fail_count_(0),
   config_(config),
-  state_{"lost"},
-  pre_state_{"lost"},
   last_timestamp_(std::chrono::steady_clock::now())
 {
   // 字段从 SubConfig 注入，行为与原 yaml["Tracker"] 读取字节级一致。
@@ -115,16 +110,75 @@ void Tracker::apply_target_config(predict::Target & target) const
   target.single_assoc_max_yaw = config_.single_assoc_max_yaw;
 }
 
-std::string Tracker::state() const { return state_; }
+std::string Tracker::state() const { return cur_.state; }
 
-void Tracker::inject_uv_context()
+void Tracker::inject_uv_context(TrackSlot & slot)
 {
-  // 只对普通 Target 注入（OutpostTarget 保持原 YPDA 单板路径）。solver_ 生命周期覆盖 target_。
-  if (auto * normal = std::get_if<predict::Target>(&target_)) {
+  // 只对普通 Target 注入（OutpostTarget 保持原 YPDA 单板路径）。solver_ 生命周期覆盖槽位。
+  if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
     normal->set_uv_context(
       &solver_, use_uv_observation_, uv_pixel_std_, radius_min_, radius_max_,
       uv_jacobian_analytic_);
   }
+}
+
+bool Tracker::check_slot_health(TrackSlot & slot, const char * slot_tag) const
+{
+  const bool skip_model_consistency_checks = single_plate_debug_ && !slot.is_tracking_outpost;
+  if (skip_model_consistency_checks) {
+    return true;
+  }
+
+  // 发散检测
+  if (slot.state == "tracking" || slot.state == "temp_lost") {
+    const bool diverged =
+      std::visit([](const auto & target) { return target.diverged(); }, slot.target);
+    if (diverged) {
+      RCLCPP_WARN(
+        rclcpp::get_logger("Tracker"),
+        "[%s] 目标状态发散（当前状态: %s），重置为lost",
+        slot_tag, slot.state.c_str());
+      return false;
+    }
+  }
+
+  // 收敛后 NIS 失败率检测
+  if (slot.state == "tracking") {
+    const bool converged =
+      std::visit([](auto & target) { return target.convergened(); }, slot.target);
+    if (converged) {
+      // 普通目标看当前激活模型（单板模式下不再被非激活整车 EKF 拖累）；
+      // 前哨站保持原「最近 window_size 次更新失败率 ≥ 40%」语义。
+      double rate = 0.0;
+      double threshold = 0.4;
+      const char * model = "Outpost11D";
+      if (const auto * normal = std::get_if<predict::Target>(&slot.target)) {
+        rate = normal->active_nis_failure_rate();
+        const bool single = normal->active_model() == predict::TrackingModelType::SingleArmor;
+        threshold = single ? config_.armor_nis_fail_rate_threshold
+                           : config_.vehicle_nis_fail_rate_threshold;
+        model = single ? "SingleArmor" : "Vehicle11D";
+      } else {
+        const auto & ekf =
+          std::visit([](const auto & target) -> const motion_model::ExtendedKalmanFilter & {
+            return target.ekf();
+          }, slot.target);
+        const int failures = std::accumulate(
+          ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
+        rate = ekf.window_size > 0 ? static_cast<double>(failures) / ekf.window_size : 1.0;
+      }
+
+      if (rate >= threshold) {
+        RCLCPP_WARN(
+          rclcpp::get_logger("Tracker"),
+          "[%s] NIS失败率过高 (model=%s, rate=%.3f, threshold=%.3f), 重置为lost",
+          slot_tag, model, rate, threshold);
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 std::list<TargetVariant> Tracker::track(
@@ -137,11 +191,11 @@ std::list<TargetVariant> Tracker::track(
   last_timestamp_ = t;
 
   // 检测是否长时间无数据（可能相机离线）
-  if (state_ != "lost" && dt > 0.1) {
+  if ((cur_.state != "lost" || standby_.state != "lost") && dt > 0.1) {
     RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                "时间间隔过长 (%.3fs)，重置为lost状态", dt);
-    state_ = "lost";
-    mislabel_fallback_count_ = 0;
+                "时间间隔过长 (%.3fs)，重置主备双槽为lost状态", dt);
+    cur_.reset_to_lost();
+    standby_.reset_to_lost();
   }
 
   // 根据配置过滤敌方装甲板
@@ -174,183 +228,273 @@ std::list<TargetVariant> Tracker::track(
     return a.rank < b.rank;
   });
 
+  // 1) 先推进主槽 cur_
+  const bool cur_was_lost = (cur_.state == "lost");
+  const bool cur_was_outpost = cur_.is_tracking_outpost;
+  const auto cur_name_before =
+    cur_was_lost
+      ? armor_auto_aim::ArmorName::not_armor
+      : std::visit([](const auto & target) { return target.name; }, cur_.target);
+
   bool found = false;
-
-  if (state_ == "lost") {
-    mislabel_fallback_count_ = 0;
-    found = set_target(armors, t);
+  if (cur_was_lost) {
+    standby_.reset_to_lost();
+    cur_.mislabel_fallback_count = 0;
+    found = set_target(cur_, armors, t, /*read_only=*/false);
   } else {
-    found = update_target(armors, t, self_vel);
+    found = update_target(cur_, armors, t, self_vel, /*allow_mislabel_fallback=*/true, /*read_only=*/false);
   }
 
-  state_machine(found);
+  state_machine(cur_, found, "cur");
 
-  // 发散检测
-  const bool skip_model_consistency_checks = single_plate_debug_ && !is_tracking_outpost_;
+  if (!check_slot_health(cur_, "cur")) {
+    cur_.reset_to_lost();
+  }
 
-  if ((state_ == "tracking" || state_ == "temp_lost") && !skip_model_consistency_checks) {
-    bool diverged = std::visit([](auto & target) { return target.diverged(); }, target_);
-    if (diverged) {
-      RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                  "目标状态发散（当前状态: %s），重置为lost",
-                  state_.c_str());
-      state_ = "lost";
-      detect_count_ = 0;
-      temp_lost_count_ = 0;
-      return {};
+  // 2) 双缓冲平滑换目标（借鉴 awakening cur/pre 槽位）：
+  //    - 主槽稳定 tracking 或正在 detecting：清空备槽，零额外算力开销；
+  //    - 主槽处于 temp_lost（且非前哨站守株待兔期）：用只读 PnP 在备槽预热新目标（零污染 Solver 最近位姿），
+  //      待备槽连续观测收敛到 tracking 且健康后无缝热切换，消除 max_temp_lost_count + min_detect_count 换靶死区；
+  //    - 若主槽本帧刚由 temp_lost 超时/发散转为 lost 且备槽已有预热目标：立即推进并继承预热备槽，免去从零冷启动。
+  if (cur_.state == "tracking" || cur_.state == "detecting") {
+    if (standby_.state != "lost") {
+      standby_.reset_to_lost();
     }
-  }
-
-  // 收敛效果检测
-  if (state_ == "tracking" && !skip_model_consistency_checks) {
-    bool converged = std::visit([](auto & target) { return target.convergened(); }, target_);
-    if (converged) {
-      // NIS 失败率检测：普通目标看当前激活模型（单板模式下不再被非激活整车 EKF 拖累）；
-      // 前哨站保持原「最近 window_size 次更新失败率 ≥ 40%」语义。
-      double rate = 0.0;
-      double threshold = 0.4;
-      const char * model = "Outpost11D";
-      if (const auto * normal = std::get_if<predict::Target>(&target_)) {
-        rate = normal->active_nis_failure_rate();
-        const bool single = normal->active_model() == predict::TrackingModelType::SingleArmor;
-        threshold = single ? config_.armor_nis_fail_rate_threshold : config_.vehicle_nis_fail_rate_threshold;
-        model = single ? "SingleArmor" : "Vehicle11D";
+  } else if (cur_.state == "temp_lost") {
+    if (cur_.is_tracking_outpost) {
+      // 前哨站两板间存在固有 0.5–0.8 s 背面空窗，禁止路过小车在超时前抢占前哨站。
+      if (standby_.state != "lost") {
+        standby_.reset_to_lost();
+      }
+    } else {
+      std::optional<SolvedRecord> standby_solved;
+      bool standby_found = false;
+      if (standby_.state == "lost") {
+        standby_found = set_target(
+          standby_, armors, t, /*read_only=*/true, /*exclude_slot=*/&cur_, &standby_solved);
       } else {
-        const auto & ekf = std::visit([](auto & target) -> const motion_model::ExtendedKalmanFilter & {
-          return target.ekf();
-        }, target_);
-        const int failures = std::accumulate(
-          ekf.recent_nis_failures.begin(), ekf.recent_nis_failures.end(), 0);
-        rate = ekf.window_size > 0 ? static_cast<double>(failures) / ekf.window_size : 1.0;
+        standby_found = update_target(
+          standby_, armors, t, self_vel, /*allow_mislabel_fallback=*/false,
+          /*read_only=*/true, &standby_solved);
       }
-
-      if (rate >= threshold) {
-        RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                    "NIS失败率过高 (model=%s, rate=%.3f, threshold=%.3f), 重置为lost",
-                    model, rate, threshold);
-        state_ = "lost";
-        detect_count_ = 0;
-        temp_lost_count_ = 0;
-        return {};
+      state_machine(standby_, standby_found, "standby");
+      if (!check_slot_health(standby_, "standby")) {
+        standby_.reset_to_lost();
+      }
+      if (standby_.state == "tracking") {
+        const auto new_name =
+          std::visit([](const auto & target) { return target.name; }, standby_.target);
+        const int cur_temp_lost_now = cur_.temp_lost_count;
+        const int warmed_frames = standby_.detect_count;
+        cur_ = std::move(standby_);
+        standby_.reset_to_lost();
+        if (standby_solved.has_value()) {
+          solver_.commitArmorPose(standby_solved->first, standby_solved->second);
+        }
+        RCLCPP_INFO(
+          rclcpp::get_logger("Tracker"),
+          "双缓冲平滑换目标: %s -> %s (主槽 temp_lost=%d, 备槽预热=%d 帧)",
+          armor_auto_aim::armor_name_to_string(cur_name_before).c_str(),
+          armor_auto_aim::armor_name_to_string(new_name).c_str(),
+          cur_temp_lost_now, warmed_frames);
       }
     }
+  } else if (cur_.state == "lost" && !cur_was_lost && !cur_was_outpost && standby_.state != "lost") {
+    // 主槽本帧刚超时/发散转为 lost，推进已有预热备槽并直接接管，保留已累积的滤波与 detect_count。
+    std::optional<SolvedRecord> standby_solved;
+    const bool standby_found = update_target(
+      standby_, armors, t, self_vel, /*allow_mislabel_fallback=*/false,
+      /*read_only=*/true, &standby_solved);
+    state_machine(standby_, standby_found, "standby");
+    if (!check_slot_health(standby_, "standby")) {
+      standby_.reset_to_lost();
+    }
+    if (standby_.state == "tracking" || (standby_.state == "detecting" && standby_found)) {
+      const auto new_name =
+        std::visit([](const auto & target) { return target.name; }, standby_.target);
+      const std::string promoted_state = standby_.state;
+      const int warmed_frames = standby_.detect_count;
+      cur_ = std::move(standby_);
+      standby_.reset_to_lost();
+      if (standby_solved.has_value()) {
+        solver_.commitArmorPose(standby_solved->first, standby_solved->second);
+      }
+      RCLCPP_INFO(
+        rclcpp::get_logger("Tracker"),
+        "主槽退出后双缓冲热接管: %s -> %s (状态=%s, 备槽预热=%d 帧)",
+        armor_auto_aim::armor_name_to_string(cur_name_before).c_str(),
+        armor_auto_aim::armor_name_to_string(new_name).c_str(),
+        promoted_state.c_str(), warmed_frames);
+    } else {
+      standby_.reset_to_lost();
+    }
+  } else if (cur_.state == "lost") {
+    standby_.reset_to_lost();
   }
 
-  if (state_ == "lost") {
+  if (cur_.state == "lost") {
     return {};
   }
 
   if (single_plate_debug_) {
-    if (auto * target = std::get_if<predict::Target>(&target_)) {
+    if (auto * target = std::get_if<predict::Target>(&cur_.target)) {
       target->force_single_armor_model_debug();
     }
   }
 
-  std::list<TargetVariant> targets = {target_};
+  std::list<TargetVariant> targets = {cur_.target};
   return targets;
 }
 
-void Tracker::state_machine(bool found)
+void Tracker::state_machine(TrackSlot & slot, bool found, const char * slot_tag)
 {
-  pre_state_ = state_;  // 保存前一状态用于调试
-  
-  if (state_ == "lost") {
+  slot.pre_state = slot.state;  // 保存前一状态用于调试
+
+  if (slot.state == "lost") {
     if (found) {
-      state_ = "detecting";
-      detect_count_ = 1;
-      detect_fail_count_ = 0;  // 重置失败计数
-      RCLCPP_INFO(rclcpp::get_logger("Tracker"), "状态转换: lost -> detecting");
+      slot.state = "detecting";
+      slot.detect_count = 1;
+      slot.detect_fail_count = 0;  // 重置失败计数
+      RCLCPP_INFO(rclcpp::get_logger("Tracker"), "[%s] 状态转换: lost -> detecting", slot_tag);
     }
   }
-  else if (state_ == "detecting") {
+  else if (slot.state == "detecting") {
     if (found) {
-      detect_count_++;
-      detect_fail_count_ = 0;  // 成功时重置失败计数
+      slot.detect_count++;
+      slot.detect_fail_count = 0;  // 成功时重置失败计数
 
       // 前哨站使用独立的最小检测次数
-      int required_count = is_tracking_outpost_ ? outpost_min_detect_count_ : min_detect_count_;
-      if (detect_count_ >= required_count) {
-        state_ = "tracking";
-        RCLCPP_INFO(rclcpp::get_logger("Tracker"),
-                    "状态转换: detecting -> tracking (检测次数: %d, 前哨站: %s)",
-                    detect_count_, is_tracking_outpost_ ? "是" : "否");
+      const int required_count =
+        slot.is_tracking_outpost ? outpost_min_detect_count_ : min_detect_count_;
+      if (slot.detect_count >= required_count) {
+        slot.state = "tracking";
+        RCLCPP_INFO(
+          rclcpp::get_logger("Tracker"),
+          "[%s] 状态转换: detecting -> tracking (检测次数: %d, 前哨站: %s)",
+          slot_tag, slot.detect_count, slot.is_tracking_outpost ? "是" : "否");
       }
     } else {
       // 前哨站特判：允许一定次数的检测失败
-      if (is_tracking_outpost_) {
-        detect_fail_count_++;
-        if (detect_fail_count_ > outpost_detect_fail_tolerance_) {
-          detect_count_ = 0;
-          detect_fail_count_ = 0;
-          state_ = "lost";
-          RCLCPP_INFO(rclcpp::get_logger("Tracker"),
-                      "状态转换: detecting -> lost (前哨站失败次数超限: %d)",
-                      outpost_detect_fail_tolerance_);
+      if (slot.is_tracking_outpost) {
+        slot.detect_fail_count++;
+        if (slot.detect_fail_count > outpost_detect_fail_tolerance_) {
+          slot.detect_count = 0;
+          slot.detect_fail_count = 0;
+          slot.state = "lost";
+          RCLCPP_INFO(
+            rclcpp::get_logger("Tracker"),
+            "[%s] 状态转换: detecting -> lost (前哨站失败次数超限: %d)",
+            slot_tag, outpost_detect_fail_tolerance_);
         }
         // 否则保持detecting状态，继续等待
       } else {
         // 普通目标：一帧失败就重置
-        detect_count_ = 0;
-        state_ = "lost";
-        RCLCPP_INFO(rclcpp::get_logger("Tracker"), "状态转换: detecting -> lost");
+        slot.detect_count = 0;
+        slot.state = "lost";
+        RCLCPP_INFO(rclcpp::get_logger("Tracker"), "[%s] 状态转换: detecting -> lost", slot_tag);
       }
     }
   }
-  else if (state_ == "tracking") {
+  else if (slot.state == "tracking") {
     if (!found) {
-      temp_lost_count_ = 1;
-      state_ = "temp_lost";
-      RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "状态转换: tracking -> temp_lost");
+      slot.temp_lost_count = 1;
+      slot.state = "temp_lost";
+      RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "[%s] 状态转换: tracking -> temp_lost", slot_tag);
     }
   }
-  else if (state_ == "switching") {
+  else if (slot.state == "switching") {
     if (found) {
-      state_ = "detecting";
-      detect_count_ = 1;
+      slot.state = "detecting";
+      slot.detect_count = 1;
     } else {
-      temp_lost_count_++;
-      if (temp_lost_count_ > 200) {
-        state_ = "lost";
-        RCLCPP_INFO(rclcpp::get_logger("Tracker"), "状态转换: switching -> lost");
+      slot.temp_lost_count++;
+      if (slot.temp_lost_count > 200) {
+        slot.state = "lost";
+        RCLCPP_INFO(rclcpp::get_logger("Tracker"), "[%s] 状态转换: switching -> lost", slot_tag);
       }
     }
   }
-  else if (state_ == "temp_lost") {
+  else if (slot.state == "temp_lost") {
     if (found) {
-      state_ = "tracking";
-      temp_lost_count_ = 0;
-      RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "状态转换: temp_lost -> tracking");
+      slot.state = "tracking";
+      slot.temp_lost_count = 0;
+      RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "[%s] 状态转换: temp_lost -> tracking", slot_tag);
     } else {
-      temp_lost_count_++;
+      slot.temp_lost_count++;
 
-      // 根据目标类型设置不同的丢失容忍度
-      if (is_tracking_outpost_) {
-        max_temp_lost_count_ = outpost_max_temp_lost_count_;
-      } else {
-        max_temp_lost_count_ = normal_temp_lost_count_;
-      }
+      // 根据目标类型设置不同的丢失容忍度（使用局部变量避免双槽互相覆盖）
+      const int max_lost =
+        slot.is_tracking_outpost ? outpost_max_temp_lost_count_ : normal_temp_lost_count_;
 
-      if (temp_lost_count_ > max_temp_lost_count_) {
-        state_ = "lost";
-        RCLCPP_INFO(rclcpp::get_logger("Tracker"),
-                    "状态转换: temp_lost -> lost (丢失计数: %d/%d)",
-                    temp_lost_count_, max_temp_lost_count_);
+      if (slot.temp_lost_count > max_lost) {
+        slot.state = "lost";
+        RCLCPP_INFO(
+          rclcpp::get_logger("Tracker"),
+          "[%s] 状态转换: temp_lost -> lost (丢失计数: %d/%d)",
+          slot_tag, slot.temp_lost_count, max_lost);
       }
     }
   }
 }
 
-bool Tracker::set_target(std::list<Armors> & armors,
-                         std::chrono::steady_clock::time_point t)
+bool Tracker::set_target(
+  TrackSlot & slot,
+  std::list<Armors> & armors,
+  std::chrono::steady_clock::time_point t,
+  bool read_only,
+  const TrackSlot * exclude_slot,
+  std::optional<SolvedRecord> * out_last_solved)
 {
   if (armors.empty()) {
     return false;
   }
 
-  auto & armor = armors.front();
+  const bool has_exclude = (exclude_slot != nullptr && exclude_slot->state != "lost");
+  const auto exclude_name =
+    has_exclude
+      ? std::visit([](const auto & target) { return target.name; }, exclude_slot->target)
+      : armor_auto_aim::ArmorName::not_armor;
+  const auto exclude_type =
+    has_exclude
+      ? std::visit([](const auto & target) { return target.armor_type; }, exclude_slot->target)
+      : armor_auto_aim::ArmorType::small;
 
-  double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
-  solver::Armor_pose armor_pose = solver_.processArmor(armor, timestamp);
+  const double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
+  solver::Armor_pose armor_pose{};
+  solver::PnPResult pnp_res{};
+  bool solved = false;
+
+  for (auto & armor : armors) {
+    if (has_exclude && armor.name == exclude_name && armor.type == exclude_type) {
+      continue;
+    }
+    if (read_only) {
+      armor_pose = solver_.solveArmorPoseReadOnly(armor, timestamp, pnp_res);
+    } else {
+      armor_pose = solver_.processArmor(armor, timestamp);
+      pnp_res = solver_.getLastPnPResult();
+    }
+    if (pnp_res.success) {
+      solved = true;
+      break;
+    }
+    if (!read_only) {
+      RCLCPP_WARN(rclcpp::get_logger("Tracker"),
+                  "PnP解算失败，尝试下一候选装甲板");
+    }
+  }
+
+  if (!solved) {
+    if (!read_only) {
+      RCLCPP_WARN(rclcpp::get_logger("Tracker"),
+                  "PnP解算失败，无法初始化目标");
+    }
+    return false;
+  }
+
+  if (out_last_solved != nullptr) {
+    *out_last_solved = SolvedRecord{armor_pose, pnp_res};
+  }
 
   utils::logger()->debug(
     "【Target构造】接收装甲板数据:\n"
@@ -371,59 +515,57 @@ bool Tracker::set_target(std::list<Armors> & armors,
     armor_pose.world_orientation.yaw, armor_pose.world_orientation.pitch, armor_pose.world_orientation.roll
   );
 
-  if (!solver_.getLastPnPResult().success) {
-    RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                "PnP解算失败，无法初始化目标");
-    return false;
-  }
-
   // 平衡步兵特殊处理
-  bool is_balance = (armor_pose.type == armor_auto_aim::ArmorType::big) &&
-                   (armor_pose.id == armor_auto_aim::ArmorName::three ||
-                    armor_pose.id == armor_auto_aim::ArmorName::four ||
-                    armor_pose.id == armor_auto_aim::ArmorName::five);
+  const bool is_balance = (armor_pose.type == armor_auto_aim::ArmorType::big) &&
+                          (armor_pose.id == armor_auto_aim::ArmorName::three ||
+                           armor_pose.id == armor_auto_aim::ArmorName::four ||
+                           armor_pose.id == armor_auto_aim::ArmorName::five);
 
   if (is_balance) {
     Eigen::VectorXd P0_dig(11);
     P0_dig << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 2, 2;
-    target_ = predict::Target(armor_pose, t, 0.2, 2, P0_dig);
-    is_tracking_outpost_ = false;
+    slot.target = predict::Target(armor_pose, t, 0.2, 2, P0_dig);
+    slot.is_tracking_outpost = false;
     RCLCPP_INFO(rclcpp::get_logger("Tracker"),
-                "初始化平衡步兵目标 (ID: %d)", static_cast<int>(armor_pose.id));
+                "初始化平衡步兵目标 (ID: %d, standby=%s)",
+                static_cast<int>(armor_pose.id), read_only ? "是" : "否");
   }
   else if (armor_pose.id == armor_auto_aim::ArmorName::outpost) {
     // 前哨站：使用 OutpostTarget
     Eigen::VectorXd P0_dig(11);
     // cx vx cy vy cz vz θ ω r h1 h2
     P0_dig << 1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0.1, 0.1;
-    target_ = predict::OutpostTarget(armor_pose, t, 0.2765, P0_dig);
-    is_tracking_outpost_ = true;
-    RCLCPP_INFO(rclcpp::get_logger("Tracker"), "初始化前哨站目标 (OutpostTarget)");
+    slot.target = predict::OutpostTarget(armor_pose, t, 0.2765, P0_dig);
+    slot.is_tracking_outpost = true;
+    RCLCPP_INFO(rclcpp::get_logger("Tracker"),
+                "初始化前哨站目标 (OutpostTarget, standby=%s)", read_only ? "是" : "否");
   }
   else if (armor_pose.id == armor_auto_aim::ArmorName::base) {
     Eigen::VectorXd P0_dig(11);
     P0_dig << 1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0;
-    target_ = predict::Target(armor_pose, t, 0.3205, 3, P0_dig);
-    is_tracking_outpost_ = false;
-    RCLCPP_INFO(rclcpp::get_logger("Tracker"), "初始化基地目标");
+    slot.target = predict::Target(armor_pose, t, 0.3205, 3, P0_dig);
+    slot.is_tracking_outpost = false;
+    RCLCPP_INFO(rclcpp::get_logger("Tracker"),
+                "初始化基地目标 (standby=%s)", read_only ? "是" : "否");
   }
   else {
     Eigen::VectorXd P0_dig(11);
     P0_dig << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
-    target_ = predict::Target(armor_pose, t, 0.24, 4, P0_dig);
-    is_tracking_outpost_ = false;
+    slot.target = predict::Target(armor_pose, t, 0.24, 4, P0_dig);
+    slot.is_tracking_outpost = false;
     RCLCPP_INFO(rclcpp::get_logger("Tracker"),
-                "初始化标准步兵目标 (ID: %d)", static_cast<int>(armor_pose.id));
+                "初始化标准步兵目标 (ID: %d, standby=%s)",
+                static_cast<int>(armor_pose.id), read_only ? "是" : "否");
   }
 
   // 给 Target 类型设置单板模式参数（OutpostTarget 不受影响）
-  if (auto * t = std::get_if<predict::Target>(&target_)) {
-    apply_target_config(*t);
+  if (auto * target = std::get_if<predict::Target>(&slot.target)) {
+    apply_target_config(*target);
   }
-  inject_uv_context();  // 构造后即注入，供后续 update 与（Phase 4）π 消歧使用
+  inject_uv_context(slot);  // 构造后即注入，供后续 update 与（Phase 4）π 消歧使用
   // §9-E 初始化 π 歧义消解：仅 uv 模式，用可见板数最大化选朝向，减少初始 yaw 选反。
   if (use_uv_observation_) {
-    if (auto * normal = std::get_if<predict::Target>(&target_)) {
+    if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
       normal->disambiguate_pi();
     }
   }
@@ -431,16 +573,21 @@ bool Tracker::set_target(std::list<Armors> & armors,
   return true;
 }
 
-bool Tracker::update_target(std::list<Armors> & armors,
-                           std::chrono::steady_clock::time_point t,
-                           const Eigen::Vector3d & self_vel)
+bool Tracker::update_target(
+  TrackSlot & slot,
+  std::list<Armors> & armors,
+  std::chrono::steady_clock::time_point t,
+  const Eigen::Vector3d & self_vel,
+  bool allow_mislabel_fallback,
+  bool read_only,
+  std::optional<SolvedRecord> * out_last_solved)
 {
   // 先进行预测（普通 Target 与 OutpostTarget 统一注入自车帧间速度，使 EKF 速度状态与自车机动解耦）
-  std::visit([t, &self_vel](auto & target) { target.predict(t, self_vel); }, target_);
+  std::visit([t, &self_vel](auto & target) { target.predict(t, self_vel); }, slot.target);
 
   // 获取目标名称和类型
-  auto target_name = std::visit([](auto & target) { return target.name; }, target_);
-  auto target_type = std::visit([](auto & target) { return target.armor_type; }, target_);
+  auto target_name = std::visit([](auto & target) { return target.name; }, slot.target);
+  auto target_type = std::visit([](auto & target) { return target.armor_type; }, slot.target);
 
   // 收集所有匹配当前目标 name+type 的装甲板
   std::vector<Armors *> matched;
@@ -452,14 +599,15 @@ bool Tracker::update_target(std::list<Armors> & armors,
 
   if (matched.empty()) {
     // 严格 3D 空间+朝向+可见性门控的短时数字误判容错：
-    // 仅在普通车辆已进入 tracking/temp_lost 后，连续最多容忍 2 帧精确 name+type 失配；
+    // 仅在主槽普通车辆已进入 tracking/temp_lost 后，连续最多容忍 2 帧精确 name+type 失配；
     // 候选筛查走 solveArmorPoseReadOnly 不污染 Solver 最近状态，通过全部门控后直接 commit 避免重复 PnP/Yaw 优化。
-    auto * normal = std::get_if<predict::Target>(&target_);
+    auto * normal = std::get_if<predict::Target>(&slot.target);
     constexpr int kMaxConsecutiveMislabelFallback = 2;
     if (
-      normal && !is_tracking_outpost_ && target_name != armor_auto_aim::ArmorName::base &&
-      (state_ == "tracking" || state_ == "temp_lost") &&
-      mislabel_fallback_count_ < kMaxConsecutiveMislabelFallback && !armors.empty()) {
+      allow_mislabel_fallback && normal && !slot.is_tracking_outpost &&
+      target_name != armor_auto_aim::ArmorName::base &&
+      (slot.state == "tracking" || slot.state == "temp_lost") &&
+      slot.mislabel_fallback_count < kMaxConsecutiveMislabelFallback && !armors.empty()) {
       constexpr double kMaxMislabelAssocDistM = 0.18;
       constexpr double kMaxMislabelYawDiffRad = 0.70;
       const auto pred_plates = normal->armor_xyza_list();
@@ -519,12 +667,16 @@ bool Tracker::update_target(std::list<Armors> & armors,
         if (!has_best_per_slot[i]) continue;
         solver::Armor_pose pose = best_pose_per_slot[i];
         pose.id = target_name;
-        solver_.commitArmorPose(pose, best_pnp_per_slot[i]);
+        if (!read_only) {
+          solver_.commitArmorPose(pose, best_pnp_per_slot[i]);
+        } else if (out_last_solved != nullptr) {
+          *out_last_solved = SolvedRecord{pose, best_pnp_per_slot[i]};
+        }
         fallback_poses.push_back(std::move(pose));
       }
       if (!fallback_poses.empty()) {
-        ++mislabel_fallback_count_;
-        inject_uv_context();
+        ++slot.mislabel_fallback_count;
+        inject_uv_context(slot);
         normal->update(fallback_poses);
         return true;
       }
@@ -535,25 +687,35 @@ bool Tracker::update_target(std::list<Armors> & armors,
     return false;
   }
 
-  double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
+  const double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
 
   // 普通 Target：每帧用上全部可见装甲板序贯更新（对每块 PnP，成功的收集后一次性喂进 EKF）。
   // OutpostTarget：保持单块（其自带马氏距离匹配路径）。
-  if (auto * normal = std::get_if<predict::Target>(&target_)) {
+  if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
     std::vector<solver::Armor_pose> poses;
     poses.reserve(matched.size());
     for (auto * armor : matched) {
-      solver::Armor_pose pose = solver_.processArmor(*armor, timestamp);
-      if (solver_.getLastPnPResult().success) {
-        poses.push_back(pose);
+      solver::Armor_pose pose{};
+      solver::PnPResult pnp_res{};
+      if (read_only) {
+        pose = solver_.solveArmorPoseReadOnly(*armor, timestamp, pnp_res);
+      } else {
+        pose = solver_.processArmor(*armor, timestamp);
+        pnp_res = solver_.getLastPnPResult();
+      }
+      if (pnp_res.success) {
+        if (out_last_solved != nullptr) {
+          *out_last_solved = SolvedRecord{pose, pnp_res};
+        }
+        poses.push_back(std::move(pose));
       }
     }
     if (poses.empty()) {
       normal->update(std::vector<solver::Armor_pose>{});
       return false;
     }
-    mislabel_fallback_count_ = 0;
-    inject_uv_context();  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
+    slot.mislabel_fallback_count = 0;
+    inject_uv_context(slot);  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
     return true;
   }
@@ -568,19 +730,29 @@ bool Tracker::update_target(std::list<Armors> & armors,
     }
   }
 
-  solver::Armor_pose armor_pose = solver_.processArmor(*best_armor, timestamp);
-  if (!solver_.getLastPnPResult().success) {
+  solver::Armor_pose armor_pose{};
+  solver::PnPResult pnp_res{};
+  if (read_only) {
+    armor_pose = solver_.solveArmorPoseReadOnly(*best_armor, timestamp, pnp_res);
+  } else {
+    armor_pose = solver_.processArmor(*best_armor, timestamp);
+    pnp_res = solver_.getLastPnPResult();
+  }
+  if (!pnp_res.success) {
     return false;
   }
+  if (out_last_solved != nullptr) {
+    *out_last_solved = SolvedRecord{armor_pose, pnp_res};
+  }
 
-  mislabel_fallback_count_ = 0;
-  if (auto * outpost = std::get_if<predict::OutpostTarget>(&target_)) {
+  slot.mislabel_fallback_count = 0;
+  if (auto * outpost = std::get_if<predict::OutpostTarget>(&slot.target)) {
     const int updates_before = outpost->ekf().update_count();
     outpost->update(armor_pose);
     // 门控拒收帧不计作有效更新，避免 detecting/temp_lost 状态机误转换
     return outpost->ekf().update_count() > updates_before;
   }
-  std::visit([&armor_pose](auto & target) { target.update(armor_pose); }, target_);
+  std::visit([&armor_pose](auto & target) { target.update(armor_pose); }, slot.target);
 
   return true;
 }
