@@ -24,6 +24,21 @@ void Solver::updateIMU(double yaw, double pitch, double timestamp) {
     coord_converter_->updateIMU(yaw, pitch, timestamp);
 }
 
+Armor_pose Solver::solveArmorPoseReadOnly(Armors armor, double timestamp, PnPResult & out_pnp) {
+    const Armor_pose saved_pose = last_armor_pose_;
+    const PnPResult saved_pnp = last_pnp_result_;
+    Armor_pose pose = processArmor(std::move(armor), timestamp);
+    out_pnp = last_pnp_result_;
+    last_armor_pose_ = saved_pose;
+    last_pnp_result_ = saved_pnp;
+    return pose;
+}
+
+void Solver::commitArmorPose(const Armor_pose & pose, const PnPResult & pnp) {
+    last_armor_pose_ = pose;
+    last_pnp_result_ = pnp;
+}
+
 Armor_pose Solver::processArmor(Armors armor, 
                                double timestamp) {
     Armor_pose armor_pose;

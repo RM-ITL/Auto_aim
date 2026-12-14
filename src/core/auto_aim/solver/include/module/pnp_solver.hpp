@@ -29,6 +29,7 @@ public:
     bool isInitialized() const {
         return !camera_matrix_.empty() && !dist_coeffs_.empty();
     }
+    const cv::Mat& getCameraMatrix() const { return camera_matrix_; }
 
 private:
     std::vector<cv::Point2f> undistortPoints(const std::vector<cv::Point2f>& distorted_points);

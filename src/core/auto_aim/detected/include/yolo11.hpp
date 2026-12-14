@@ -3,6 +3,7 @@
 
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,13 +17,22 @@ class YOLO11Detector
 {
 public:
     YOLO11Detector(const app_config::DetectorYOLO11Config & config, bool debug = false);
+    YOLO11Detector(const YOLO11Detector&) = delete;
+    YOLO11Detector& operator=(const YOLO11Detector&) = delete;
     std::vector<Armor> detect(const cv::Mat& image, int frame_count = -1);
+    std::vector<Armor> detect(
+        const cv::Mat& image, const std::optional<cv::Point2f>& roi_center_hint,
+        int frame_count = -1, std::optional<Color> target_color = std::nullopt);
     void setDebug(bool debug) { debug_ = debug; }
 
 private:
-    // OpenVINO核心
+    // OpenVINO核心：input_buf_ 声明于 infer_request_ 之前以保证逆序析构安全
     ov::Core core_;
     ov::CompiledModel compiled_model_;
+    cv::Mat input_buf_;
+    ov::InferRequest infer_request_;
+    int last_letterbox_w_ = 0;
+    int last_letterbox_h_ = 0;
 
     // 配置参数
     std::string device_;

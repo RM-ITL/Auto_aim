@@ -52,6 +52,16 @@ YOLO11Detector::YOLO11Detector(const app_config::DetectorYOLO11Config & config, 
     model = ppp.build();
     compiled_model_ = core_.compile_model(
         model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    infer_request_ = compiled_model_.create_infer_request();
+    input_buf_ = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
+    infer_request_.set_input_tensor(ov::Tensor(ov::element::u8, {1, 640, 640, 3}, input_buf_.data));
+}
+
+std::vector<Armor> YOLO11Detector::detect(
+    const cv::Mat& raw_img, const std::optional<cv::Point2f>&, int frame_count,
+    std::optional<Color>)
+{
+    return detect(raw_img, frame_count);
 }
 
 std::vector<Armor> YOLO11Detector::detect(const cv::Mat& raw_img, int frame_count)
@@ -62,30 +72,42 @@ std::vector<Armor> YOLO11Detector::detect(const cv::Mat& raw_img, int frame_coun
         }
         return std::vector<Armor>();
     }
+    if (
+        raw_img.depth() != CV_8U ||
+        (raw_img.channels() != 1 && raw_img.channels() != 3 && raw_img.channels() != 4)) {
+        utils::logger()->warn(
+            "[YOLO11Detector] 不支持的输入图像格式: depth={} channels={}，已安全跳过",
+            raw_img.depth(), raw_img.channels());
+        return std::vector<Armor>();
+    }
 
-    // 预处理 - 与原始逻辑完全相同
-    auto x_scale = static_cast<double>(640) / raw_img.rows;
-    auto y_scale = static_cast<double>(640) / raw_img.cols;
+    // 预处理：复用预分配 640x640 缓冲与 InferRequest（先保证 CV_8UC3 避免子视图重分配脱离 input_buf_）
+    cv::Mat src = raw_img;
+    if (src.type() != CV_8UC3) {
+        cv::cvtColor(src, src, src.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
+    }
+    auto x_scale = static_cast<double>(640) / src.rows;
+    auto y_scale = static_cast<double>(640) / src.cols;
     auto scale = std::min(x_scale, y_scale);
-    auto h = static_cast<int>(raw_img.rows * scale);
-    auto w = static_cast<int>(raw_img.cols * scale);
+    auto h = std::clamp(static_cast<int>(src.rows * scale), 1, 640);
+    auto w = std::clamp(static_cast<int>(src.cols * scale), 1, 640);
 
-    auto input = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
-    auto roi = cv::Rect(0, 0, w, h);
-    cv::resize(raw_img, input(roi), {w, h});
-    ov::Tensor input_tensor(ov::element::u8, {1, 640, 640, 3}, input.data);
+    if (w < last_letterbox_w_ || h < last_letterbox_h_) {
+        if (h < 640) input_buf_(cv::Rect(0, h, 640, 640 - h)).setTo(cv::Scalar(0, 0, 0));
+        if (w < 640) input_buf_(cv::Rect(w, 0, 640 - w, h)).setTo(cv::Scalar(0, 0, 0));
+    }
+    last_letterbox_w_ = w;
+    last_letterbox_h_ = h;
 
-    // 推理 - 与原始逻辑完全相同
-    auto infer_request = compiled_model_.create_infer_request();
-    infer_request.set_input_tensor(input_tensor);
-    infer_request.infer();
+    cv::resize(src, input_buf_(cv::Rect(0, 0, w, h)), {w, h});
 
-    // 后处理 - 与原始逻辑完全相同
-    auto output_tensor = infer_request.get_output_tensor();
+    infer_request_.infer();
+
+    auto output_tensor = infer_request_.get_output_tensor();
     auto output_shape = output_tensor.get_shape();
     cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
 
-    return parse(scale, output, raw_img, frame_count);
+    return parse(scale, output, src, frame_count);
 }
 
 std::vector<Armor> YOLO11Detector::parse(

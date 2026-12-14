@@ -4,6 +4,7 @@
 #include <opencv2/opencv.hpp>
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 #include <variant>
@@ -34,6 +35,10 @@ public:
     void set_debug(bool debug);
 
     std::vector<Armor> detect(const cv::Mat& image, cv::Mat* annotated_image = nullptr);
+    std::vector<Armor> detect(
+        const cv::Mat& image, const std::optional<cv::Point2f>& roi_center_hint,
+        cv::Mat* annotated_image = nullptr,
+        std::optional<Color> target_color = std::nullopt);
 
 
     void  visualize_results(cv::Mat & canvas, const std::vector<Visualization> & armors,

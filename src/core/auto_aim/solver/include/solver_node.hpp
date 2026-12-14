@@ -25,6 +25,10 @@ public:
     void updateIMU(double yaw, double pitch, double timestamp);
     
     Armor_pose processArmor(Armors armor, double timestamp);
+    // 无副作用只读解算：不改写 last_armor_pose_ / last_pnp_result_，供 Tracker 候选门控筛查使用
+    Armor_pose solveArmorPoseReadOnly(Armors armor, double timestamp, PnPResult & out_pnp);
+    // 将已通过门控筛查的只读解算结果提交为最近状态，避免重复执行 PnP 与 YawOptimizer 搜索
+    void commitArmorPose(const Armor_pose & pose, const PnPResult & pnp);
     
     // Gimbal getCurrentGimbal() const;
     
@@ -35,6 +39,7 @@ public:
     Armor_pose getLastpose() const { return last_armor_pose_; }
     CoordConverter* getCoordConverter() { return coord_converter_.get(); }
     YawOptimizer* getYawOptimizer() { return yaw_optimizer_.get(); }
+    const cv::Mat& getCameraMatrix() const { return pnp_solver_->getCameraMatrix(); }
     
 private:
     ArmorName parseArmorNumber(int number) const;

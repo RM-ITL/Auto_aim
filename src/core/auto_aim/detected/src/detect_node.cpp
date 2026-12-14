@@ -43,15 +43,21 @@ void Detector::set_debug(bool debug) {
 }
 
 std::vector<Armor> Detector::detect(const cv::Mat& image, [[maybe_unused]] cv::Mat* annotated_image) {
+    return detect(image, std::nullopt, annotated_image, std::nullopt);
+}
+
+std::vector<Armor> Detector::detect(
+    const cv::Mat& image, const std::optional<cv::Point2f>& roi_center_hint,
+    [[maybe_unused]] cv::Mat* annotated_image,
+    std::optional<Color> target_color) {
     if (!initialized_) {
         throw std::runtime_error("装甲检测模块未初始化");
     }
 
-    // 使用std::visit来调用对应检测器的detect方法，传递frame_count
     int current_frame = frame_count_;
-    auto armors = std::visit([&image, current_frame](auto& detector) -> std::vector<Armor> {
+    auto armors = std::visit([&image, &roi_center_hint, current_frame, target_color](auto& detector) -> std::vector<Armor> {
         if (detector) {
-            return detector->detect(image, current_frame);
+            return detector->detect(image, roi_center_hint, current_frame, target_color);
         }
         return std::vector<Armor>();
     }, detector_);

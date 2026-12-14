@@ -1,6 +1,8 @@
 #include "classifier.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 
 #include "logger.hpp"
 
@@ -23,25 +25,40 @@ const std::array<ArmorName, 9> LABEL_TO_NAME = {
 
 
 Classifier::Classifier(const app_config::ClassifierConfig & config)
+: model_path_(config.classify_model)
 {
-  const std::string & model = config.classify_model;
-  utils::logger()->info("[Classifier] classify_model = {}", model);
-  utils::logger()->info("[Classifier] openvino.device = AUTO (HARDCODED)");
-  net_ = cv::dnn::readNetFromONNX(model);
-  auto ovmodel = core_.read_model(model);
+  utils::logger()->info("[Classifier] classify_model = {}", model_path_);
+  utils::logger()->info("[Classifier] openvino.device = CPU (LATENCY, InferRequest reused)");
+  auto ovmodel = core_.read_model(model_path_);
   compiled_model_ = core_.compile_model(
-    ovmodel, "AUTO", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+    ovmodel, "CPU", ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
+  infer_request_ = compiled_model_.create_infer_request();
+  ov_input_buf_ = cv::Mat(32, 32, CV_32FC1, cv::Scalar(0.0f));
+  infer_request_.set_input_tensor(ov::Tensor(ov::element::f32, {1, 1, 32, 32}, ov_input_buf_.data));
 }
 
 void Classifier::classify(Armor & armor)
 {
-  if (armor.pattern.empty()) {
+  if (
+    armor.pattern.empty() || armor.pattern.depth() != CV_8U ||
+    (armor.pattern.channels() != 1 && armor.pattern.channels() != 3 &&
+     armor.pattern.channels() != 4)) {
     armor.name = ArmorName::not_armor;
     return;
   }
+  if (!dnn_loaded_) {
+    net_ = cv::dnn::readNetFromONNX(model_path_);
+    dnn_loaded_ = true;
+  }
 
   cv::Mat gray;
-  cv::cvtColor(armor.pattern, gray, cv::COLOR_BGR2GRAY);
+  if (armor.pattern.channels() == 1) {
+    gray = armor.pattern;
+  } else {
+    cv::cvtColor(
+      armor.pattern, gray,
+      armor.pattern.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+  }
 
   auto input = cv::Mat(32, 32, CV_8UC1, cv::Scalar(0));
   auto x_scale = static_cast<double>(32) / gray.cols;
@@ -79,13 +96,22 @@ void Classifier::classify(Armor & armor)
 
 void Classifier::ovclassify(Armor & armor)
 {
-  if (armor.pattern.empty()) {
+  if (
+    armor.pattern.empty() || armor.pattern.depth() != CV_8U ||
+    (armor.pattern.channels() != 1 && armor.pattern.channels() != 3 &&
+     armor.pattern.channels() != 4)) {
     armor.name = ArmorName::not_armor;
     return;
   }
 
   cv::Mat gray;
-  cv::cvtColor(armor.pattern, gray, cv::COLOR_BGR2GRAY);
+  if (armor.pattern.channels() == 1) {
+    gray = armor.pattern;
+  } else {
+    cv::cvtColor(
+      armor.pattern, gray,
+      armor.pattern.channels() == 4 ? cv::COLOR_BGRA2GRAY : cv::COLOR_BGR2GRAY);
+  }
 
   // Resize image to 32x32
   auto input = cv::Mat(32, 32, CV_8UC1, cv::Scalar(0));
@@ -102,31 +128,45 @@ void Classifier::ovclassify(Armor & armor)
 
   auto roi = cv::Rect(0, 0, w, h);
   cv::resize(gray, input(roi), {w, h});
-  // Normalize the input image to [0, 1] range
-  input.convertTo(input, CV_32F, 1.0 / 255.0);
+  // 复用预分配浮点输入缓冲与 InferRequest（子视图原地写入，保证底层指针恒定）
+  cv::Mat dst_f32 = ov_input_buf_(cv::Rect(0, 0, 32, 32));
+  input.convertTo(dst_f32, CV_32F, 1.0 / 255.0);
 
-  ov::Tensor input_tensor(ov::element::f32, {1, 1, 32, 32}, input.data);
+  infer_request_.infer();
 
-  ov::InferRequest infer_request = compiled_model_.create_infer_request();
-  infer_request.set_input_tensor(input_tensor);
-  infer_request.infer();
+  auto output_tensor = infer_request_.get_output_tensor();
+  if (output_tensor.get_size() < 9 || output_tensor.get_element_type() != ov::element::f32) {
+    armor.name = ArmorName::not_armor;
+    armor.confidence = 0.0;
+    return;
+  }
+  // 拷贝至局部缓冲后再做 Softmax，避免原地改写 OpenVINO 内部输出张量内存
+  const float * raw_out = output_tensor.data<const float>();
+  std::array<float, 9> logits{};
+  std::copy(raw_out, raw_out + 9, logits.begin());
 
-  auto output_tensor = infer_request.get_output_tensor();
-  auto output_shape = output_tensor.get_shape();
-  cv::Mat outputs(1, 9, CV_32F, output_tensor.data());
+  float max_val = *std::max_element(logits.begin(), logits.end());
+  float sum = 0.0f;
+  int label_id = 0;
+  float best_prob = -1.0f;
+  for (int i = 0; i < 9; ++i) {
+    logits[i] = std::exp(logits[i] - max_val);
+    sum += logits[i];
+  }
+  if (!std::isfinite(sum) || sum <= 0.0f) {
+    armor.name = ArmorName::not_armor;
+    armor.confidence = 0.0;
+    return;
+  }
+  for (int i = 0; i < 9; ++i) {
+    logits[i] /= sum;
+    if (logits[i] > best_prob) {
+      best_prob = logits[i];
+      label_id = i;
+    }
+  }
 
-  // Softmax
-  float max = *std::max_element(outputs.begin<float>(), outputs.end<float>());
-  cv::exp(outputs - max, outputs);
-  float sum = cv::sum(outputs)[0];
-  outputs /= sum;
-
-  double confidence;
-  cv::Point label_point;
-  cv::minMaxLoc(outputs.reshape(1, 1), nullptr, &confidence, nullptr, &label_point);
-  int label_id = label_point.x;
-
-  armor.confidence = confidence;
+  armor.confidence = static_cast<double>(best_prob);
   armor.name = (label_id >= 0 && label_id < 9) ? LABEL_TO_NAME[label_id] : ArmorName::not_armor;
 }
 
