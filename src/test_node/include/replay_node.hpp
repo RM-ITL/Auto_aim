@@ -70,7 +70,7 @@ private:
 
   // 可视化
   std::string visualization_window_name_{"armor_detection"};
-  cv::Point visualization_center_point_{640, 384};
+  bool window_created_{false};
   int frame_index_{0};
 
   // 统计（每秒一次）

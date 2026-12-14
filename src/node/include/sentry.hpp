@@ -17,6 +17,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <sensor_msgs/msg/image.hpp>
 
 #include "app_config/app_config.hpp"
 #include "bridge_time_sync.hpp"
@@ -48,6 +49,20 @@ struct DebugPacket
   cv::Mat rgb_image;
   std::vector<Visualization> reprojected_armors;
   std::string tracker_state;
+  std::string model_label{"-"};
+  std::string enemy_color{"-"};
+  bool has_state{false};
+  float bullet_speed{0.0f};
+  double target_dist_m{0.0};
+  double target_omega_rad_s{0.0};
+  bool valid{false};
+};
+
+struct RecordPacket
+{
+  cv::Mat raw_image;
+  std::chrono::steady_clock::time_point timestamp{};
+  Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
   bool valid{false};
 };
 
@@ -70,6 +85,7 @@ private:
   void start_threads();
   void join_threads();
   void visualization_loop();
+  void record_loop();
   void planner_loop();
   void gimbal_state_callback(const autoaim_msgs::msg::GimbalState::SharedPtr msg);
   void odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg);
@@ -97,21 +113,38 @@ private:
   rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr orientation_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::Target>::SharedPtr target_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::GimbalCmd>::SharedPtr gimbal_cmd_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr record_image_pub_;
+  rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr record_imu_pub_;
   rclcpp::Subscription<autoaim_msgs::msg::GimbalState>::SharedPtr gimbal_state_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
 
   tools::ThreadSafeQueue<DebugPacket, true> visualization_queue{2};
+  tools::ThreadSafeQueue<RecordPacket, true> record_queue_{2};
   tools::ThreadSafeQueue<std::optional<tracker::TargetVariant>, true> target_queue{1};
   // tools::ThreadSafeQueue<TargetPacket, true> target_queue{1};
 
   std::atomic<bool> quit_{false};
   std::thread visualization_thread_;
+  std::thread record_thread_;
   std::thread planner_thread_;
   std::thread spin_thread_;
 
   bool enable_visualization_{true};
   std::string visualization_window_name_{"armor_detection"};
   std::atomic<int> visualization_frame_counter_{0};
+
+  // 在线闭环同步录包发布流（默认关闭，零开销；开启后异步按 record_fps 抽帧发布
+  // 严格 1:1 对齐的原始 BGR8 图像 + 曝光时刻同步四元数，与 test_pipeline/replay_node 100% 兼容）
+  bool enable_record_stream_{false};
+  double record_fps_{60.0};
+  std::string record_image_topic_{"/image_raw"};
+  std::string record_imu_topic_{"/imu/quaternion"};
+  std::string record_frame_id_{"camera_optical_frame"};
+  bool has_record_published_{false};
+  std::chrono::steady_clock::time_point last_record_stamp_{};
+  std::atomic<std::uint64_t> record_published_frames_{0};
+  std::atomic<bool> last_cmd_control_{false};
+  std::atomic<bool> last_cmd_fire_{false};
 
   // 图像<->IMU 偏移标定缓存：检测线程写入同帧 (raw_armor_yaw, raw_gimbal_yaw) 与单调帧序号，
   // planner_loop 按帧序号消费，保证每个真实视觉帧仅在首次下发 /debug 时置 raw_armor_valid=true。

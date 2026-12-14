@@ -66,6 +66,18 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   run_mode_ = parse_run_mode(run_mode_name_);
   enable_visualization_ = ros_node_->declare_parameter<bool>(
     "enable_visualization", false);
+  enable_record_stream_ = ros_node_->declare_parameter<bool>(
+    "enable_record_stream", false);
+  record_fps_ = ros_node_->declare_parameter<double>("record_fps", record_fps_);
+  record_image_topic_ = ros_node_->declare_parameter<std::string>(
+    "record_image_topic", record_image_topic_);
+  record_imu_topic_ = ros_node_->declare_parameter<std::string>(
+    "record_imu_topic", record_imu_topic_);
+  record_frame_id_ = ros_node_->declare_parameter<std::string>(
+    "record_frame_id", record_frame_id_);
+  if (!std::isfinite(record_fps_)) {
+    throw std::invalid_argument("record_fps 必须是有限实数（<=0 表示不抽帧全发）");
+  }
   const double bridge_state_timeout_s =
     ros_node_->declare_parameter<double>("bridge_state_timeout_s", 0.3);
   const double bridge_imu_clamp_tolerance_s =
@@ -182,6 +194,19 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     }
   }
 
+  if (enable_record_stream_) {
+    auto record_qos = rclcpp::QoS(rclcpp::KeepLast(50)).reliable();
+    record_image_pub_ = ros_node_->create_publisher<sensor_msgs::msg::Image>(
+      record_image_topic_, record_qos);
+    record_imu_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>(
+      record_imu_topic_, record_qos);
+    utils::logger()->info(
+      "[Pipeline/Record] 已启用在线同步录包发布: image={} imu={} fps={}",
+      record_image_topic_, record_imu_topic_,
+      record_fps_ > 0.0 ? std::to_string(static_cast<int>(record_fps_)) + " (抽帧)"
+                        : std::string("全发"));
+  }
+
   visualization_frame_counter_.store(0);
 
   if (enable_visualization_) {
@@ -249,6 +274,28 @@ int PipelineApp::run()
       continue;
     }
     orientation = *orientation_opt;
+
+    if (enable_record_stream_ && record_image_pub_ && record_imu_pub_) {
+      bool should_record = true;
+      if (record_fps_ > 0.0 && has_record_published_) {
+        const double min_interval_s = 1.0 / record_fps_;
+        const double since_last =
+          std::chrono::duration<double>(timestamp - last_record_stamp_).count();
+        if (since_last < min_interval_s) {
+          should_record = false;
+        }
+      }
+      if (should_record) {
+        RecordPacket rec;
+        rec.raw_image = img.clone();
+        rec.timestamp = timestamp;
+        rec.orientation = orientation;
+        rec.valid = true;
+        record_queue_.push(std::move(rec));
+        has_record_published_ = true;
+        last_record_stamp_ = timestamp;
+      }
+    }
 
     if (orientation_pub_) {
       auto msg = autoaim_msgs::msg::Orienta{};
@@ -350,8 +397,35 @@ int PipelineApp::run()
 
 
     if (enable_visualization_) {
+      debug_packet.has_state = has_runtime_state();
+      if (debug_packet.has_state) {
+        debug_packet.bullet_speed = runtime_state().bullet_speed;
+      }
+      debug_packet.enemy_color =
+        (tracker_->enemy_color() == armor_auto_aim::Color::red) ? "RED" : "BLUE";
+
       debug_packet.reprojected_armors.reserve(targets.size() * 4);
       for (const auto & target : targets) {
+        if (debug_packet.model_label == "-") {
+          if (const auto * normal = std::get_if<predict::Target>(&target)) {
+            debug_packet.model_label =
+              (normal->active_model() == predict::TrackingModelType::SingleArmor)
+                ? "SingleArmor"
+                : "Vehicle";
+          } else {
+            debug_packet.model_label = "Outpost";
+          }
+          std::visit([&debug_packet](const auto & t) {
+            const auto x = t.ekf_x();
+            if (x.size() >= 6) {
+              debug_packet.target_dist_m = std::sqrt(x[0] * x[0] + x[2] * x[2] + x[4] * x[4]);
+            }
+            if (x.size() >= 8) {
+              debug_packet.target_omega_rad_s = x[7];
+            }
+          }, target);
+        }
+
         const auto armor_xyza_list = std::visit(
           [](const auto & t) { return t.armor_xyza_list(); }, target);
         const auto armor_type = std::visit(
@@ -404,6 +478,7 @@ void PipelineApp::request_stop()
   if (!quit_.exchange(true)) {
     // 关闭所有队列，唤醒阻塞在 pop/front 上的线程
     visualization_queue.shutdown();
+    record_queue_.shutdown();
     target_queue.shutdown();
 
     // 停止 sentry，唤醒阻塞在 q() 中的主线程
@@ -435,6 +510,9 @@ void PipelineApp::start_threads()
   if (enable_visualization_) {
     visualization_thread_ = std::thread(&PipelineApp::visualization_loop, this);
   }
+  if (enable_record_stream_) {
+    record_thread_ = std::thread(&PipelineApp::record_loop, this);
+  }
   if (run_mode_ == SentryRunMode::Bridge) {
     bridge_executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
     bridge_executor_->add_node(ros_node_);
@@ -454,6 +532,9 @@ void PipelineApp::join_threads()
   if (visualization_thread_.joinable()) {
     visualization_thread_.join();
   }
+  if (record_thread_.joinable()) {
+    record_thread_.join();
+  }
   if (spin_thread_.joinable()) {
     spin_thread_.join();
   }
@@ -469,12 +550,18 @@ void PipelineApp::join_threads()
 void PipelineApp::visualization_loop()
 {
   utils::logger()->info("[Pipeline] 可视化线程启动");
+  bool window_created = false;
   try {
     cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
+    window_created = true;
   } catch (const cv::Exception & e) {
     utils::logger()->error("[Pipeline] 创建可视化窗口失败: {}", e.what());
     return;
   }
+
+  auto last_fps_tick = std::chrono::steady_clock::now();
+  int fps_frames = 0;
+  double vis_fps = 0.0;
 
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
@@ -489,20 +576,178 @@ void PipelineApp::visualization_loop()
     }
 
     try {
+      ++fps_frames;
+      const auto now = std::chrono::steady_clock::now();
+      const double elapsed = std::chrono::duration<double>(now - last_fps_tick).count();
+      if (elapsed >= 0.5) {
+        vis_fps = static_cast<double>(fps_frames) / elapsed;
+        fps_frames = 0;
+        last_fps_tick = now;
+      }
+
       cv::Mat canvas = packet.rgb_image.clone();
       const int frame_index = visualization_frame_counter_.fetch_add(1) + 1;
       const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
       detector_->visualize_results(canvas, packet.reprojected_armors, dynamic_center, frame_index);
 
+      // 最小只读状态 HUD（不改变控制逻辑，便于台架一眼定位状态与硬锁）
+      std::vector<std::pair<std::string, cv::Scalar>> hud_lines;
+      if (camera_uncalibrated_) {
+        hud_lines.emplace_back(
+          "LOCKED: UNCALIBRATED (control=0 fire=0)", cv::Scalar(0, 0, 255));
+      }
+      if (!packet.has_state) {
+        hud_lines.emplace_back(
+          "WARN: NO /gimbal/state (stale/offline)", cv::Scalar(0, 140, 255));
+      }
+      hud_lines.emplace_back(
+        fmt::format(
+          "MODE: {} | FPS: {:.1f} | IMU: {} | Vb: {:.1f} m/s",
+          run_mode_name_, vis_fps, packet.has_state ? "OK" : "WAIT", packet.bullet_speed),
+        cv::Scalar(240, 240, 240));
+      hud_lines.emplace_back(
+        fmt::format(
+          "ENEMY: {} | TRK: {} [{}] | D: {:.2f}m w: {:.2f} rad/s",
+          packet.enemy_color, packet.tracker_state, packet.model_label,
+          packet.target_dist_m, packet.target_omega_rad_s),
+        cv::Scalar(220, 255, 220));
+      const auto rec_frames = record_published_frames_.load();
+      hud_lines.emplace_back(
+        fmt::format(
+          "OUT: CTRL={} FIRE={} | REC: {} | [q/ESC: quit]",
+          last_cmd_control_.load() ? 1 : 0,
+          last_cmd_fire_.load() ? 1 : 0,
+          enable_record_stream_ ? fmt::format("ON({})", rec_frames) : "OFF"),
+        cv::Scalar(220, 235, 255));
+
+      const int line_h = 22;
+      const int panel_x = 8;
+      const int panel_y = 42;
+      const int panel_w = std::min(canvas.cols - 16, 620);
+      const int panel_h = static_cast<int>(hud_lines.size()) * line_h + 12;
+      if (panel_w > 40 && panel_y + panel_h < canvas.rows) {
+        cv::Mat roi = canvas(cv::Rect(panel_x, panel_y, panel_w, panel_h));
+        cv::Mat bg(roi.size(), roi.type(), cv::Scalar(15, 15, 15));
+        cv::addWeighted(bg, 0.55, roi, 0.45, 0.0, roi);
+        int text_y = panel_y + 20;
+        for (const auto & item : hud_lines) {
+          cv::putText(
+            canvas, item.first, cv::Point(panel_x + 8, text_y),
+            cv::FONT_HERSHEY_SIMPLEX, 0.55, item.second, 1, cv::LINE_AA);
+          text_y += line_h;
+        }
+      }
+
       cv::imshow(visualization_window_name_, canvas);
-      cv::waitKey(1);
+      const int key = cv::waitKey(1);
+      if (key == 'q' || key == 'Q' || key == 27) {
+        utils::logger()->info("[Pipeline] 可视化窗口收到退出键，正在停止...");
+        request_stop();
+        break;
+      }
+      if (cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE) < 1.0) {
+        utils::logger()->info("[Pipeline] 可视化窗口已关闭，正在停止...");
+        request_stop();
+        break;
+      }
     } catch (const std::exception & e) {
       utils::logger()->warn("[Pipeline] 可视化帧处理失败: {}", e.what());
     }
   }
 
-  cv::destroyWindow(visualization_window_name_);
+  if (window_created) {
+    try {
+      cv::destroyWindow(visualization_window_name_);
+    } catch (const cv::Exception &) {
+    }
+  }
   utils::logger()->info("[Pipeline] 可视化线程退出");
+}
+
+void PipelineApp::record_loop()
+{
+  utils::logger()->info("[Pipeline/Record] 同步录包发布线程启动");
+  const bool is_mindvision = (camera_ && camera_->camera_type() == "mindvision");
+  std::uint64_t total_frames = 0;
+  std::uint64_t window_frames = 0;
+  auto last_log = std::chrono::steady_clock::now();
+
+  while (!quit_.load()) {
+    if (g_stop_requested.load()) {
+      break;
+    }
+
+    RecordPacket packet;
+    record_queue_.pop(packet);
+    if (!packet.valid || packet.raw_image.empty()) {
+      break;
+    }
+
+    try {
+      cv::Mat bgr;
+      if (is_mindvision) {
+        cv::cvtColor(packet.raw_image, bgr, cv::COLOR_RGB2BGR);
+      } else if (packet.raw_image.channels() == 1) {
+        cv::cvtColor(packet.raw_image, bgr, cv::COLOR_GRAY2BGR);
+      } else if (!packet.raw_image.isContinuous()) {
+        bgr = packet.raw_image.clone();
+      } else {
+        bgr = packet.raw_image;
+      }
+
+      if (bgr.type() != CV_8UC3) {
+        utils::logger()->warn(
+          "[Pipeline/Record] 跳过非 CV_8UC3 图像帧 (type={})", bgr.type());
+        continue;
+      }
+
+      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        packet.timestamp.time_since_epoch()).count();
+      const rclcpp::Time stamp(ns, RCL_STEADY_TIME);
+
+      sensor_msgs::msg::Image img_msg;
+      img_msg.header.stamp = stamp;
+      img_msg.header.frame_id = record_frame_id_;
+      img_msg.height = static_cast<std::uint32_t>(bgr.rows);
+      img_msg.width = static_cast<std::uint32_t>(bgr.cols);
+      img_msg.encoding = "bgr8";
+      img_msg.is_bigendian = false;
+      img_msg.step = static_cast<std::uint32_t>(bgr.cols * 3);
+      const std::size_t bytes = bgr.total() * bgr.elemSize();
+      img_msg.data.assign(bgr.data, bgr.data + bytes);
+
+      autoaim_msgs::msg::Orienta imu_msg;
+      imu_msg.w = static_cast<float>(packet.orientation.w());
+      imu_msg.x = static_cast<float>(packet.orientation.x());
+      imu_msg.y = static_cast<float>(packet.orientation.y());
+      imu_msg.z = static_cast<float>(packet.orientation.z());
+      imu_msg.dm_w = 0.0f;
+      imu_msg.dm_x = 0.0f;
+      imu_msg.dm_y = 0.0f;
+      imu_msg.dm_z = 0.0f;
+
+      // 严格先发图像再发姿态，保持与 record_node / replay_node 1:1 顺序配对契约
+      record_image_pub_->publish(img_msg);
+      record_imu_pub_->publish(imu_msg);
+
+      ++total_frames;
+      record_published_frames_.store(total_frames);
+      ++window_frames;
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_log >= std::chrono::seconds(5)) {
+        const double elapsed = std::chrono::duration<double>(now - last_log).count();
+        const double fps = elapsed > 0.0 ? static_cast<double>(window_frames) / elapsed : 0.0;
+        utils::logger()->info(
+          "[Pipeline/Record] 已发布同步录包 {} 帧，当前 {:.1f} fps", total_frames, fps);
+        last_log = now;
+        window_frames = 0;
+      }
+    } catch (const std::exception & e) {
+      utils::logger()->warn("[Pipeline/Record] 同步录包帧发布失败: {}", e.what());
+    }
+  }
+
+  utils::logger()->info("[Pipeline/Record] 同步录包发布线程退出，共发布 {} 帧", total_frames);
 }
 
 void PipelineApp::planner_loop()
@@ -864,6 +1109,8 @@ void PipelineApp::output_control(const plan::Plan & plan_result, const io::Gimba
     std::isfinite(static_cast<float>(plan_result.pitch));
 
   const bool fire = plan_result.fire && safe;
+  last_cmd_control_.store(safe);
+  last_cmd_fire_.store(fire);
   const auto finite_or_zero = [](double v) {
     const float f = static_cast<float>(v);
     return std::isfinite(f) ? f : 0.0f;
@@ -918,8 +1165,15 @@ int main(int argc, char ** argv)
   }
 
   if (show_help) {
-    std::cout << "用法: ros2 run pipeline sentry_node [config-path] [--ros-args -p run_mode:=bridge|direct]\n";
-    std::cout << "默认 run_mode:=bridge（串口由 ITL_SentryNav/sentry_bridge 独占）\n";
+    std::cout
+      << "用法: ros2 run pipeline sentry_node [config-path] [--ros-args -p key:=val ...]\n"
+      << "默认 run_mode:=bridge（串口由 ITL_SentryNav/sentry_bridge 独占）\n"
+      << "常用 ROS 参数:\n"
+      << "  run_mode              : bridge | direct (默认 bridge)\n"
+      << "  enable_visualization  : true | false (默认 false)\n"
+      << "  enable_record_stream  : true | false (默认 false，开启后异步发布 /image_raw + /imu/quaternion)\n"
+      << "  record_fps            : 同步录包抽帧率 Hz (默认 60.0，<=0 表示全发)\n"
+      << "  enable_self_vel_comp  : true | false (默认 false，边走边打自车速度前馈)\n";
     return 0;
   }
 

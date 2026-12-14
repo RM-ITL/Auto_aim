@@ -4,8 +4,10 @@
 #include <cmath>
 #include <csignal>
 #include <filesystem>
+#include <iostream>
 #include <list>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <variant>
 #include <vector>
@@ -77,6 +79,7 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
 
   try {
     cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
+    window_created_ = true;
   } catch (const cv::Exception & e) {
     utils::logger()->warn("[Replay] 创建可视化窗口失败: {}", e.what());
   }
@@ -92,7 +95,12 @@ ReplayApp::~ReplayApp()
 {
   g_app_instance = nullptr;
   request_stop();
-  cv::destroyWindow(visualization_window_name_);
+  if (window_created_) {
+    try {
+      cv::destroyWindow(visualization_window_name_);
+    } catch (const cv::Exception &) {
+    }
+  }
 }
 
 void ReplayApp::request_stop()
@@ -127,7 +135,15 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     return;
   }
 
-  const Eigen::Quaterniond orientation(msg->w, msg->x, msg->y, msg->z);  // wxyz
+  const Eigen::Quaterniond q_raw(msg->w, msg->x, msg->y, msg->z);  // wxyz
+  const double q_norm = q_raw.norm();
+  if (!std::isfinite(q_raw.w()) || !std::isfinite(q_raw.x()) ||
+      !std::isfinite(q_raw.y()) || !std::isfinite(q_raw.z()) ||
+      !std::isfinite(q_norm) || q_norm < 1e-6) {
+    utils::logger()->warn("[Replay] 跳过非有限或零四元数样本");
+    return;
+  }
+  const Eigen::Quaterniond orientation = q_raw.normalized();
 
   // 回显姿态，便于 rqt/plotjuggler 对齐观察。
   orientation_pub_->publish(*msg);
@@ -137,7 +153,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
 
   solver_->updateIMU(orientation, last_ts_sec_);
 
-  const auto armors = detector_->detect(rgb);
+  const auto armors = detector_->detect(rgb, std::nullopt, nullptr, tracker_->enemy_color());
 
   std::vector<Visualization> reprojected;
   reprojected.reserve(armors.size());
@@ -159,13 +175,16 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     }
   }
 
-  try {
-    cv::Mat canvas = rgb.clone();
-    detector_->visualize_results(canvas, reprojected, visualization_center_point_, ++frame_index_);
-    cv::imshow(visualization_window_name_, canvas);
-    cv::waitKey(1);
-  } catch (const std::exception & e) {
-    utils::logger()->warn("[Replay] 可视化失败: {}", e.what());
+  if (window_created_) {
+    try {
+      cv::Mat canvas = rgb.clone();
+      const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
+      detector_->visualize_results(canvas, reprojected, dynamic_center, ++frame_index_);
+      cv::imshow(visualization_window_name_, canvas);
+      cv::waitKey(1);
+    } catch (const std::exception & e) {
+      utils::logger()->warn("[Replay] 可视化失败: {}", e.what());
+    }
   }
 
   // tracker/EKF：用包内相对时间戳（单调递增），保证 dt 与录制时一致、回放确定。
@@ -288,34 +307,54 @@ int ReplayApp::run()
 
 int main(int argc, char ** argv)
 {
-  const std::string keys =
-    "{help h usage ? |                           | 输出命令行参数说明}"
-    "{@config-path   | src/config/standard3.yaml | YAML配置文件路径 }";
+  rclcpp::init(argc, argv);
+  const std::vector<std::string> clean_args = rclcpp::remove_ros_arguments(argc, argv);
 
-  cv::CommandLineParser cli(argc, argv, keys);
-  if (cli.has("help")) {
-    cli.printMessage();
+  bool show_help = false;
+  bool config_set = false;
+  std::string config_path =
+    std::filesystem::current_path().string() + "/src/config/standard3.yaml";
+
+  for (std::size_t i = 1; i < clean_args.size(); ++i) {
+    const std::string & arg = clean_args[i];
+    if (arg == "-h" || arg == "--help" || arg == "help") {
+      show_help = true;
+      break;
+    }
+    if (!arg.empty() && arg[0] != '-' && !config_set) {
+      config_path = arg;
+      config_set = true;
+      continue;
+    }
+    utils::logger()->warn("[Replay] 忽略未识别参数: {}", arg);
+  }
+
+  if (show_help) {
+    std::cout
+      << "用法: ros2 run test_pipeline replay_node [config-path] [--ros-args -p key:=val ...]\n"
+      << "默认 config-path: src/config/standard3.yaml\n\n"
+      << "ROS 参数（通过 --ros-args -p key:=val 传入）:\n"
+      << "  image_topic : 图像话题 (默认 /image_raw)\n"
+      << "  imu_topic   : 四元数话题 (默认 /imu/quaternion)\n"
+      << "  diag_csv    : 逐帧 EKF 诊断 CSV 输出路径 (默认空=关闭)\n";
+    rclcpp::shutdown();
     return 0;
   }
 
-  std::string config_path =
-    std::filesystem::current_path().string() + "/src/config/standard3.yaml";
-  if (cli.has("@config-path")) {
-    config_path = cli.get<std::string>("@config-path");
-  }
-
-  rclcpp::init(argc, argv);
   std::signal(SIGINT, Application::handle_signal);
+  std::signal(SIGTERM, Application::handle_signal);
 
+  int ret = 1;
   try {
     Application::ReplayApp app(app_config::AppConfig::load(config_path));
-    int ret = app.run();
-    rclcpp::shutdown();
-    return ret;
+    ret = app.run();
   } catch (const std::exception & e) {
     utils::logger()->error("[Replay] 程序异常终止: {}", e.what());
+    ret = 1;
   }
 
-  rclcpp::shutdown();
-  return 1;
+  if (rclcpp::ok()) {
+    rclcpp::shutdown();
+  }
+  return ret;
 }
