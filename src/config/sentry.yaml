@@ -95,7 +95,7 @@ yolo:
   yolov5_model_path: "src/model/yolov5.xml"
   # 推理设备
   device: "CPU"  # 可选: CPU, GPU, MYRIAD
-  enemy_color: "red"
+  enemy_color: "red"  # 须与下方 Tracker.enemy_color 保持一致（唯一生效真源为 Tracker.enemy_color）
   # 检测阈值
   min_confidence: 0.4
   score_threshold: 0.7
@@ -203,7 +203,7 @@ Tracker:
   single_assoc_max_yaw: 0.40       # rad
 
 
-# 瞄准器Aimer参数
+# 瞄准器Aimer参数（仅 test_pipeline/aimer_node 使用；pipeline/sentry_node 实际使用下方 Planner 段）
 Aimer:
   #####-----aimer参数-----#####
   yaw_offset: 0.5 # degree -2.5

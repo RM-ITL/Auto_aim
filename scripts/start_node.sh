@@ -117,8 +117,17 @@ check_workspace() {
     set +u
     source "$ros_setup"
     source "$setup_file"
+    if [ -n "${COHOST_ENV_SCRIPT:-}" ]; then
+        if [ ! -f "${COHOST_ENV_SCRIPT}" ]; then
+            set -u
+            log "错误: 指定的 COHOST_ENV_SCRIPT 不存在: ${COHOST_ENV_SCRIPT}"
+            return 1
+        fi
+        log "加载显式共机 DDS 环境: ${COHOST_ENV_SCRIPT}"
+        source "${COHOST_ENV_SCRIPT}"
+    fi
     set -u
-    log "ROS2 环境已加载"
+    log "ROS2 环境已加载 (ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-<default>} ROS_LOCALHOST_ONLY=${ROS_LOCALHOST_ONLY:-<default>} RMW=${RMW_IMPLEMENTATION:-<default>} DDS_XML=${FASTRTPS_DEFAULT_PROFILES_FILE:-<default>})"
 }
 
 # ==================== 主流程 ====================

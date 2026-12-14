@@ -722,6 +722,30 @@ int assert_camera_resolution_rules(const LoadedConfig & standard3)
   return 0;
 }
 
+int assert_enemy_color_consistency_rules(const LoadedConfig & standard3)
+{
+  if (const int ret = expect_rejects(standard3, "yolo.enemy_color", [](auto & cfg) {
+        cfg.tracker.enemy_color = (cfg.tracker.enemy_color == "red") ? "blue" : "red";
+      })) {
+    return ret;
+  }
+
+  // 仅保留 Tracker.enemy_color（省略可选的 yolo.enemy_color）应允许通过
+  {
+    YAML::Node root_without_yolo_color = YAML::Clone(standard3.root);
+    root_without_yolo_color["yolo"].remove("enemy_color");
+    auto cfg = standard3.cfg;
+    cfg.tracker.enemy_color = "red";
+    if (const int ret = assert_empty(
+          app_config::validate_collect_errors(cfg, root_without_yolo_color),
+          "omit yolo.enemy_color single-source positive")) {
+      return ret;
+    }
+  }
+
+  return 0;
+}
+
 }  // namespace
 
 int main()
@@ -751,6 +775,9 @@ int main()
     return ret;
   }
   if (const int ret = assert_camera_resolution_rules(standard3)) {
+    return ret;
+  }
+  if (const int ret = assert_enemy_color_consistency_rules(standard3)) {
     return ret;
   }
 

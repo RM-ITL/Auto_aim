@@ -74,7 +74,7 @@ yolo:
   yolov5_model_path: "src/model/yolov5.xml"
   # 推理设备
   device: "CPU"  # 可选: CPU, GPU, MYRIAD
-  enemy_color: "red"
+  enemy_color: "blue"  # 须与 Tracker.enemy_color 一致（实际生效真源为 Tracker.enemy_color）
   # 检测阈值
   min_confidence: 0.8
   score_threshold: 0.7
