@@ -42,7 +42,7 @@ std::string safe_cstr(const unsigned char * buf, std::size_t max_len)
 }  // namespace
 
 HikCamera::HikCamera(const app_config::CameraHikConfig & config)
-: queue_(3, [this] { frame_audit_.record_queue_full(); })
+: queue_(1, [this] { frame_audit_.record_queue_full(); })
 {
   // 字段直接从 SubConfig 取，与原 load_config 中 yaml 字段值字节级一致。
   exposure_us_ = config.exposure_ms * 1000.0;
@@ -281,8 +281,6 @@ void HikCamera::capture_loop()
       capturing_ = false;
       break;
     }
-
-    std::this_thread::sleep_for(1ms);
   }
 
   capturing_ = false;

@@ -140,8 +140,8 @@ AimPoint Aimer::choose_aim_point(const predict::Target & target)
     delta_angle_list.emplace_back(delta_angle);
   }
 
-  // 不考虑小陀螺
-  if (std::abs(target.ekf_x()[8]) <= 2 && target.name != ArmorName::outpost) {
+  // 不考虑小陀螺（ekf_x[7] 为角速度 vyaw；原误写为 [8] 半径 r）
+  if (std::abs(ekf_x[7]) <= 2 && target.name != ArmorName::outpost) {
     // 选择在可射击范围内的装甲板
     std::vector<int> id_list;
     for (int i = 0; i < armor_num; i++) {

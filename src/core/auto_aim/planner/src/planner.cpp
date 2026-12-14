@@ -12,6 +12,49 @@ using namespace std::chrono_literals;
 
 namespace plan
 {
+namespace
+{
+bool mpc_workspace_finite(const TinySolver * solver)
+{
+  if (!solver || !solver->work) return false;
+  const auto * w = solver->work;
+  return w->x.allFinite() && w->u.allFinite() &&
+         w->vnew.allFinite() && w->znew.allFinite() &&
+         w->g.allFinite() && w->y.allFinite();
+}
+
+void reset_mpc_workspace(TinySolver * solver)
+{
+  if (!solver || !solver->work) return;
+  auto * w = solver->work;
+  w->x.setZero();
+  w->u.setZero();
+  w->q.setZero();
+  w->r.setZero();
+  w->p.setZero();
+  w->d.setZero();
+  w->v.setZero();
+  w->vnew.setZero();
+  w->z.setZero();
+  w->znew.setZero();
+  w->g.setZero();
+  w->y.setZero();
+  w->vc.setZero();
+  w->vcnew.setZero();
+  w->zc.setZero();
+  w->zcnew.setZero();
+  w->gc.setZero();
+  w->yc.setZero();
+  w->vl.setZero();
+  w->vlnew.setZero();
+  w->zl.setZero();
+  w->zlnew.setZero();
+  w->gl.setZero();
+  w->yl.setZero();
+  w->iter = 0;
+}
+}  // namespace
+
 Planner::Planner(const app_config::PlannerConfig & config)
 {
   // 字段从 SubConfig 注入（消除原 ctor + setup_yaw_solver + setup_pitch_solver 三次 utils::load）。
@@ -105,6 +148,12 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     return {false};
   }
 
+  if (!traj.allFinite()) {
+    utils::logger()->warn("[Planner] Trajectory non-finite on Target, fail-closed");
+    reset_selection();
+    return {false};
+  }
+
   // 3. Solve yaw
   Eigen::VectorXd x0(2);
   x0 << traj(0, 0), traj(1, 0);
@@ -119,6 +168,15 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
 
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
   tiny_solve(pitch_solver_);
+
+  auto shoot_offset_ = 2;
+  if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
+    utils::logger()->warn("[Planner] TinyMPC output non-finite on Target, resetting workspace & fail-closed");
+    reset_mpc_workspace(yaw_solver_);
+    reset_mpc_workspace(pitch_solver_);
+    reset_selection();
+    return {false};
+  }
 
   Plan plan;
   plan.control = true;
@@ -137,7 +195,6 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  auto shoot_offset_ = 2;
   plan.fire =
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
@@ -443,6 +500,12 @@ Plan Planner::plan(
     return {false};
   }
 
+  if (!traj.allFinite()) {
+    utils::logger()->warn("[Planner] Trajectory non-finite on OutpostTarget, fail-closed");
+    reset_selection();
+    return {false};
+  }
+
   // 3. Solve yaw
   Eigen::VectorXd x0(2);
   x0 << traj(0, 0), traj(1, 0);
@@ -457,6 +520,15 @@ Plan Planner::plan(
 
   pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
   tiny_solve(pitch_solver_);
+
+  auto shoot_offset_ = 2;
+  if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
+    utils::logger()->warn("[Planner] TinyMPC output non-finite on OutpostTarget, resetting workspace & fail-closed");
+    reset_mpc_workspace(yaw_solver_);
+    reset_mpc_workspace(pitch_solver_);
+    reset_selection();
+    return {false};
+  }
 
   Plan plan;
   plan.control = true;
@@ -477,7 +549,6 @@ Plan Planner::plan(
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  auto shoot_offset_ = 2;
   plan.fire =
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),

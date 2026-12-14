@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "aimer.hpp"
 #include "planner.hpp"
 #include "tracker.hpp"
 
@@ -391,6 +392,219 @@ void selection_hysteresis()
           "rotating target remains plannable");
   }
 }
+void outpost_p0_bug_guards()
+{
+  // 验证 OutpostTarget P0 修复：
+  // 1) 120 fps 下 200 帧仅预测，Q_h 按 |dt| 缩放使 P_h 不再暴涨破坏 h_converged() (<0.05)
+  // 2) 单帧超门控坏观测（1.5 m 跳变）被拒收不拉偏中心
+  // 3) 连续 3 帧有效偏离后允许重捕获，防 temp_lost 恢复死锁
+  const auto t0 = std::chrono::steady_clock::now();
+  const Eigen::Vector3d center(4.0, 0.0, 0.5);
+  const double r = 0.2765;
+  auto make_outpost_pose = [&](const Eigen::Vector3d & pos, double yaw, double ts_s) {
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::ArmorName::outpost;
+    p.type = armor_auto_aim::ArmorType::small;
+    p.world_position = pos;
+    const auto ypd = utils::xyz2ypd(pos);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = yaw;
+    p.timestamp = ts_s;
+    return p;
+  };
+
+  Eigen::VectorXd p0(11);
+  p0 << 0.01, 1.0, 0.01, 1.0, 0.01, 1.0, 0.05, 1.0, 0.01, 0.01, 0.01;
+  const Eigen::Vector3d init_armor(center.x() - r, center.y(), center.z());
+  predict::OutpostTarget outpost(make_outpost_pose(init_armor, 0.0, 0.0), t0, r, p0);
+
+  // 1) 200 帧 120 fps 预测（含正/负 dt），验证 Q_h 按 |dt| 缩放且 P_h 不暴涨
+  for (int i = 0; i < 200; ++i) {
+    outpost.predict(1.0 / 120.0);
+  }
+  outpost.predict(-0.05);  // 负 dt（Planner 回退预测路径）同样保证 Q 半正定
+  check(
+    outpost.ekf().P(9, 9) < 0.02 && outpost.ekf().P(10, 10) < 0.02 &&
+      outpost.ekf().P(9, 9) > 0.0 && outpost.ekf().P(10, 10) > 0.0,
+    "OutpostTarget Q_h must scale with |dt| (pos/neg) so P_h stays bounded and positive");
+
+  // 2) 注入单帧 1.5 m 坏观测跳变和 NaN 观测，均应被拒收不污染状态
+  const Eigen::VectorXd x_before = outpost.ekf_x();
+  const int updates_before = outpost.ekf().update_count();
+  outpost.update(make_outpost_pose(init_armor + Eigen::Vector3d(1.5, 1.2, 0.0), 0.8, 2.0));
+  check(
+    outpost.ekf().update_count() == updates_before &&
+      (outpost.ekf_x() - x_before).norm() < 1e-12,
+    "Single out-of-gate outlier must be rejected without corrupting OutpostTarget EKF");
+
+  auto nan_pose = make_outpost_pose(init_armor, 0.0, 2.01);
+  nan_pose.world_spherical.distance = std::numeric_limits<double>::quiet_NaN();
+  outpost.update(nan_pose);
+  check(
+    outpost.ekf().update_count() == updates_before && outpost.ekf_x().allFinite(),
+    "NaN observation must be rejected without poisoning OutpostTarget EKF");
+
+  // 2b) 喂一帧门内正常观测，应清零 consecutive_rejects_（随后 2 帧坏观测均应再次被拒收）
+  outpost.update(make_outpost_pose(init_armor, 0.0, 2.015));
+  const int after_good = outpost.ekf().update_count();
+  check(after_good == updates_before + 1, "In-gate observation must update OutpostTarget and reset reject streak");
+
+  // 3) 连续给 3 帧新位置有效观测：前 2 帧拒收，第 3 帧允许重捕获不死锁
+  const auto shifted = make_outpost_pose(init_armor + Eigen::Vector3d(1.5, 1.2, 0.0), 0.8, 2.02);
+  outpost.update(shifted);  // 第 1 帧拒收
+  outpost.update(shifted);  // 第 2 帧拒收
+  check(outpost.ekf().update_count() == after_good, "1st & 2nd consecutive out-of-gate must be rejected");
+  outpost.update(shifted);  // 第 3 帧重捕获
+  check(
+    outpost.ekf().update_count() == after_good + 1,
+    "3rd consecutive out-of-gate observation must recapture to prevent recovery deadlock");
+}
+
+void uv_duplicate_slot_dedup(const app_config::AppConfig & cfg)
+{
+  // 同帧两块近乎重合的观测（映射到同一槽位）：经 slot_taken 去重后最多仅 1 块更新该槽位
+  // （1 块装甲板 = 2 根灯条 = 恰好 +2 次 EKF update，绝不能变成 +4 次重复更新）。
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto * yopt = solver.getYawOptimizer();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  const Eigen::Vector3d armor_pos(3.76, 0.0, 0.10);
+  const auto corners = yopt->reproject_armor_out(
+    armor_pos, 0.0, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+
+  solver::Armor_pose obs;
+  obs.id = armor_auto_aim::ArmorName::three;
+  obs.type = armor_auto_aim::ArmorType::small;
+  obs.world_position = armor_pos;
+  const auto ypd = utils::xyz2ypd(armor_pos);
+  obs.world_spherical.yaw = ypd[0];
+  obs.world_spherical.pitch = ypd[1];
+  obs.world_spherical.distance = ypd[2];
+  obs.world_orientation.yaw = 0.0;
+  obs.detected_corners = corners;
+  obs.timestamp = 0.0;
+
+  Eigen::VectorXd p0(11);
+  p0 << 0.1, 4.0, 0.1, 4.0, 0.1, 4.0, 0.2, 4.0, 0.05, 0.05, 0.02;
+  predict::Target target(obs, t0, 0.24, 4, p0);
+  target.dual_model_enabled = false;
+  // 严格匹配签名：(solver, use_uv=true, pixel_std=6.0, radius_min=0.10, radius_max=0.40, analytic=true)
+  target.set_uv_context(&solver, true, 6.0, 0.10, 0.40, true);
+
+  // 构造同槽位偏移 12 px 的劣质重复观测，验证：
+  // 1) 去重后仅更新 1 块板（恰好 2 根灯条 -> update_count +2，而非 +4）；
+  // 2) 按误差升序保留更优观测 obs，不被劣质 dup 拉偏水平中心。
+  solver::Armor_pose dup = obs;
+  for (auto & pt : dup.detected_corners) {
+    pt.x += 12.0f;
+  }
+  const int before = target.ekf().update_count();
+  target.predict(0.01);
+  target.update(std::vector<solver::Armor_pose>{dup, obs});
+  const int delta = target.ekf().update_count() - before;
+  check(
+    delta == 2,
+    "UV duplicate-slot observations must be deduplicated to exactly 1 armor (2 lightbars), got " +
+      std::to_string(delta));
+  check(
+    std::abs(target.ekf_x()[2]) < 0.01,
+    "UV dedup must keep the lower-reprojection-error observation (obs) instead of shifted dup");
+}
+
+void planner_nonfinite_recovery()
+{
+  auto config = planner_config();
+  plan::Planner planner(config);
+  Fixture f;
+  f.target.dual_model_enabled = false;
+  f.step({}, 0.02);
+
+  // 1) 注入非有限状态（Target 与 OutpostTarget 路径均测）：必须 fail-closed
+  auto bad_target = f.target;
+  auto & bad_ekf = const_cast<motion_model::ExtendedKalmanFilter &>(bad_target.ekf());
+  bad_ekf.x[0] = std::numeric_limits<double>::quiet_NaN();
+  const auto bad_plan = planner.plan(bad_target, 23.0);
+  check(!bad_plan.control && !bad_plan.fire, "Planner must fail-closed on non-finite Target");
+
+  // 2) 下一帧立即传入正常 Target：不得因工作区污染而永久锁死
+  const auto recovered = planner.plan(f.target, 23.0);
+  check(
+    recovered.control && std::isfinite(recovered.yaw) && std::isfinite(recovered.pitch) &&
+      std::isfinite(recovered.yaw_vel) && std::isfinite(recovered.yaw_acc),
+    "Planner must immediately recover on valid Target after a non-finite frame");
+
+  // 3) OutpostTarget 路径同样验证 fail-closed 与恢复
+  const auto t0 = Clock::now();
+  solver::Armor_pose op;
+  op.id = armor_auto_aim::ArmorName::outpost;
+  op.type = armor_auto_aim::ArmorType::small;
+  op.world_position = {4.0 - 0.2765, 0.0, 0.5};
+  const auto ypd = utils::xyz2ypd(op.world_position);
+  op.world_spherical.yaw = ypd[0];
+  op.world_spherical.pitch = ypd[1];
+  op.world_spherical.distance = ypd[2];
+  op.world_orientation.yaw = 0.0;
+  Eigen::VectorXd p0(11);
+  p0 << 0.01, 1.0, 0.01, 1.0, 0.01, 1.0, 0.05, 1.0, 0.01, 0.01, 0.01;
+  predict::OutpostTarget outpost(op, t0, 0.2765, p0);
+
+  auto bad_outpost = outpost;
+  const_cast<motion_model::ExtendedKalmanFilter &>(bad_outpost.ekf()).x[2] =
+    std::numeric_limits<double>::infinity();
+  const auto bad_op_plan = planner.plan(bad_outpost, 23.0);
+  check(!bad_op_plan.control && !bad_op_plan.fire, "Planner must fail-closed on non-finite OutpostTarget");
+
+  const auto rec_op = planner.plan(outpost, 23.0);
+  check(
+    rec_op.control && std::isfinite(rec_op.yaw) && std::isfinite(rec_op.pitch),
+    "Planner must recover on valid OutpostTarget after a non-finite frame");
+}
+
+void aimer_high_spin_vyaw_index()
+{
+  // 验证 aimer.cpp:144 修复：|vyaw| > 2（ekf_x[7]）时真正进入小陀螺选板分支（comming_angle/leaving_angle），
+  // 而非因为误读半径 ekf_x[8] <= 2 永久落入低速分支。
+  app_config::AimerConfig ac;
+  ac.yaw_offset = 0.0;
+  ac.pitch_offset = 0.0;
+  ac.comming_angle = 65.0;  // degree（覆盖正在转入的板 3: -64.2°）
+  ac.leaving_angle = 20.0;  // degree
+  ac.decision_speed = 7.0;
+  ac.high_speed_delay_time = 0.0;
+  ac.low_speed_delay_time = 0.0;
+  aimer::Aimer aimer_spin(ac);
+
+  Fixture f;
+  f.target.dual_model_enabled = false;
+  f.step({}, 0.01);
+  f.target.jumped = true;
+  auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(f.target.ekf());
+  // Aimer::aim(to_now=false) 会前推 0.04s + fly_time (~0.163s)：
+  // 设 yaw_0 = 0.15 rad、vyaw = 2.5 rad/s (>2)，终态角 ≈ +32°（位于 leaving_angle=20° 与低速 45° 之间）：
+  // - 修复后进入小陀螺分支：板 0 (+32° > 20°) 被跳过，改选板 3 (-58°, y > 0 -> spin_plate_sign == +1)；
+  // - 若回退 Bug 误读半径 ekf_x[8]=0.24 <= 2 进入低速分支：选 |delta_angle| 更小的板 0 (y < 0 -> -1)，必败。
+  ekf.x << 3.0, 0.0, 0.0, 0.0, 0.10, 0.0, 0.15, 2.5, 0.24, 0.0, 0.0;
+  f.target.predict(0.0);
+
+  const auto cmd_spin = aimer_spin.aim(f.target, f.target.observed_at(), 23.0, false);
+  const int spin_plate_sign = (aimer_spin.debug_aim_point.xyza[1] < 0.0) ? -1 : 1;
+
+  // 对照：同一初角但低速 vyaw = 0.5 rad/s (<= 2)，终态角 ≈ +13.3°，应选板 0（y < 0 -> low_plate_sign == -1）
+  ekf.x[7] = 0.5;
+  f.target.predict(0.0);
+  aimer::Aimer aimer_low(ac);
+  const auto cmd_low = aimer_low.aim(f.target, f.target.observed_at(), 23.0, false);
+  const int low_plate_sign = (aimer_low.debug_aim_point.xyza[1] < 0.0) ? -1 : 1;
+
+  check(cmd_spin.control && cmd_low.control, "Aimer commands must be controllable");
+  check(
+    spin_plate_sign == 1 && low_plate_sign == -1,
+    "Aimer with |vyaw|=2.5 rad/s must enter high-spin branch (plate 3, y>0) while low-speed keeps plate 0 (y<0)");
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -398,9 +612,13 @@ int main(int argc, char ** argv)
     utils::logger()->set_level(spdlog::level::err);
     static_dual(); recovery(); reject_false_recovery(); timing(); emergency(); planning();
     selection_hysteresis(); rotating_recovery();
+    outpost_p0_bug_guards();
+    planner_nonfinite_recovery();
+    aimer_high_spin_vyaw_index();
     check(argc == 2, "configuration argument required");
     const auto cfg = app_config::AppConfig::load(argv[1]);
     uv_recovery(cfg);
+    uv_duplicate_slot_dedup(cfg);
     tracker_mislabel_tolerance(cfg);
     roi_hint_negative_k3_foldback_guard(cfg);
     std::cout << "Model switch regression scenarios passed\n";

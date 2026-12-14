@@ -202,27 +202,8 @@ Armor_pose Solver::processArmor(Armors armor,
         );
     }
 
-    std::vector<cv::Point2f> image_points = yaw_optimizer_->reproject_armor(
-        armor_pose.world_position,
-        R_armor_to_world,
-        armor_pose.type
-    );
-    
-    // utils::logger()->debug(
-    //     "图像点的数据是：[({:.2f}, {:.2f}), ({:.2f}, {:.2f}), ({:.2f}, {:.2f}), ({:.2f}, {:.2f})]",
-    //     image_points[0].x, image_points[0].y,
-    //     image_points[1].x, image_points[1].y,
-    //     image_points[2].x, image_points[2].y,
-    //     image_points[3].x, image_points[3].y
-    // );
     armor_pose.world_orientation = Orientation(
        optimized_R_armor_to_world, solver::EulerOrder::ZYX,timestamp
-    );
-
-    [[maybe_unused]] Eigen::Matrix3d test_R_armor_to_camera = coord_converter_->transformRotation(
-        R_armor_to_world,
-        CoordinateFrame::WORLD,
-        CoordinateFrame::CAMERA
     );
 
     // utils::logger()->debug("计算的相机到云台的旋转矩阵是");

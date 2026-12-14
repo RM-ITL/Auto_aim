@@ -41,6 +41,7 @@ private:
 
 private:
     cv::Mat camera_matrix_;
+    cv::Mat camera_matrix_f_;
     cv::Mat dist_coeffs_;
     
     const double max_distance_ = 10000.0;      // mm

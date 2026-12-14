@@ -110,6 +110,55 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
     const int half_steps = static_cast<int>(std::floor(search_range_deg / search_step_deg + 1e-9));
     const int total_samples = 2 * half_steps + 1;
 
+    // 循环外预计算常量：消除 161 步循环内重复坐标变换、Rodrigues、畸变 projectPoints 与堆分配。
+    // 将 4 个检测角点一次性去畸变到理想针孔像素系，循环内直接用纯 Eigen 针孔投影求平均像素 L2 误差。
+    const Eigen::Vector3d t_cam_mm =
+        converter.transform(world_position, CoordinateFrame::WORLD, CoordinateFrame::CAMERA) * 1000.0;
+    const Eigen::Matrix3d R_w2c =
+        converter.transformRotation(Eigen::Matrix3d::Identity(), CoordinateFrame::WORLD, CoordinateFrame::CAMERA);
+    const double fx = camera_matrix_.at<double>(0, 0);
+    const double fy = camera_matrix_.at<double>(1, 1);
+    const double cx = camera_matrix_.at<double>(0, 2);
+    const double cy = camera_matrix_.at<double>(1, 2);
+
+    std::vector<cv::Point2f> undistorted_corners;
+    if (detected_corners.size() == 4) {
+        if (!dist_coeffs_.empty() && cv::countNonZero(dist_coeffs_) != 0) {
+            cv::undistortPoints(
+                detected_corners, undistorted_corners, camera_matrix_, dist_coeffs_,
+                cv::Mat(), camera_matrix_);
+        } else {
+            undistorted_corners = detected_corners;
+        }
+    }
+
+    const auto& obj_pts = (armor_type == ArmorType::big) ? PW_BIG : PW_SMALL;
+    Eigen::Vector3d obj_vecs[4];
+    for (int i = 0; i < 4; ++i) {
+        obj_vecs[i] = Eigen::Vector3d(obj_pts[i].x, obj_pts[i].y, obj_pts[i].z);
+    }
+
+    const auto fast_reproj_error = [&](double yaw) -> double {
+        if (undistorted_corners.size() != 4) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const Eigen::Matrix3d R_a2c =
+            R_w2c * utils::rotation_matrix_zyx(yaw, pitch_to_use, roll_to_use);
+        double total_error = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            const Eigen::Vector3d p = R_a2c * obj_vecs[i] + t_cam_mm;
+            if (p.z() <= 1e-3 || !p.allFinite()) {
+                return std::numeric_limits<double>::infinity();
+            }
+            const double u = fx * (p.x() / p.z()) + cx;
+            const double v = fy * (p.y() / p.z()) + cy;
+            const double dx = u - static_cast<double>(undistorted_corners[i].x);
+            const double dy = v - static_cast<double>(undistorted_corners[i].y);
+            total_error += std::sqrt(dx * dx + dy * dy);
+        }
+        return total_error * 0.25;
+    };
+
     double best_yaw = search_center_yaw;
     double min_error = std::numeric_limits<double>::infinity();
 
@@ -120,15 +169,7 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
 
     for (int k = -half_steps; k <= half_steps; ++k) {
         const double yaw = utils::limit_rad(search_center_yaw + k * search_step_rad);
-        const Eigen::Matrix3d test_rotation =
-            utils::rotation_matrix_zyx(yaw, pitch_to_use, roll_to_use);
-
-        const double error = ReprojectionError(
-            world_position,
-            test_rotation,
-            armor_type,
-            detected_corners
-        );
+        const double error = fast_reproj_error(yaw);
 
         sample_errors.push_back(error);
 
@@ -149,16 +190,11 @@ Eigen::Matrix3d YawOptimizer::optimize_yaw(
 
         const double denom = e_prev - 2.0 * e_curr + e_next;
         // denom > 0 才是开口向上的抛物线（真极小）；接近 0 说明局部平坦，跳过避免除零放大误差。
-        if (denom > 1e-12) {
+        if (std::isfinite(denom) && denom > 1e-12) {
             const double delta = 0.5 * (e_prev - e_next) / denom;  // 单位：格，理论落在 (-0.5, 0.5)
             if (delta > -0.5 && delta < 0.5) {                     // 数值兜底：不外推超过半格
                 const double refined_yaw = utils::limit_rad(best_yaw + delta * search_step_rad);
-                const double refined_error = ReprojectionError(
-                    world_position,
-                    utils::rotation_matrix_zyx(refined_yaw, pitch_to_use, roll_to_use),
-                    armor_type,
-                    detected_corners
-                );
+                const double refined_error = fast_reproj_error(refined_yaw);
                 // 只有插值点确实不劣于网格最优才采纳，保证结果不劣于原网格解。
                 if (refined_error <= min_error) {
                     best_yaw = refined_yaw;

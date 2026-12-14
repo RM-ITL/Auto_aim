@@ -339,23 +339,60 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
 
 int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
 {
-  // uv 路径：§9-D 索引递推关联 + 逐块 update_uv（YPDA 路径完全不变，仅在 use_uv 且有重投影能力时进入）。
+  // uv 路径：§9-D 索引递推关联 + 槽位唯一性去重 + 逐块 update_uv（YPDA 路径完全不变，仅在 use_uv 且有重投影能力时进入）。
   if (use_uv_ && solver_ != nullptr) {
     int primary_id = 0;
     const std::vector<int> slots = uv_associate(armor_poses, primary_id);
-    update_frame_bookkeeping(primary_id);
-    int primary_idx = -1;
+
+    // 按各观测在其分配槽位的重投影误差升序去重，确保同帧最多只有一块观测板更新同一槽位（与 YPDA 路径同口径）。
+    struct UvAssoc {
+      std::size_t idx;
+      int slot;
+      double err;
+    };
+    std::vector<UvAssoc> uv_assocs;
+    uv_assocs.reserve(armor_poses.size());
     for (std::size_t i = 0; i < armor_poses.size(); ++i) {
-      if (primary_idx < 0 && slots[i] == primary_id) primary_idx = static_cast<int>(i);
-      const int updates_before = vehicle_ekf_.update_count();
-      if (armor_poses[i].detected_corners.size() >= 4) {
-        update_uv(armor_poses[i], slots[i]);
-      } else {
-        update_ypda(armor_poses[i], slots[i]);
-      }
-      if (vehicle_ekf_.update_count() > updates_before) frame_slots_.push_back(slots[i]);
+      const double raw_err = uv_reproj_error(armor_poses[i], slots[i]);
+      const double safe_err = std::isfinite(raw_err) ? raw_err : 1e18;
+      uv_assocs.push_back({i, slots[i], safe_err});
     }
-    if (primary_idx >= 0) feed_armor_model(armor_poses[primary_idx], primary_id);
+    std::sort(uv_assocs.begin(), uv_assocs.end(),
+              [](const UvAssoc & a, const UvAssoc & b) { return a.err < b.err; });
+
+    std::vector<bool> slot_taken(std::max(1, armor_num_), false);
+    std::vector<UvAssoc> unique_assocs;
+    unique_assocs.reserve(uv_assocs.size());
+    for (const auto & a : uv_assocs) {
+      if (a.slot < 0 || a.slot >= armor_num_ || slot_taken[a.slot]) continue;
+      slot_taken[a.slot] = true;
+      unique_assocs.push_back(a);
+    }
+    if (unique_assocs.empty()) return -1;
+
+    int primary_idx = -1;
+    for (const auto & a : unique_assocs) {
+      if (a.slot == primary_id) {
+        primary_idx = static_cast<int>(a.idx);
+        break;
+      }
+    }
+    if (primary_idx < 0) {
+      primary_idx = static_cast<int>(unique_assocs.front().idx);
+      primary_id = unique_assocs.front().slot;
+    }
+
+    update_frame_bookkeeping(primary_id);
+    for (const auto & a : unique_assocs) {
+      const int updates_before = vehicle_ekf_.update_count();
+      if (armor_poses[a.idx].detected_corners.size() >= 4) {
+        update_uv(armor_poses[a.idx], a.slot);
+      } else {
+        update_ypda(armor_poses[a.idx], a.slot);
+      }
+      if (vehicle_ekf_.update_count() > updates_before) frame_slots_.push_back(a.slot);
+    }
+    feed_armor_model(armor_poses[primary_idx], primary_id);
     return primary_idx;
   }
 

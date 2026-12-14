@@ -59,6 +59,10 @@ void OutpostTarget::predict(
 
 void OutpostTarget::predict(double dt, const Eigen::Vector3d & self_vel)
 {
+  // 长间隔（如 temp_lost 后）清零连续门控拒收计数，防止孤立单帧误检跨丢帧累积触发错误重捕获
+  if (dt > 0.1) {
+    consecutive_rejects_ = 0;
+  }
   const Eigen::Vector3d safe_self_vel =
     self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
   // 状态转移矩阵
@@ -83,8 +87,8 @@ void OutpostTarget::predict(double dt, const Eigen::Vector3d & self_vel)
   auto b = dt * dt * dt / 2;
   auto c = dt * dt;
 
-  // h1和h2是常量，过程噪声设小
-  double v_h = 0.0006;
+  // h1和h2是常量，过程噪声谱密度按 |dt| 缩放（防止 120fps 下每帧注入固定方差导致 P_h 膨胀破坏 h_converged）
+  const double q_h = 0.0006 * std::abs(dt);
 
   Eigen::MatrixXd Q(11, 11);
   Q << a * v1, b * v1,      0,      0,      0,      0,      0,      0,   0,   0,   0,
@@ -96,8 +100,8 @@ void OutpostTarget::predict(double dt, const Eigen::Vector3d & self_vel)
             0,      0,      0,      0,      0,      0, a * v2, b * v2,   0,   0,   0,
             0,      0,      0,      0,      0,      0, b * v2, c * v2,   0,   0,   0,
             0,      0,      0,      0,      0,      0,      0,      0,   0,   0,   0,
-            0,      0,      0,      0,      0,      0,      0,      0,   0, v_h,   0,
-            0,      0,      0,      0,      0,      0,      0,      0,   0,   0, v_h;
+            0,      0,      0,      0,      0,      0,      0,      0,   0, q_h,   0,
+            0,      0,      0,      0,      0,      0,      0,      0,   0,   0, q_h;
 
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
     Eigen::VectorXd x_prior = F * x;
@@ -140,21 +144,6 @@ Eigen::VectorXd OutpostTarget::predict_observation(const Eigen::VectorXd & x, in
   Eigen::VectorXd result(4);
   result << ypd[0], ypd[1], ypd[2], angle;
   return result;
-}
-
-// 计算观测噪声矩阵R（基于实际观测值）- 4维
-Eigen::MatrixXd OutpostTarget::compute_R(const solver::Armor_pose & armor_pose) const
-{
-  auto center_yaw = std::atan2(armor_pose.world_position[1], armor_pose.world_position[0]);
-  auto delta_angle = utils::limit_rad(armor_pose.world_orientation.yaw - center_yaw);
-
-  Eigen::VectorXd R_dig(4);
-  R_dig << 4e-3,   // yaw噪声
-           4e-3,   // pitch噪声
-           std::log(std::abs(delta_angle) + 1) + 1,  // distance噪声
-           std::log(std::abs(armor_pose.world_spherical.distance) + 1) / 200 + 9e-2;  // angle噪声
-
-  return R_dig.asDiagonal();
 }
 
 // 计算观测噪声矩阵R（基于预测观测值，参照 wust_vision 的 computeMeasurementCovariance）
@@ -237,41 +226,50 @@ int OutpostTarget::match_by_mahalanobis(const solver::Armor_pose & armor_pose)
     d2_list[0], d2_list[1], d2_list[2], best_id, min_d2, MATCH_GATE
   );
 
-  // 如果没有找到有效匹配（所有都超过门控）
-  if (best_id < 0) {
-    // 策略：选择马氏距离最小的有效ID，而不是默认保持当前ID
-    // 这对于 temp_lost 恢复后的 ID 切换非常重要
-    double min_valid_d2 = std::numeric_limits<double>::max();
-    int min_valid_id = -1;
-    for (int id = 0; id < ARMOR_NUM; id++) {
-      if (std::isfinite(d2_list[id]) && d2_list[id] < min_valid_d2) {
-        min_valid_d2 = d2_list[id];
-        min_valid_id = id;
-      }
-    }
+  // 如果找到门控内匹配，清零连续拒收计数
+  if (best_id >= 0) {
+    consecutive_rejects_ = 0;
+    return best_id;
+  }
 
-    if (min_valid_id >= 0) {
-      utils::logger()->warn(
-        "[OutpostTarget] 所有ID超过门控，选择最小马氏距离的ID={} (d2={:.2f})，而非保持ID={}",
-        min_valid_id, min_valid_d2, current_id_
-      );
-      best_id = min_valid_id;
-    } else {
-      utils::logger()->warn(
-        "[OutpostTarget] 无有效匹配，保持当前ID={}",
-        current_id_
-      );
-      best_id = current_id_;
+  // 所有槽位均超门控：1~2 帧偶发坏观测/误检直接拒收（返回 -1，仅预测不污染 EKF）；
+  // 连续超门控达到阈值（如 temp_lost 后相位偏移）时才放行最小有效 d2 重新捕获，防永久死锁。
+  ++consecutive_rejects_;
+  if (consecutive_rejects_ < MAX_CONSECUTIVE_GATE_REJECTS) {
+    utils::logger()->warn(
+      "[OutpostTarget] 所有ID超过门控({:.1f})，拒收本帧坏观测 (consecutive_rejects={}/{})",
+      MATCH_GATE, consecutive_rejects_, MAX_CONSECUTIVE_GATE_REJECTS);
+    return -1;
+  }
+
+  double min_valid_d2 = std::numeric_limits<double>::max();
+  int min_valid_id = -1;
+  for (int id = 0; id < ARMOR_NUM; id++) {
+    if (std::isfinite(d2_list[id]) && d2_list[id] < min_valid_d2) {
+      min_valid_d2 = d2_list[id];
+      min_valid_id = id;
     }
   }
 
-  return best_id;
+  if (min_valid_id >= 0) {
+    consecutive_rejects_ = 0;
+    utils::logger()->warn(
+      "[OutpostTarget] 连续{}帧超门控，以最小马氏距离ID={} (d2={:.2f})重捕获",
+      MAX_CONSECUTIVE_GATE_REJECTS, min_valid_id, min_valid_d2);
+    return min_valid_id;
+  }
+
+  utils::logger()->warn("[OutpostTarget] 无有限马氏距离匹配，拒收本帧观测");
+  return -1;
 }
 
 void OutpostTarget::update(const solver::Armor_pose & armor_pose)
 {
-  // 使用马氏距离匹配确定ID
+  // 使用马氏距离匹配确定ID（超门控坏观测返回 -1 拒收，避免污染 EKF）
   int id = match_by_mahalanobis(armor_pose);
+  if (id < 0) {
+    return;
+  }
 
   // 记录观测到的ID
   observed_ids_.insert(id);
@@ -300,17 +298,9 @@ void OutpostTarget::update_ypda(const solver::Armor_pose & armor_pose, int id)
 {
   Eigen::MatrixXd H = h_jacobian(ekf_.x, id);
 
-  auto center_yaw = std::atan2(armor_pose.world_position[1], armor_pose.world_position[0]);
-  auto delta_angle = utils::limit_rad(armor_pose.world_orientation.yaw - center_yaw);
-
-  // 4维观测噪声矩阵 R
-  Eigen::VectorXd R_dig(4);
-  R_dig << 4e-3,   // yaw噪声
-           4e-3,   // pitch噪声
-           log(std::abs(delta_angle) + 1) + 1,  // distance噪声
-           log(std::abs(armor_pose.world_spherical.distance) + 1) / 200 + 9e-2;  // angle噪声
-
-  Eigen::MatrixXd R = R_dig.asDiagonal();
+  // 4维观测噪声矩阵 R：与 match_by_mahalanobis 保持同一口径（修正原 distance/angle 噪声对调 Bug）
+  const Eigen::VectorXd z_pred = predict_observation(ekf_.x, id);
+  Eigen::MatrixXd R = compute_R_from_prediction(z_pred);
 
   // 观测函数 h(): 状态 -> [yaw, pitch, distance, angle]
   auto h = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {

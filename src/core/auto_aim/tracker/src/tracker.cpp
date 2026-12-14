@@ -574,6 +574,12 @@ bool Tracker::update_target(std::list<Armors> & armors,
   }
 
   mislabel_fallback_count_ = 0;
+  if (auto * outpost = std::get_if<predict::OutpostTarget>(&target_)) {
+    const int updates_before = outpost->ekf().update_count();
+    outpost->update(armor_pose);
+    // 门控拒收帧不计作有效更新，避免 detecting/temp_lost 状态机误转换
+    return outpost->ekf().update_count() > updates_before;
+  }
   std::visit([&armor_pose](auto & target) { target.update(armor_pose); }, target_);
 
   return true;

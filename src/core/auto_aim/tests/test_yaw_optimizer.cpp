@@ -248,6 +248,73 @@ void test_end_to_end_process_armor_oblique_noise(const app_config::AppConfig & c
   }
 }
 
+void test_distorted_fast_yaw_and_pnp_front_facing()
+{
+  // 覆盖 6 mm（k3=-1.52）与 8 mm（k3=-2.92 + 切向 p1/p2）两套实车级强畸变内参，含画幅边缘离轴工况
+  struct LensCase {
+    std::vector<double> focal;
+    std::vector<double> pp;
+    std::vector<double> dist;
+    std::vector<Eigen::Vector3d> positions;
+  };
+  const LensCase cases[] = {
+    {
+      {1200.0, 1200.0},
+      {720.0, 540.0},
+      {-0.148, 0.787, 0.0012, -0.0008, -1.522},
+      {Eigen::Vector3d(3.5, 1.35, 0.45), Eigen::Vector3d(5.0, -1.6, -0.3)},
+    },
+    {
+      {1800.0, 1800.0},
+      {640.0, 512.0},
+      {-0.120, 0.650, -0.0015, 0.0011, -2.920},
+      {Eigen::Vector3d(4.0, 1.15, 0.35), Eigen::Vector3d(5.5, -1.3, -0.2)},
+    },
+  };
+
+  for (const auto & lc : cases) {
+    auto cfg = make_solver_config({0.06, 0.0, 0.04});
+    cfg.camera_intri.focal_length = lc.focal;
+    cfg.camera_intri.principal_point = lc.pp;
+    cfg.camera_intri.disto_param = lc.dist;
+
+    solver::Solver solver(cfg);
+    solver.updateIMU(quat_from_ypr(0.15, -0.05, 0.0), 0.0);
+    auto * yopt = solver.getYawOptimizer();
+    auto * cc = solver.getCoordConverter();
+
+    for (const Eigen::Vector3d & world_pos : lc.positions) {
+      const double los = std::atan2(world_pos.y(), world_pos.x());
+      for (double rel_deg : {-48.4, 0.0, 52.7}) {
+        const double true_yaw = utils::limit_rad(los + rel_deg * kDeg2Rad);
+        const auto corners = yopt->reproject_armor_out(
+          world_pos, true_yaw, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+
+        // 1) 验证加速后的 optimize_yaw 在强畸变（含切向与负 k3）画幅边缘下仍精确恢复亚度级真值
+        const Eigen::Matrix3d bad_R =
+          utils::rotation_matrix_zyx(utils::limit_rad(true_yaw + M_PI), 15.0 * kDeg2Rad, 0.0);
+        const Eigen::Matrix3d opt_R = yopt->optimize_yaw(
+          world_pos, bad_R, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three, corners, *cc);
+        const double out_yaw = utils::eulers_zyx(opt_R)[0];
+        check_angle_near(out_yaw, true_yaw, 0.25, "distorted_fast_optimize_yaw");
+
+        // 2) 验证 solvePnPGeneric(IPPE) 始终选出相机前方且正面朝向相机的物理有效解
+        armor_auto_aim::Armor armor;
+        armor.name = armor_auto_aim::ArmorName::three;
+        armor.type = armor_auto_aim::ArmorType::small;
+        armor.points = corners;
+        (void)solver.processArmor(armor, 0.0);
+        const auto pnp = solver.getLastPnPResult();
+        check(pnp.success, "PnP should succeed on distorted valid corners");
+        check(pnp.camera_position.z() > 0.0, "PnP solution must be in front of camera");
+        check(
+          pnp.R_armor_to_camera.col(0).dot(pnp.camera_position) > 0.0,
+          "PnP solution armor front normal (-R.col(0)) must face camera");
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -259,6 +326,7 @@ int main(int argc, char ** argv)
     test_pi_wrap_boundary();
     test_oblique_75_deg_and_outpost();
     test_overhead_degenerate_fallback();
+    test_distorted_fast_yaw_and_pnp_front_facing();
     check(argc == 2, "configuration argument required");
     test_end_to_end_process_armor_oblique_noise(app_config::AppConfig::load(argv[1]));
     std::cout << "YawOptimizer regression scenarios passed" << std::endl;

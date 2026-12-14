@@ -60,9 +60,11 @@ private:
   static constexpr int ARMOR_NUM = 3;
   static constexpr double H_MAX_REASONABLE = 0.25;          // h最大合理值(米)
   static constexpr double MATCH_GATE = 10.0;                // 匹配门控阈值（参照wust_vision）
+  static constexpr int MAX_CONSECUTIVE_GATE_REJECTS = 3;    // 连续超门控达到此帧数时允许重捕获（防 temp_lost 恢复死锁）
 
   int switch_count_ = 0;
   int update_count_ = 0;
+  int consecutive_rejects_ = 0;
 
   bool is_switch_ = false;
   bool is_converged_ = false;
@@ -79,7 +81,6 @@ private:
   // 马氏距离匹配
   int match_by_mahalanobis(const solver::Armor_pose & armor_pose);
   Eigen::VectorXd predict_observation(const Eigen::VectorXd & x, int id) const;
-  Eigen::MatrixXd compute_R(const solver::Armor_pose & armor_pose) const;
   Eigen::MatrixXd compute_R_from_prediction(const Eigen::VectorXd & z_pred) const;  // 参照wust_vision
   double get_predicted_z(int id) const;  // 保留用于调试
 

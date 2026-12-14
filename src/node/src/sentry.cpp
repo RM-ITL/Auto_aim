@@ -351,30 +351,22 @@ int PipelineApp::run()
 
     if (enable_visualization_) {
       debug_packet.reprojected_armors.reserve(targets.size() * 4);
-    }
+      for (const auto & target : targets) {
+        const auto armor_xyza_list = std::visit(
+          [](const auto & t) { return t.armor_xyza_list(); }, target);
+        const auto armor_type = std::visit(
+          [](const auto & t) { return t.armor_type; }, target);
+        const auto target_name = std::visit(
+          [](const auto & t) { return t.name; }, target);
 
-    bool is_first_target = true;
-    for (const auto & target : targets) {
-      const auto armor_xyza_list = std::visit(
-        [](const auto & t) { return t.armor_xyza_list(); }, target);
-      const auto armor_type = std::visit(
-        [](const auto & t) { return t.armor_type; }, target);
-      const auto target_name = std::visit(
-        [](const auto & t) { return t.name; }, target);
+        const auto * normal_target = std::get_if<predict::Target>(&target);
+        for (std::size_t plate_id = 0; plate_id < armor_xyza_list.size(); ++plate_id) {
+          const auto & xyza = armor_xyza_list[plate_id];
+          Eigen::Vector3d world_point(xyza.x(), xyza.y(), xyza.z());
+          auto image_points =
+            yaw_optimizer_->reproject_armor_out(world_point, xyza[3], armor_type, target_name);
 
-      const auto * normal_target = std::get_if<predict::Target>(&target);
-      for (std::size_t plate_id = 0; plate_id < armor_xyza_list.size(); ++plate_id) {
-        const auto & xyza = armor_xyza_list[plate_id];
-        Eigen::Vector3d world_point(xyza.x(), xyza.y(), xyza.z());
-        auto image_points =
-          yaw_optimizer_->reproject_armor_out(world_point, xyza[3], armor_type, target_name);
-
-        if (image_points.size() == 4) {
-          if (is_first_target) {
-            is_first_target = false;
-          }
-
-          if (enable_visualization_) {
+          if (image_points.size() == 4) {
             Visualization vis_armor;
             std::copy(image_points.begin(), image_points.end(), vis_armor.corners.begin());
             vis_armor.name = target_name;

@@ -2,6 +2,7 @@
 #include <opencv2/core/eigen.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <cmath>
+#include <limits>
 
 #include "logger.hpp"
 
@@ -25,6 +26,7 @@ PnPSolver::PnPSolver(const app_config::CameraIntriConfig & config) {
     camera_matrix_.at<double>(0, 2) = principal_point[0];
     camera_matrix_.at<double>(1, 2) = principal_point[1];
     camera_matrix_.at<double>(2, 2) = 1.0;
+    camera_matrix_.convertTo(camera_matrix_f_, CV_32F);
 
     // disto_param: 与原 if (camera_params["disto_param"]) 守卫等价：
     // SubConfig 字段在缺字段时是 empty vector；empty 时填 5 个 0。
@@ -68,6 +70,7 @@ void PnPSolver::setCameraMatrix(const cv::Mat& camera_matrix) {
     if (camera_matrix_.type() != CV_64F) {
         camera_matrix_.convertTo(camera_matrix_, CV_64F);
     }
+    camera_matrix_.convertTo(camera_matrix_f_, CV_32F);
 }
 
 void PnPSolver::setDistortionCoeffs(const cv::Mat& dist_coeffs) {
@@ -94,67 +97,87 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
         
         // 选择世界坐标点
         const auto& world_points_float = (armor_type == ArmorType::big) ? PW_BIG : PW_SMALL;
-        
-        cv::Mat camera_matrix_f;
-        if (camera_matrix_.type() != CV_32F) {
-            camera_matrix_.convertTo(camera_matrix_f, CV_32F);
-        } else {
-            camera_matrix_f = camera_matrix_;
-        }
-        
-        // PnP求解
-        cv::Mat rvec, tvec;
-        bool pnp_success = cv::solvePnP(
+        const cv::Mat& camera_matrix_f = camera_matrix_f_.empty() ? camera_matrix_ : camera_matrix_f_;
+
+        // 使用 solvePnPGeneric(IPPE) 枚举多解并按“相机前方 + 装甲板正面朝向相机”消歧，
+        // 剔除相机背面/背向翻转解（PW_SMALL/PW_BIG 外法向为 -R.col(0)，
+        // 正面朝向相机等价于 (-R.col(0))·(-t) = R.col(0)·t > 0）；同侧镜像翻转由重投影误差与下游 YawOptimizer 消歧。
+        std::vector<cv::Mat> rvecs;
+        std::vector<cv::Mat> tvecs;
+        const int num_solutions = cv::solvePnPGeneric(
             world_points_float,
             undistorted_corners,
             camera_matrix_f,
             cv::Mat(),
-            rvec,
-            tvec,
+            rvecs,
+            tvecs,
             false,
             cv::SOLVEPNP_IPPE
         );
-        
-        if (!pnp_success) {
+
+        const int count = std::min({
+            num_solutions,
+            static_cast<int>(rvecs.size()),
+            static_cast<int>(tvecs.size())
+        });
+        if (count <= 0) {
             return result;
         }
-        
-        // 转换结果
-        cv::Mat rvec_d, tvec_d;
-        if (rvec.type() != CV_64F) {
-            rvec.convertTo(rvec_d, CV_64F);
-        } else {
-            rvec_d = rvec;
-        }
-        if (tvec.type() != CV_64F) {
-            tvec.convertTo(tvec_d, CV_64F);
-        } else {
-            tvec_d = tvec;
-        }
-        
-        cv::cv2eigen(tvec_d, result.camera_position);
-        
-        cv::Mat rmat;
-        cv::Rodrigues(rvec_d, rmat);
-        cv::cv2eigen(rmat, result.R_armor_to_camera);
 
-        // utils::logger()->debug("PnP求解成功");
-        // utils::logger()->debug("旋转向量 - x:{:.3f}, y:{:.3f}, z:{:.3f}", 
-        //     rvec_d.at<double>(0), rvec_d.at<double>(1), rvec_d.at<double>(2));
-            
-        // utils::logger()->debug("旋转矩阵：");
-        // for (int i = 0; i < 3; ++i) {
-        //     utils::logger()->debug("  [{:.3f}, {:.3f}, {:.3f}]", 
-        //         result.R_armor_to_camera.at<double>(i,0), result.R_armor_to_camera.at<double>(i,1), result.R_armor_to_camera.at<double>(i,2));
-        // }
-        // utils::logger()->debug("旋转矩阵：");
-        // for (int i = 0; i < 3; ++i) {
-        //     // 使用 Eigen 的括号运算符来访问矩阵元素
-        //     utils::logger()->debug("  [{:.3f}, {:.3f}, {:.3f}]", 
-        //         result.R_armor_to_camera(i,0), result.R_armor_to_camera(i,1), result.R_armor_to_camera(i,2));
-        // }
+        int best_front_idx = -1;
+        double best_front_err = std::numeric_limits<double>::infinity();
+        int best_any_idx = -1;
+        double best_any_err = std::numeric_limits<double>::infinity();
+        std::vector<Eigen::Vector3d> cand_positions(static_cast<size_t>(count));
+        std::vector<Eigen::Matrix3d> cand_rotations(static_cast<size_t>(count));
+        std::vector<double> cand_errors(static_cast<size_t>(count), std::numeric_limits<double>::infinity());
 
-    
+        for (int i = 0; i < count; ++i) {
+            cv::Mat rvec_d, tvec_d;
+            if (rvecs[i].type() != CV_64F) rvecs[i].convertTo(rvec_d, CV_64F);
+            else rvec_d = rvecs[i];
+            if (tvecs[i].type() != CV_64F) tvecs[i].convertTo(tvec_d, CV_64F);
+            else tvec_d = tvecs[i];
+
+            Eigen::Vector3d t_cam;
+            cv::cv2eigen(tvec_d, t_cam);
+            cv::Mat rmat;
+            cv::Rodrigues(rvec_d, rmat);
+            Eigen::Matrix3d R_a2c;
+            cv::cv2eigen(rmat, R_a2c);
+            if (!t_cam.allFinite() || !R_a2c.allFinite()) {
+                continue;
+            }
+
+            const double reproj_err = calculateReprojectionError(
+                world_points_float, undistorted_corners, rvecs[i], tvecs[i]);
+            if (!std::isfinite(reproj_err)) {
+                continue;
+            }
+
+            cand_positions[i] = t_cam;
+            cand_rotations[i] = R_a2c;
+            cand_errors[i] = reproj_err;
+
+            if (t_cam.z() > 0.0 && reproj_err < best_any_err) {
+                best_any_err = reproj_err;
+                best_any_idx = i;
+            }
+            if (t_cam.z() > 0.0 && R_a2c.col(0).dot(t_cam) > 0.0 && reproj_err < best_front_err) {
+                best_front_err = reproj_err;
+                best_front_idx = i;
+            }
+        }
+
+        const int chosen_idx = (best_front_idx >= 0) ? best_front_idx : best_any_idx;
+        if (chosen_idx < 0) {
+            return result;
+        }
+
+        result.camera_position = cand_positions[chosen_idx];
+        result.R_armor_to_camera = cand_rotations[chosen_idx];
+        const double chosen_reproj_err = cand_errors[chosen_idx];
+
         // 计算球坐标
         double distance = result.camera_position.norm();
         if (distance > 0) {
@@ -165,8 +188,7 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
             result.camera_spherical.timestamp = timestamp;
         }
         
-        result.reprojection_error = calculateReprojectionError(
-            world_points_float, undistorted_corners, rvec, tvec);
+        result.reprojection_error = chosen_reproj_err;
         
         // utils::logger()->debug(
         //     "重投影误差是:{:.2f}",
@@ -202,13 +224,7 @@ double PnPSolver::calculateReprojectionError(const std::vector<cv::Point3f>& wor
                                             const cv::Mat& rvec,
                                             const cv::Mat& tvec) const {
     std::vector<cv::Point2f> reprojected_points;
-    
-    cv::Mat camera_matrix_f;
-    if (camera_matrix_.type() != CV_32F) {
-        camera_matrix_.convertTo(camera_matrix_f, CV_32F);
-    } else {
-        camera_matrix_f = camera_matrix_;
-    }
+    const cv::Mat& camera_matrix_f = camera_matrix_f_.empty() ? camera_matrix_ : camera_matrix_f_;
     
     cv::projectPoints(world_points, rvec, tvec, 
                      camera_matrix_f, cv::Mat(), reprojected_points);
@@ -236,7 +252,8 @@ bool PnPSolver::validatePnPResult(const solver::PnPResult& result) const {
     
     if (!std::isfinite(result.camera_position.x()) || 
         !std::isfinite(result.camera_position.y()) || 
-        !std::isfinite(result.camera_position.z())) {
+        !std::isfinite(result.camera_position.z()) ||
+        result.camera_position.z() <= 0.0) {
         return false;
     }
     
