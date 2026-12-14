@@ -44,17 +44,34 @@ public:
   Eigen::Vector4d debug_xyza;
   Planner(const app_config::PlannerConfig & config);
 
-  // 子弹飞行时间补偿
-  Plan plan(predict::Target target, double bullet_speed);
+  // 子弹飞行时间补偿（支持可选自车世界系速度 self_vel，默认 Zero 100% 向后兼容）
+  Plan plan(
+    predict::Target target, double bullet_speed,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   // 系统延迟时间的补偿
   Plan plan(std::optional<predict::Target> target, double bullet_speed);
 
-  // OutpostTarget 接口
-  Plan plan(predict::OutpostTarget target, double bullet_speed);
+  // OutpostTarget 接口（同样支持可选自车速度前馈）
+  Plan plan(
+    predict::OutpostTarget target, double bullet_speed,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
   // 新增 TargetVariant 接口
-  Plan plan(TargetVariant target, double bullet_speed);
+  Plan plan(
+    TargetVariant target, double bullet_speed,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   Plan plan(std::optional<TargetVariant> target, double bullet_speed);
+  // 允许调用方注入参考时钟与自车世界系速度（实车默认 steady_clock::now() / Zero）
+  Plan plan(
+    std::optional<TargetVariant> target, double bullet_speed,
+    std::chrono::steady_clock::time_point now,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  // 控制是否在显式时钟重载中叠加挂钟 MPC 求解耗时补偿（实车默认 true；仿真时钟与离线单测可设 false 保确定性）
+  void set_compensate_compute_time(bool enabled)
+  {
+    compensate_compute_time_ = enabled;
+    if (!enabled) compute_lead_ = 0.0;
+  }
 
 private:
   int aim_sel_id_ = -1;
@@ -78,6 +95,7 @@ private:
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;  // 系统延迟时间的补偿
   double shoot_delay_;  // 拨盘发弹延迟(通信+拨弹+摩擦轮出膛)，与ω无关的物理常量
+  bool compensate_compute_time_ = true;  // 是否叠加挂钟 MPC 求解耗时 EMA
   double compute_lead_ = 0.0;  // MPC求解耗时的EMA估计(s)，用上一帧补这一帧(now→下发的compute空档)
   utils::PerformanceMonitor perf_;  // 统计 mpc_compute 耗时，定期打印
 
@@ -88,12 +106,16 @@ private:
   void setup_pitch_solver(const app_config::PlannerConfig & config);
 
   Eigen::Matrix<double, 2, 1> aim(const predict::Target & target, double bullet_speed);
-  // 轨迹生成过程中的连续预测
-  Trajectory get_trajectory(predict::Target & target, double yaw0, double bullet_speed);
+  // 轨迹生成过程中的连续预测（同步透传 self_vel，使 MPC 前馈包含自车平移产生的视在角速度）
+  Trajectory get_trajectory(
+    predict::Target & target, double yaw0, double bullet_speed,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
   // OutpostTarget 版本
   Eigen::Matrix<double, 2, 1> aim(const predict::OutpostTarget & target, double bullet_speed);
-  Trajectory get_trajectory(predict::OutpostTarget & target, double yaw0, double bullet_speed);
+  Trajectory get_trajectory(
+    predict::OutpostTarget & target, double yaw0, double bullet_speed,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 };
 
 }  // namespace auto_aim

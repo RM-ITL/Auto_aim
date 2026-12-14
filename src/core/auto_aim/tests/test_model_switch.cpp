@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "planner.hpp"
+#include "tracker.hpp"
 
 namespace
 {
@@ -229,6 +230,135 @@ void uv_recovery(const app_config::AppConfig & config)
   ypda.target.set_uv_context(&solver, false, 6.0, 0.10, 0.40);
   check(ypda.target.ekf().P(8, 8) > 0.5, "YPDA P_r remains unchanged when use_uv=false");
 }
+void tracker_mislabel_tolerance(const app_config::AppConfig & cfg)
+{
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  tracker::Tracker trk(cfg.tracker, solver);
+  auto * yaw_opt = solver.getYawOptimizer();
+  check(yaw_opt != nullptr, "YawOptimizer must be available");
+
+  const auto enemy_color = (cfg.tracker.enemy_color == "red")
+                             ? armor_auto_aim::Color::red
+                             : armor_auto_aim::Color::blue;
+  auto make_armor = [&](const Eigen::Vector3d & world_pos, double yaw,
+                        armor_auto_aim::ArmorName name, armor_auto_aim::ArmorType type) {
+    auto pts = yaw_opt->reproject_armor_out(world_pos, yaw, type, name);
+    check(pts.size() == 4, "synthetic armor projection must yield 4 corners");
+    armor_auto_aim::Armor a;
+    a.color = enemy_color;
+    a.name = name;
+    a.type = type;
+    a.rank = armor_auto_aim::Armor::getRankFromName(name);
+    a.points = pts;
+    a.center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+    a.center_norm = {a.center.x / 1440.0f, a.center.y / 1080.0f};
+    a.confidence = 0.95f;
+    a.is_valid = true;
+    return a;
+  };
+
+  auto now = Clock::now();
+  const Eigen::Vector3d pos_a(3.5, 0.0, 0.10);
+  // 连续 4 帧 3 号小装甲板进入稳定 tracking
+  for (int i = 0; i < 4; ++i) {
+    now += std::chrono::milliseconds(15);
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a, 0.0, armor_auto_aim::three, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    if (i >= 2) check(trk.state() == "tracking" && !res.empty(), "tracker enters tracking");
+  }
+
+  // 1) 单帧与连续第 2 帧数字误判为 five，但位置/朝向均在严格门控内 -> 应保持 tracking 不丢跟
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a + Eigen::Vector3d(0.01, 0.01, 0.0), 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    check(trk.state() == "tracking" && !res.empty(),
+          "single-frame numeric mislabel within 0.18m must preserve tracking");
+  }
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a + Eigen::Vector3d(0.01, 0.01, 0.0), 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    check(trk.state() == "tracking" && !res.empty(),
+          "second consecutive numeric mislabel within 0.18m preserves tracking");
+  }
+  // 连续第 3 帧仍未恢复精确 name 匹配 -> 必须触发连续回退上限拒连（防永久跨车劫持）
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a + Eigen::Vector3d(0.01, 0.01, 0.0), 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+    trk.track(dets, now, true);
+    check(trk.state() == "temp_lost",
+          "third consecutive mislabel fallback must be rejected to prevent permanent cross-car hijack");
+  }
+
+  // 恢复一帧精确 3 号匹配以清零连续回退计数，并记录当前 Solver 最近位姿
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a, 0.0, armor_auto_aim::three, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    check(trk.state() == "tracking" && !res.empty(), "exact match recovers tracking");
+  }
+  const double saved_last_pose_ts = solver.getLastpose().timestamp;
+
+  // 2) 另一辆 1.0 m 外的 five 车 -> 必须严门控拒连进入 temp_lost，且绝不污染 Solver 最近位姿
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a + Eigen::Vector3d(0.0, 1.0, 0.0), 0.0, armor_auto_aim::five, armor_auto_aim::small)};
+    trk.track(dets, now, true);
+    check(trk.state() == "temp_lost",
+          "distant mislabeled armor (>0.18m) must NOT hijack tracked target");
+    check(std::abs(solver.getLastpose().timestamp - saved_last_pose_ts) < 1e-9,
+          "rejected mislabel candidate must NOT pollute solver last_armor_pose_");
+  }
+
+  // 3) 即使贴近位置但误判为 outpost -> 必须拒连（特殊目标严格隔离）
+  now += std::chrono::milliseconds(15);
+  {
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_a, 0.0, armor_auto_aim::outpost, armor_auto_aim::small)};
+    trk.track(dets, now, true);
+    check(trk.state() == "temp_lost",
+          "outpost detection must NOT be associated to normal vehicle target");
+  }
+}
+
+void roi_hint_negative_k3_foldback_guard(const app_config::AppConfig & base_cfg)
+{
+  // 构造 8mm 强负 k3 (-2.92) 镜头参数，验证 45° 离轴目标被无畸变针孔视场门控拦截，绝不畸变翻折回画内
+  app_config::SolverConfig solver_cfg = base_cfg.solver;
+  solver_cfg.camera_intri.focal_length = {2400.0, 2400.0};
+  solver_cfg.camera_intri.principal_point = {720.0, 540.0};
+  solver_cfg.camera_intri.disto_param = {-0.08, 0.30, 0.0, 0.0, -2.92};
+  solver::Solver solver(solver_cfg);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+
+  // 构造标准目标位于相机光轴正前方 4.0 m -> 合法画内投影应返回有效 ROI 提示
+  Fixture f;
+  f.target.dual_model_enabled = false;
+  f.step({}, 0.02);
+  auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(f.target.ekf());
+  ekf.x << 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+  f.target.predict(0.0);
+  tracker::TargetVariant in_fov_var = f.target;
+  const auto hint_in = tracker::predict_roi_center_hint(in_fov_var, 0.0, solver, 1440, 1080);
+  check(hint_in.has_value() && hint_in->x > 500.0f && hint_in->x < 940.0f,
+        "in-FOV target must produce valid ROI hint");
+
+  // 将目标置于 45° 离轴（world X=3.0, Y=3.0 -> 光学系 x/z ≈ -1.0，针孔 u ≈ -1680 严重出画）
+  ekf.x << 3.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+  f.target.predict(0.0);
+  tracker::TargetVariant off_axis_var = f.target;
+  const auto hint_off = tracker::predict_roi_center_hint(off_axis_var, 0.0, solver, 1440, 1080);
+  check(!hint_off.has_value(),
+        "45-deg off-axis target under strong negative-k3 lens must be rejected by pinhole FOV gate");
+}
 void selection_hysteresis()
 {
   auto config = planner_config();
@@ -269,7 +399,10 @@ int main(int argc, char ** argv)
     static_dual(); recovery(); reject_false_recovery(); timing(); emergency(); planning();
     selection_hysteresis(); rotating_recovery();
     check(argc == 2, "configuration argument required");
-    uv_recovery(app_config::AppConfig::load(argv[1]));
+    const auto cfg = app_config::AppConfig::load(argv[1]);
+    uv_recovery(cfg);
+    tracker_mislabel_tolerance(cfg);
+    roi_hint_negative_k3_foldback_guard(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {

@@ -129,8 +129,10 @@ public:
     
   Target(double x, double vyaw, double radius, double h);
 
-  void predict(std::chrono::steady_clock::time_point t);
-  void predict(double dt);
+  void predict(
+    std::chrono::steady_clock::time_point t,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  void predict(double dt, const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   void update(const solver::Armor_pose & armor_pose);
   // 每帧序贯更新：一帧内把所有可见装甲板逐块喂进同一个 EKF（predict 已在外部调过一次）。
   void update(const std::vector<solver::Armor_pose> & armor_poses);

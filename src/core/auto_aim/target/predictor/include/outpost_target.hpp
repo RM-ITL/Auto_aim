@@ -38,8 +38,10 @@ public:
     double radius,
     Eigen::VectorXd P0_dig);
 
-  void predict(std::chrono::steady_clock::time_point t);
-  void predict(double dt);
+  void predict(
+    std::chrono::steady_clock::time_point t,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+  void predict(double dt, const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   void update(const solver::Armor_pose & armor_pose);
 
   Eigen::VectorXd ekf_x() const;

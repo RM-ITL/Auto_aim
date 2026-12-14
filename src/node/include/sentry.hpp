@@ -16,12 +16,14 @@
 #include <optional>
 
 #include <rclcpp/rclcpp.hpp>
+#include <nav_msgs/msg/odometry.hpp>
 
 #include "app_config/app_config.hpp"
 #include "bridge_time_sync.hpp"
 #include "camera.hpp"
 #include "detect_node.hpp"
 #include "imu_snapshot_buffer.hpp"
+#include "self_velocity_estimator.hpp"
 #include "solver_node.hpp"
 #include "thread_safe_queue.hpp"
 #include "tracker.hpp"
@@ -70,6 +72,7 @@ private:
   void visualization_loop();
   void planner_loop();
   void gimbal_state_callback(const autoaim_msgs::msg::GimbalState::SharedPtr msg);
+  void odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg);
   bool has_runtime_state() const;
   io::GimbalState runtime_state() const;
   // Direct 与 Bridge 模式均通过 ImuSnapshotBuffer 按图像曝光时刻插值，无有效样本时返回 nullopt（上层丢帧）。
@@ -95,6 +98,7 @@ private:
   rclcpp::Publisher<autoaim_msgs::msg::Target>::SharedPtr target_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::GimbalCmd>::SharedPtr gimbal_cmd_pub_;
   rclcpp::Subscription<autoaim_msgs::msg::GimbalState>::SharedPtr gimbal_state_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
 
   tools::ThreadSafeQueue<DebugPacket, true> visualization_queue{2};
   tools::ThreadSafeQueue<std::optional<tracker::TargetVariant>, true> target_queue{1};
@@ -151,6 +155,11 @@ private:
   mutable std::mutex bridge_warn_mutex_;
   mutable std::chrono::steady_clock::time_point bridge_last_interp_warn_{};
   std::chrono::steady_clock::time_point bridge_last_invalid_warn_{};
+  std::chrono::steady_clock::time_point odom_last_invalid_warn_{};
+
+  // 自车速度前馈补偿（边走边打）：默认关闭，显式开启后订阅 /odom 并经安全门控注入 Tracker/Planner
+  bool enable_self_vel_comp_{false};
+  std::unique_ptr<utils::SelfVelocityEstimator> self_vel_estimator_;
 };
 
 }  // namespace Application

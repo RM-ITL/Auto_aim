@@ -100,7 +100,7 @@ void SingleArmorModel::reinit(
   }
 }
 
-void SingleArmorModel::predict(double dt)
+void SingleArmorModel::predict(double dt, const Eigen::Vector3d & self_vel)
 {
   if (!initialized_) {
     return;
@@ -109,6 +109,12 @@ void SingleArmorModel::predict(double dt)
   x_filter_.predict(dt, kPositionAccelVariance);
   y_filter_.predict(dt, kPositionAccelVariance);
   z_filter_.predict(dt, kPositionAccelVariance);
+  if (self_vel.allFinite() && self_vel.squaredNorm() > 0.0) {
+    // 已知自车世界系位移作为确定性控制输入扣除，使滤波器速度状态始终估计纯敌方大地绝对速度
+    x_filter_.x[0] -= self_vel.x() * dt;
+    y_filter_.x[0] -= self_vel.y() * dt;
+    z_filter_.x[0] -= self_vel.z() * dt;
+  }
   yaw_filter_.predict(dt, kYawAccelVariance);
   yaw_filter_.x[0] = utils::limit_rad(yaw_filter_.x[0]);
   stale_frames_++;

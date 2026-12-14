@@ -421,7 +421,7 @@ install(
 if(BUILD_TESTING)
   enable_testing()
   add_executable(test_model_switch tests/test_model_switch.cpp)
-  target_link_libraries(test_model_switch PRIVATE auto_aim_predictor auto_aim_planner)
+  target_link_libraries(test_model_switch PRIVATE auto_aim_predictor auto_aim_planner auto_aim_tracker)
   add_test(NAME test_model_switch COMMAND test_model_switch
     ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
 
@@ -439,6 +439,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_corner_refine PRIVATE auto_aim_detected app_config::app_config)
   add_test(NAME test_corner_refine COMMAND test_corner_refine
     ${CMAKE_CURRENT_SOURCE_DIR}/../../..)
+
+  add_executable(test_moving_shoot_closed_loop tests/test_moving_shoot_closed_loop.cpp)
+  target_link_libraries(test_moving_shoot_closed_loop PRIVATE
+    auto_aim_tracker auto_aim_planner auto_aim_shooter auto_aim_solver utils::utils app_config::app_config)
+  add_test(NAME test_moving_shoot_closed_loop COMMAND test_moving_shoot_closed_loop
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../config/sim.yaml)
 endif()
 
 ament_package()

@@ -115,15 +115,18 @@ Target::Target(double x, double vyaw, double radius, double h) : armor_num_(4)
   refresh_output_cache();
 }
 
-void Target::predict(std::chrono::steady_clock::time_point t)
+void Target::predict(
+  std::chrono::steady_clock::time_point t, const Eigen::Vector3d & self_vel)
 {
   auto dt = utils::delta_time(t, t_);
-  predict(dt);
+  predict(dt, self_vel);
   t_ = t;
 }
 
-void Target::predict(double dt)
+void Target::predict(double dt, const Eigen::Vector3d & self_vel)
 {
+  const Eigen::Vector3d safe_self_vel =
+    self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
   // 状态转移矩阵
   Eigen::MatrixXd F(11, 11);
   F << 1, dt,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -164,9 +167,15 @@ void Target::predict(double dt)
   Q(10, 10) = q_h * std::abs(dt);  // Planner 会传负 dt 反向预测，方差增量取绝对值
   // Q(8, 8) = 0.001;
   // Q(9, 9) = 0.01;
-  // 防止夹角求和出现异常值
+  // 防止夹角求和出现异常值；同步以已知自车速度 -v_self * dt 作为确定性控制输入，
+  // 使 EKF 速度状态始终估计敌方大地绝对速度，免疫自车加减速与拐弯导致的 NIS 飙升。
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
     Eigen::VectorXd x_prior = F * x;
+    if (safe_self_vel.squaredNorm() > 0.0) {
+      x_prior[0] -= safe_self_vel.x() * dt;
+      x_prior[2] -= safe_self_vel.y() * dt;
+      x_prior[4] -= safe_self_vel.z() * dt;
+    }
     x_prior[6] = utils::limit_rad(x_prior[6]);
     return x_prior;
   };
@@ -181,7 +190,7 @@ void Target::predict(double dt)
     vehicle_ekf_.P.col(10) *= s;
   }
 
-  armor_model_.predict(dt);  // 未初始化时内部直接返回
+  armor_model_.predict(dt, safe_self_vel);  // 未初始化时内部直接返回
 
   // 只有正向的跟踪预测推进切换计数；Planner/Aimer 在副本上做的超前/回退预测不计入。
   if (dt > 0.0) frames_since_last_switch_++;

@@ -40,21 +40,24 @@ Planner::Planner(const app_config::PlannerConfig & config)
   setup_pitch_solver(config);
 }
 
-// 子弹飞行时间补偿
-Plan Planner::plan(predict::Target target, double bullet_speed)
+// 子弹飞行时间补偿（含可选自车世界系速度 self_vel：弹丸出膛继承 v_self，
+// d_eff(t_f) = r(t_0) + (v_enemy - v_self)*t_f + delta_plate(theta_0 + omega*t_f)）
+Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vector3d & self_vel)
 {
+  const Eigen::Vector3d safe_self_vel =
+    self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
   // 0. Check bullet speed (显式拦截 NaN/Inf，避免非有限值绕过区间比较污染弹道)
   if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
     bullet_speed = 22.0;
   }
 
-  // 1. Predict fly_time（3 轮不动点迭代闭合飞行时间与目标位移，收敛阈 1 ms，强拦截非有限/零距/发散飞时）
+  // 1. Predict fly_time（最多 10 轮不动点迭代闭合飞行时间、目标位移与自车出膛速度叠加，收敛阈 0.1 ms 早停）
   constexpr double kMinPlanDistance = 1e-3;
   constexpr double kMaxFlyTime = 2.0;
   double fly_time = 0.0;
-  for (int iter = 0; iter < 3; ++iter) {
+  for (int iter = 0; iter < 10; ++iter) {
     predict::Target pred = target;
-    if (fly_time > 0.0) pred.predict(fly_time);
+    if (fly_time > 0.0) pred.predict(fly_time, safe_self_vel);
     Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
     double min_dist = 1e10;
     const auto plates = pred.armor_xyza_list();
@@ -77,11 +80,11 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
       return {false};
     }
     const double next_fly_time = bullet_traj.fly_time;
-    const bool converged = std::abs(next_fly_time - fly_time) < 1e-3;
+    const bool converged = std::abs(next_fly_time - fly_time) < 1e-4;
     fly_time = next_fly_time;
     if (converged) break;
   }
-  target.predict(fly_time);
+  target.predict(fly_time, safe_self_vel);
 
   // 2. Get trajectory
   double yaw0;
@@ -95,7 +98,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
     plan_aim_id = aim_sel_id_;
     aim_plate_dist = debug_xyza.head<2>().norm();
     aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
-    traj = get_trajectory(target, yaw0, bullet_speed);
+    traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     reset_selection();
@@ -151,31 +154,13 @@ Plan Planner::plan(predict::Target target, double bullet_speed)
   return plan;
 }
 
-// 系统延迟时间的补偿
+// 系统延迟时间的补偿（委托给 TargetVariant 统一实现，共享 lead_time 护栏与 compute_lead_ 逻辑）
 Plan Planner::plan(std::optional<predict::Target> target, double bullet_speed)
 {
   if (!target.has_value()) { reset_selection(); return {false}; }
-
-  auto t_entry = std::chrono::steady_clock::now();  // 掐表起点(=预测参考时刻)，用于自测本帧MPC求解耗时
-
-  double delay_time =
-    std::abs(target->ekf_x()[7]) > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
-  // compute_lead_：用上一帧实测的求解耗时，补偿 now→下发 的 MPC compute 空档
-  double lead_time = delay_time + shoot_delay_ + compute_lead_;
-
-  auto future = t_entry + std::chrono::microseconds(int(lead_time * 1e6));
-
-  target->predict(future);
-
-  auto result = plan(*target, bullet_speed);
-
-  // 本帧求解耗时 → EMA 更新(留给下一帧) + 交给 PerformanceMonitor 定期打印
-  double this_compute =
-    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_entry).count();
-  compute_lead_ = 0.9 * compute_lead_ + 0.1 * this_compute;
-  perf_.record("mpc_compute", static_cast<uint64_t>(this_compute * 1e6));
-
-  return result;
+  std::optional<TargetVariant> variant = std::move(*target);
+  return plan(
+    std::move(variant), bullet_speed, std::chrono::steady_clock::now(), Eigen::Vector3d::Zero());
 }
 
 void Planner::setup_yaw_solver(const app_config::PlannerConfig & config)
@@ -367,18 +352,19 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double 
 }
 
 // 轨迹生成中的连续预测
-Trajectory Planner::get_trajectory(predict::Target & target, double yaw0, double bullet_speed)
+Trajectory Planner::get_trajectory(
+  predict::Target & target, double yaw0, double bullet_speed, const Eigen::Vector3d & self_vel)
 {
   Trajectory traj;
 
-  target.predict(-DT * (HALF_HORIZON + 1));
+  target.predict(-DT * (HALF_HORIZON + 1), self_vel);
   auto yaw_pitch_last = aim(target, bullet_speed);
 
-  target.predict(DT);  // [0] = -HALF_HORIZON * DT -> [HHALF_HORIZON] = 0
+  target.predict(DT, self_vel);  // [0] = -HALF_HORIZON * DT -> [HALF_HORIZON] = 0
   auto yaw_pitch = aim(target, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT);
+    target.predict(DT, self_vel);
     auto yaw_pitch_next = aim(target, bullet_speed);
 
     auto yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
@@ -395,36 +381,50 @@ Trajectory Planner::get_trajectory(predict::Target & target, double yaw0, double
 
 // ============ OutpostTarget 版本的实现 ============
 
-Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
+Plan Planner::plan(
+  predict::OutpostTarget target, double bullet_speed, const Eigen::Vector3d & self_vel)
 {
   reset_selection();
+  const Eigen::Vector3d safe_self_vel =
+    self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
   // 0. Check bullet speed (显式拦截 NaN/Inf)
   if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
     bullet_speed = 22.0;
   }
 
-  // 1. Predict fly_time
-  Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
-  auto min_dist = 1e10;
-  for (auto & xyza : target.armor_xyza_list()) {
-    if (!xyza.allFinite()) continue;
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
+  // 1. Predict fly_time（与普通 Target 统一：最多 10 轮不动点迭代闭合飞行时间与自车出膛速度叠加）
+  constexpr double kMinPlanDistance = 1e-3;
+  constexpr double kMaxFlyTime = 2.0;
+  double fly_time = 0.0;
+  for (int iter = 0; iter < 10; ++iter) {
+    predict::OutpostTarget pred = target;
+    if (fly_time > 0.0) pred.predict(fly_time, safe_self_vel);
+    Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
+    double min_dist = 1e10;
+    for (const auto & xyza : pred.armor_xyza_list()) {
+      if (!xyza.allFinite()) continue;
+      const double dist = xyza.head<2>().norm();
+      if (dist < min_dist) {
+        min_dist = dist;
+        xyz = xyza.head<3>();
+      }
     }
+    if (!std::isfinite(min_dist) || min_dist <= kMinPlanDistance || min_dist >= 1e10 || !xyz.allFinite()) {
+      return {false};
+    }
+    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+    if (
+      bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
+      !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
+      bullet_traj.fly_time > kMaxFlyTime) {
+      return {false};
+    }
+    const double next_fly_time = bullet_traj.fly_time;
+    const bool converged = std::abs(next_fly_time - fly_time) < 1e-4;
+    fly_time = next_fly_time;
+    if (converged) break;
   }
-  if (!std::isfinite(min_dist) || min_dist <= 1e-3 || min_dist >= 1e10 || !xyz.allFinite()) {
-    return {false};
-  }
-  auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
-  if (
-    bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
-    !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
-    bullet_traj.fly_time > 2.0) {
-    return {false};
-  }
-  target.predict(bullet_traj.fly_time);
+  target.predict(fly_time, safe_self_vel);
 
   // 2. Get trajectory
   double yaw0;
@@ -437,7 +437,7 @@ Plan Planner::plan(predict::OutpostTarget target, double bullet_speed)
     plan_aim_id = aim_sel_id_;
     aim_plate_dist = debug_xyza.head<2>().norm();
     aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
-    traj = get_trajectory(target, yaw0, bullet_speed);
+    traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable outpost target {:.2f}", bullet_speed);
     return {false};
@@ -518,18 +518,20 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, 
   return {utils::limit_rad(azim + yaw_offset_), -bullet_traj.pitch - pitch_offset_};
 }
 
-Trajectory Planner::get_trajectory(predict::OutpostTarget & target, double yaw0, double bullet_speed)
+Trajectory Planner::get_trajectory(
+  predict::OutpostTarget & target, double yaw0, double bullet_speed,
+  const Eigen::Vector3d & self_vel)
 {
   Trajectory traj;
 
-  target.predict(-DT * (HALF_HORIZON + 1));
+  target.predict(-DT * (HALF_HORIZON + 1), self_vel);
   auto yaw_pitch_last = aim(target, bullet_speed);
 
-  target.predict(DT);
+  target.predict(DT, self_vel);
   auto yaw_pitch = aim(target, bullet_speed);
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT);
+    target.predict(DT, self_vel);
     auto yaw_pitch_next = aim(target, bullet_speed);
 
     auto yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
@@ -546,37 +548,56 @@ Trajectory Planner::get_trajectory(predict::OutpostTarget & target, double yaw0,
 
 // ============ TargetVariant 版本的实现 ============
 
-Plan Planner::plan(TargetVariant target, double bullet_speed)
+Plan Planner::plan(TargetVariant target, double bullet_speed, const Eigen::Vector3d & self_vel)
 {
-  return std::visit([this, bullet_speed](auto & t) {
-    return this->plan(t, bullet_speed);
+  return std::visit([this, bullet_speed, &self_vel](auto & t) {
+    return this->plan(t, bullet_speed, self_vel);
   }, target);
 }
 
 Plan Planner::plan(std::optional<TargetVariant> target, double bullet_speed)
 {
+  return plan(
+    std::move(target), bullet_speed, std::chrono::steady_clock::now(), Eigen::Vector3d::Zero());
+}
+
+Plan Planner::plan(
+  std::optional<TargetVariant> target, double bullet_speed,
+  std::chrono::steady_clock::time_point now,
+  const Eigen::Vector3d & self_vel)
+{
   if (!target.has_value()) { reset_selection(); return {false}; }
 
-  auto t_entry = std::chrono::steady_clock::now();  // 掐表起点(=预测参考时刻)，用于自测本帧MPC求解耗时
+  const Eigen::Vector3d safe_self_vel =
+    self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
+  auto t_wall_entry = std::chrono::steady_clock::now();
 
   // 使用 std::visit 获取 ekf_x
   double omega = std::visit([](auto & t) { return std::abs(t.ekf_x()[7]); }, *target);
   double delay_time = omega > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
-  // compute_lead_：用上一帧实测的求解耗时，补偿 now→下发 的 MPC compute 空档
-  double lead_time = delay_time + shoot_delay_ + compute_lead_;
+  // compute_lead_：仅在启用挂钟补偿时（实车默认开启）叠加 MPC 求解耗时 EMA；仿真时钟/离线单测关闭以保严格确定性
+  const double active_compute_lead = compensate_compute_time_ ? compute_lead_ : 0.0;
+  double lead_time = delay_time + shoot_delay_ + active_compute_lead;
+  if (!std::isfinite(lead_time)) {
+    lead_time = 0.0;
+  } else {
+    lead_time = std::clamp(lead_time, -1.0, 2.0);
+  }
 
-  auto future = t_entry + std::chrono::microseconds(int(lead_time * 1e6));
+  auto future = now + std::chrono::microseconds(static_cast<int64_t>(std::llround(lead_time * 1e6)));
 
-  // 使用 std::visit 调用 predict
-  std::visit([&future](auto & t) { t.predict(future); }, *target);
+  // 延迟预判步同步扣除自车在 lead_time 内的位移（普通 Target 与 OutpostTarget 统一注入 self_vel）
+  std::visit([&future, &safe_self_vel](auto & t) { t.predict(future, safe_self_vel); }, *target);
 
-  auto result = plan(*target, bullet_speed);
+  auto result = plan(*target, bullet_speed, safe_self_vel);
 
-  // 本帧求解耗时 → EMA 更新(留给下一帧) + 交给 PerformanceMonitor 定期打印
-  double this_compute =
-    std::chrono::duration<double>(std::chrono::steady_clock::now() - t_entry).count();
-  compute_lead_ = 0.9 * compute_lead_ + 0.1 * this_compute;
-  perf_.record("mpc_compute", static_cast<uint64_t>(this_compute * 1e6));
+  if (compensate_compute_time_) {
+    // 本帧求解耗时 → EMA 更新(留给下一帧) + 交给 PerformanceMonitor 定期打印
+    double this_compute =
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t_wall_entry).count();
+    compute_lead_ = 0.9 * compute_lead_ + 0.1 * this_compute;
+    perf_.record("mpc_compute", static_cast<uint64_t>(this_compute * 1e6));
+  }
 
   return result;
 }

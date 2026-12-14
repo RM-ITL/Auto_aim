@@ -3,8 +3,10 @@
 
 #include <Eigen/Dense>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <list>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -23,12 +25,91 @@ namespace tracker
 using Armors = armor_auto_aim::Armor;
 using TargetVariant = std::variant<predict::Target, predict::OutpostTarget>;
 
+/// 基于 EKF 目标状态与本帧最新云台姿态（须先调用 solver.updateIMU）重投影生成 1:1 动态 ROI 中心提示：
+/// 彻底免疫单帧数字误判、受击闪烁与友军/他车占窗，并消除云台急甩时的 1 帧像素滞后。
+inline std::optional<cv::Point2f> predict_roi_center_hint(
+  const TargetVariant & target,
+  double dt_s,
+  solver::Solver & solver,
+  int img_cols,
+  int img_rows,
+  const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero())
+{
+  auto * yaw_opt = solver.getYawOptimizer();
+  auto * cc = solver.getCoordConverter();
+  if (!yaw_opt || !cc || img_cols <= 0 || img_rows <= 0 ||
+      !std::isfinite(dt_s) || dt_s < -0.05 || dt_s > 0.25) {
+    return std::nullopt;
+  }
+
+  TargetVariant pred = target;
+  if (std::abs(dt_s) > 1e-6) {
+    std::visit([dt_s, &self_vel](auto & t) { t.predict(dt_s, self_vel); }, pred);
+  }
+
+  const auto plates = std::visit([](const auto & t) { return t.armor_xyza_list(); }, pred);
+  const auto armor_type = std::visit([](const auto & t) { return t.armor_type; }, pred);
+  const auto target_name = std::visit([](const auto & t) { return t.name; }, pred);
+  const auto * normal = std::get_if<predict::Target>(&pred);
+
+  int best_idx = -1;
+  double best_cos = -2.0;
+  for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
+    if (normal && normal->single_plate_mode && i != normal->last_id) continue;
+    if (!plates[i].allFinite()) continue;
+    const double d_xy = std::hypot(plates[i][0], plates[i][1]);
+    if (!std::isfinite(d_xy) || d_xy <= 1e-3) continue;
+    const double cos_inc =
+      (plates[i][0] * std::cos(plates[i][3]) + plates[i][1] * std::sin(plates[i][3])) / d_xy;
+    if (cos_inc > best_cos) {
+      best_cos = cos_inc;
+      best_idx = i;
+    }
+  }
+  if (best_idx < 0 || best_cos <= 0.0) {
+    return std::nullopt;
+  }
+
+  const Eigen::Vector3d world_pt = plates[best_idx].head<3>();
+  const Eigen::Vector3d cam_pt =
+    cc->transform(world_pt, solver::CoordinateFrame::WORLD, solver::CoordinateFrame::CAMERA);
+  if (!cam_pt.allFinite() || cam_pt.z() <= 0.2) {
+    return std::nullopt;
+  }
+  // 无畸变针孔视场门控：杜绝强负 k3 镜头（如 6mm/8mm）对视场外 40°–50° 目标发生径向畸变翻折假投影
+  const cv::Mat & K = solver.getCameraMatrix();
+  if (K.rows == 3 && K.cols == 3 && K.type() == CV_64F) {
+    const double u_pinhole = K.at<double>(0, 0) * (cam_pt.x() / cam_pt.z()) + K.at<double>(0, 2);
+    const double v_pinhole = K.at<double>(1, 1) * (cam_pt.y() / cam_pt.z()) + K.at<double>(1, 2);
+    if (!std::isfinite(u_pinhole) || !std::isfinite(v_pinhole) ||
+        u_pinhole < -160.0 || u_pinhole > static_cast<double>(img_cols) + 160.0 ||
+        v_pinhole < -160.0 || v_pinhole > static_cast<double>(img_rows) + 160.0) {
+      return std::nullopt;
+    }
+  }
+
+  const auto pts = yaw_opt->reproject_armor_out(world_pt, plates[best_idx][3], armor_type, target_name);
+  if (pts.size() != 4) {
+    return std::nullopt;
+  }
+  const cv::Point2f center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+  if (!std::isfinite(center.x) || !std::isfinite(center.y)) {
+    return std::nullopt;
+  }
+  if (center.x < -160.0f || center.x > static_cast<float>(img_cols) + 160.0f ||
+      center.y < -160.0f || center.y > static_cast<float>(img_rows) + 160.0f) {
+    return std::nullopt;
+  }
+  return center;
+}
+
 class Tracker
 {
 public:
   Tracker(const app_config::TrackerConfig & config, solver::Solver & solver);
 
   std::string state() const;
+  armor_auto_aim::Color enemy_color() const { return enemy_color_; }
 
   // // 获取最近1秒的识别率 (0.0 ~ 1.0)
   // double detection_rate() const;
@@ -36,7 +117,8 @@ public:
   std::list<TargetVariant> track(
     std::list<Armors> & armors,
     std::chrono::steady_clock::time_point t,
-    bool use_enemy_color = true);
+    bool use_enemy_color = true,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
 private:
   solver::Solver & solver_;
@@ -80,6 +162,7 @@ private:
   // 目标管理 - 使用 variant 支持两种目标类型
   TargetVariant target_;
   bool is_tracking_outpost_ = false;
+  int mislabel_fallback_count_ = 0;  // 连续单帧数字误判容错计数器（防永久跨车劫持）
   std::chrono::steady_clock::time_point last_timestamp_;
 
   // // 识别率统计 (滑动窗口)
@@ -91,7 +174,8 @@ private:
   bool set_target(std::list<Armors> & armors,
                   std::chrono::steady_clock::time_point t);
   bool update_target(std::list<Armors> & armors,
-                     std::chrono::steady_clock::time_point t);
+                     std::chrono::steady_clock::time_point t,
+                     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 };
 
 }  // namespace tracker

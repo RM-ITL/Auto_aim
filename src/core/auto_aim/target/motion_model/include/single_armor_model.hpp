@@ -31,7 +31,7 @@ public:
     const Eigen::Vector3d & armor_velocity,
     double yaw_rate);
 
-  void predict(double dt);
+  void predict(double dt, const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
   void update(const solver::Armor_pose & armor_pose, int observed_id);
 
   Eigen::Vector4d xyza() const;

@@ -49,15 +49,18 @@ OutpostTarget::OutpostTarget(
   observed_ids_.insert(0);
 }
 
-void OutpostTarget::predict(std::chrono::steady_clock::time_point t)
+void OutpostTarget::predict(
+  std::chrono::steady_clock::time_point t, const Eigen::Vector3d & self_vel)
 {
   auto dt = utils::delta_time(t, t_);
-  predict(dt);
+  predict(dt, self_vel);
   t_ = t;
 }
 
-void OutpostTarget::predict(double dt)
+void OutpostTarget::predict(double dt, const Eigen::Vector3d & self_vel)
 {
+  const Eigen::Vector3d safe_self_vel =
+    self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
   // 状态转移矩阵
   Eigen::MatrixXd F(11, 11);
   F << 1, dt,  0,  0,  0,  0,  0,  0,  0,  0,  0,
@@ -98,8 +101,14 @@ void OutpostTarget::predict(double dt)
 
   auto f = [&](const Eigen::VectorXd & x) -> Eigen::VectorXd {
     Eigen::VectorXd x_prior = F * x;
+    if (safe_self_vel.squaredNorm() > 0.0) {
+      // 扣除已知自车位移作为确定性控制输入，使前哨站大地速度状态稳定收敛在 0，防止移动中撞穿马氏门控
+      x_prior[0] -= safe_self_vel.x() * dt;
+      x_prior[2] -= safe_self_vel.y() * dt;
+      x_prior[4] -= safe_self_vel.z() * dt;
+    }
     x_prior[6] = utils::limit_rad(x_prior[6]);
-    return x_prior; 
+    return x_prior;
   };
 
   // 前哨站转速限制

@@ -135,6 +135,8 @@ int main(int argc, char ** argv)
     solver::Solver debug_solver(app_config.solver);
     auto tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
     auto planner = std::make_unique<plan::Planner>(app_config.planner);
+    // sim_node 统一以仿真物理时钟 sim_time 驱动规划，禁用挂钟 compute_lead_ 避免时间轴混叠
+    planner->set_compensate_compute_time(false);
     auto shooter = std::make_unique<shooter::Shooter>(app_config.shooter);
     std::unique_ptr<armor_auto_aim::Detector> detector;
     if (mode == "image") detector = std::make_unique<armor_auto_aim::Detector>(app_config.detector);
@@ -158,10 +160,67 @@ int main(int argc, char ** argv)
     std::uint64_t named_window = 0, pnp_fail_window = 0;
     std::map<std::string, std::uint64_t> mismatch_window;  // "name/type" → 次数
 
+    // 图像模式下异步感知 + 高频控制状态（与实车 sentry_node 100 Hz planner_loop 同构）
+    // 统一使用仿真物理时钟 sim_time 映射到单调 time_point，消除 GPU readback 慢动作造成的 wall/sim 时钟漂移
+    auto sim_tp = [&](double sim_time_s) {
+      const double safe_s = (std::isfinite(sim_time_s) && sim_time_s > 0.0) ? sim_time_s : 0.0;
+      return start + std::chrono::duration_cast<Clock::duration>(
+                       std::chrono::duration<double>(safe_s));
+    };
+    std::optional<tracker::TargetVariant> latest_target;
+    Clock::time_point latest_target_time = start;
+    std::optional<cv::Point2f> last_matched_center;
+    int roi_temp_lost_frames = 0;
+
+    auto sync_context_generation = [&]() -> bool {
+      if (tracking_generation == client.context_generation()) {
+        return false;
+      }
+      const bool changed = (tracking_generation != 0);
+      if (changed) {
+        tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
+        last_state = "lost";
+        latest_target.reset();
+        last_matched_center.reset();
+        roi_temp_lost_frames = 0;
+        utils::logger()->info("[Sim] Context changed; discarded the old tracking target");
+      }
+      tracking_generation = client.context_generation();
+      return changed;
+    };
+
+    auto dispatch_control = [&](const std::optional<tracker::TargetVariant> & target_opt,
+                                Clock::time_point ctrl_now) {
+      io::GimbalState gs{};
+      gs.yaw = static_cast<float>(client.gimbal_yaw());
+      gs.pitch = static_cast<float>(client.gimbal_pitch());
+      gs.yaw_vel = static_cast<float>(client.gimbal_yaw_vel());
+      gs.pitch_vel = static_cast<float>(client.gimbal_pitch_vel());
+      gs.bullet_speed = static_cast<float>(client.bullet_speed());
+
+      auto plan = planner->plan(target_opt, gs.bullet_speed, ctrl_now);
+      bool fire = false;
+      if (allow_fire && target_opt.has_value())
+        fire = plan.fire && shooter->checkfire(
+          plan.yaw, plan.pitch, gs, target_opt.value(),
+          plan.aim_plate_dist, plan.aim_plate_cos_inc);
+
+      const bool safe = plan.control && std::isfinite(plan.yaw) && std::isfinite(plan.pitch);
+      const bool live = safe && client.fresh() && !client.paused() && client.enabled();
+      if (safe)
+        client.send(
+          true, fire, plan.yaw, plan.pitch, plan.yaw_vel, plan.pitch_vel, plan.yaw_acc,
+          plan.pitch_acc);
+      else
+        client.send(false, false, gs.yaw, gs.pitch);
+      return std::tuple<plan::Plan, io::GimbalState, bool, bool, bool>{plan, gs, safe, live, fire};
+    };
+
     // 单次闭环：解算姿态 → 跟踪 → 规划 → 火控判定 → 下发绝对目标角。
     auto cycle = [&](std::list<Armor> & armors, const Eigen::Quaterniond & q,
-                     Clock::time_point now, bool use_color, const sim::Json & observation) {
-      const double t_sec = utils::delta_time(now, start);
+                     Clock::time_point obs_tp, Clock::time_point ctrl_tp,
+                     bool use_color, const sim::Json & observation) {
+      const double t_sec = utils::delta_time(obs_tp, start);
       solver->updateIMU(q, t_sec);
       // tracker 会就地按 enemy_color 过滤，先统计输入，便于区分「检不出」「颜色不符」「编号/类型误判」。
       ++frames_window;
@@ -178,33 +237,31 @@ int main(int argc, char ** argv)
       }
       const bool had_armor = !armors.empty();
       const auto detections = armors;  // Keep unfiltered input for the client overlay.
-      auto targets = tracker->track(armors, now, use_color);
+      auto targets = tracker->track(armors, obs_tp, use_color);
       if (had_armor && !solver->getLastPnPResult().success) ++pnp_fail_window;
       std::optional<tracker::TargetVariant> target;
       if (!targets.empty()) target = targets.front();
+      latest_target = target;
+      latest_target_time = obs_tp;
 
-      io::GimbalState gs{};
-      gs.yaw = static_cast<float>(client.gimbal_yaw());
-      gs.pitch = static_cast<float>(client.gimbal_pitch());
-      gs.yaw_vel = static_cast<float>(client.gimbal_yaw_vel());
-      gs.pitch_vel = static_cast<float>(client.gimbal_pitch_vel());
-      gs.bullet_speed = static_cast<float>(client.bullet_speed());
+      const std::string cur_st = tracker->state();
+      if (target.has_value() && (cur_st == "tracking" || cur_st == "detecting" || cur_st == "temp_lost")) {
+        roi_temp_lost_frames = (cur_st == "temp_lost") ? (roi_temp_lost_frames + 1) : 0;
+        const auto tracked_name = std::visit([](const auto & t) { return t.name; }, *target);
+        const auto tracked_type = std::visit([](const auto & t) { return t.armor_type; }, *target);
+        last_matched_center.reset();
+        for (const auto & a : armors) {
+          if (a.name == tracked_name && a.type == tracked_type) {
+            last_matched_center = a.center;
+            break;
+          }
+        }
+      } else {
+        last_matched_center.reset();
+        roi_temp_lost_frames = 0;
+      }
 
-      auto plan = planner->plan(target, gs.bullet_speed);
-      bool fire = false;
-      if (allow_fire && target.has_value())
-        fire = plan.fire && shooter->checkfire(
-          plan.yaw, plan.pitch, gs, target.value(),
-          plan.aim_plate_dist, plan.aim_plate_cos_inc);
-
-      const bool safe = plan.control && std::isfinite(plan.yaw) && std::isfinite(plan.pitch);
-      const bool live = safe && client.fresh() && !client.paused() && client.enabled();
-      if (safe)
-        client.send(
-          true, fire, plan.yaw, plan.pitch, plan.yaw_vel, plan.pitch_vel, plan.yaw_acc,
-          plan.pitch_acc);
-      else
-        client.send(false, false, gs.yaw, gs.pitch);
+      auto [plan, gs, safe, live, fire] = dispatch_control(target, ctrl_tp);
 
       const auto st = tracker->state();
       debug_solver.updateIMU(q, t_sec);
@@ -217,8 +274,9 @@ int main(int argc, char ** argv)
         utils::logger()->info("[Sim] tracker: {} -> {}", last_state, st);
         last_state = st;
       }
-      if (now - last_report > std::chrono::seconds(1)) {
-        last_report = now;
+      const auto wall_now = Clock::now();
+      if (wall_now - last_report > std::chrono::seconds(1)) {
+        last_report = wall_now;
         utils::logger()->info(
           "[Sim] frames={} armors={}(red={},blue={},named={}) pnp_fail={} state={} target={} "
           "cmd(yaw={:.3f},pitch={:.3f}) actual(yaw={:.3f},pitch={:.3f}) bullet={:.1f} fire={}",
@@ -245,14 +303,7 @@ int main(int argc, char ** argv)
       const auto loop_now = Clock::now();
       if (got) {
         last_fresh = loop_now;
-        if (tracking_generation != client.context_generation()) {
-          if (tracking_generation != 0) {
-            tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
-            last_state = "lost";
-            utils::logger()->info("[Sim] Context changed; discarded the old tracking target");
-          }
-          tracking_generation = client.context_generation();
-        }
+        sync_context_generation();
       } else if (
         loop_now - last_fresh > std::chrono::seconds(1) &&
         loop_now - last_stale_warn > std::chrono::seconds(1)) {
@@ -270,28 +321,63 @@ int main(int argc, char ** argv)
       if (mode == "ideal") {
         if (got) {
           auto armors = ideal_armors(client.state());
-          cycle(armors, client.quaternion(), Clock::now(), false, client.state());
+          const auto tp = sim_tp(client.state().value("sim_time", 0.0));
+          cycle(armors, client.quaternion(), tp, tp, false, client.state());
         }
       } else {
         client.request_frame();
         sim::Sample s;
         if (client.try_frame(s)) {
-          // 观测时刻回推到采样时刻：最新状态与该帧的 sim_time 差即图像在仿真时间域的年龄
-          // （渲染+读回+发布）。仿真近实时，故可在单调钟上等量回推；检测耗时也不计入观测戳。
-          const double frame_age = std::clamp(
-            client.state().value("sim_time", 0.0) - s.metadata.value("sim_time", 0.0), 0.0, 0.2);
-          const auto observed = s.received - std::chrono::duration_cast<Clock::duration>(
-                                               std::chrono::duration<double>(frame_age));
-          // Detector 期望真实 BGR（YOLOv5 预处理按 BGR、传统取色 [0]=B/[2]=R）。
-          // 实车节点的 cvtColor(BGR2RGB) 是在抵消 HikCamera 的 Bayer 命名偏差（BayerXX2BGR
-          // 实得 RGB）；仿真帧已是真实 BGR，直接送入，不能再交换，否则红蓝颠倒。
+          // 收到帧立即发起下一帧渲染请求，让 Godot GPU readback 与本端 CPU 检测流水线重叠
+          client.request_frame();
+          const auto obs_tp = sim_tp(s.metadata.value("sim_time", 0.0));
           const auto q = sim::quaternion_from(s.metadata.at("gimbal"));
-          auto dets = detector->detect(s.bgr);
+          const double obs_sec = utils::delta_time(obs_tp, start);
+          // 用当前帧精确曝光云台姿态 + EKF 目标预测重投影生成动态 ROI（detecting / tracking / 短暂 temp_lost <= 3 帧）
+          constexpr int kMaxTempLostRoiFrames = 3;
+          std::optional<cv::Point2f> roi_hint;
+          const std::string pre_st = tracker->state();
+          if (
+            latest_target.has_value() &&
+            (pre_st == "tracking" || pre_st == "detecting" ||
+             (pre_st == "temp_lost" && roi_temp_lost_frames <= kMaxTempLostRoiFrames))) {
+            solver->updateIMU(q, obs_sec);
+            const double roi_dt = utils::delta_time(obs_tp, latest_target_time);
+            roi_hint = tracker::predict_roi_center_hint(
+              *latest_target, roi_dt, *solver, s.bgr.cols, s.bgr.rows);
+            if (!roi_hint.has_value() && pre_st == "detecting" &&
+                std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
+              roi_hint = last_matched_center;
+            }
+          }
+          auto dets = detector->detect(s.bgr, roi_hint, nullptr, tracker->enemy_color());
+          // 检测完成后刷新一次最新仿真状态；若推理期间仿真切换会话或暂停则立即丢弃旧帧
+          if (client.poll_state()) {
+            last_fresh = Clock::now();
+            if (sync_context_generation() || client.paused()) {
+              continue;
+            }
+          }
+          const auto raw_ctrl_tp = sim_tp(
+            client.state().value("sim_time", s.metadata.value("sim_time", 0.0)));
+          const auto ctrl_tp = (raw_ctrl_tp < obs_tp) ? obs_tp : raw_ctrl_tp;
           std::list<Armor> armors(dets.begin(), dets.end());
-          cycle(armors, q, observed, true, s.metadata);
+          cycle(armors, q, obs_tp, ctrl_tp, true, s.metadata);
+        } else if (got && latest_target.has_value()) {
+          // 在两帧图像之间按仿真高频状态持续规划与发控（与实车 100 Hz planner_loop 同构）
+          const auto ctrl_tp = sim_tp(client.state().value("sim_time", 0.0));
+          const double age = utils::delta_time(ctrl_tp, latest_target_time);
+          if (std::isfinite(age) && age >= -0.05 && age <= 0.25) {
+            dispatch_control(latest_target, ctrl_tp);
+          } else {
+            latest_target.reset();
+            last_matched_center.reset();
+            roi_temp_lost_frames = 0;
+            dispatch_control(std::nullopt, ctrl_tp);
+          }
         }
       }
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
     client.send(false, false, 0.0, 0.0);

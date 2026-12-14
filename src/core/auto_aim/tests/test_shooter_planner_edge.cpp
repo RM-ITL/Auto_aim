@@ -351,6 +351,31 @@ void test_planner_spin_adaptive_plate_switch()
     const auto zp = planner.plan(zero_t, 23.0);
     check(!zp.control && !zp.fire, "目标退化至零水平距离时 Planner 必须 fail-closed 返回 control=false");
   }
+
+  // 显式时钟注入重载：沿 y 轴以 +2.0 m/s 移动的目标，now 向前推进 0.2 s 时 plan.yaw 必须显著增大
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = {4.0, 0.0, 0.1};
+    const auto ypd = utils::xyz2ypd(p.world_position);
+    p.world_spherical = {ypd[0], ypd[1], ypd[2]};
+    p.world_orientation = {0.0, 0.0, 0.0};
+    p.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target moving(p, t0, 0.24, 4, P0);
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(moving.ekf());
+    ekf.x << 4.0, 0.0, 0.0, 2.0, 0.1, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+    moving.predict(0.0);
+    std::optional<plan::TargetVariant> opt_t = moving;
+    planner.set_compensate_compute_time(false);
+    const auto pa = planner.plan(opt_t, 23.0, t0);
+    const auto pb = planner.plan(opt_t, 23.0, t0 + std::chrono::milliseconds(200));
+    check(pa.control && pb.control, "显式时钟重载下移动目标应均可规划");
+    check(pb.yaw > pa.yaw + 0.05f, "显式时钟推进 0.2 s 后 +y 移动目标 yaw 应明显前移");
+  }
 }
 
 }  // namespace

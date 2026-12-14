@@ -70,11 +70,35 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     ros_node_->declare_parameter<double>("bridge_state_timeout_s", 0.3);
   const double bridge_imu_clamp_tolerance_s =
     ros_node_->declare_parameter<double>("bridge_imu_clamp_tolerance_s", 0.02);
+  enable_self_vel_comp_ =
+    ros_node_->declare_parameter<bool>("enable_self_vel_comp", false);
+  const std::string odom_topic =
+    ros_node_->declare_parameter<std::string>("odom_topic", "/odom");
+  const double odom_timeout_s =
+    ros_node_->declare_parameter<double>("odom_timeout_s", 0.35);
+  const double max_self_speed_mps =
+    ros_node_->declare_parameter<double>("max_self_speed_mps", 5.0);
+  const double odom_yaw_offset_rad =
+    ros_node_->declare_parameter<double>("odom_yaw_offset_rad", 0.0);
+  const double odom_lpf_alpha =
+    ros_node_->declare_parameter<double>("odom_lpf_alpha", 0.6);
   if (!std::isfinite(bridge_state_timeout_s) || bridge_state_timeout_s <= 0.0) {
     throw std::invalid_argument("bridge_state_timeout_s 必须是有限正数");
   }
   if (!std::isfinite(bridge_imu_clamp_tolerance_s) || bridge_imu_clamp_tolerance_s < 0.0) {
     throw std::invalid_argument("bridge_imu_clamp_tolerance_s 必须是有限非负数");
+  }
+  if (!std::isfinite(odom_timeout_s) || odom_timeout_s <= 0.0) {
+    throw std::invalid_argument("odom_timeout_s 必须是有限正数");
+  }
+  if (!std::isfinite(max_self_speed_mps) || max_self_speed_mps <= 0.0) {
+    throw std::invalid_argument("max_self_speed_mps 必须是有限正数");
+  }
+  if (!std::isfinite(odom_yaw_offset_rad)) {
+    throw std::invalid_argument("odom_yaw_offset_rad 必须是有限实数");
+  }
+  if (!std::isfinite(odom_lpf_alpha) || odom_lpf_alpha < 0.05 || odom_lpf_alpha > 1.0) {
+    throw std::invalid_argument("odom_lpf_alpha 必须在 [0.05, 1.0] 内");
   }
   bridge_state_timeout_ = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
     std::chrono::duration<double>(bridge_state_timeout_s));
@@ -109,6 +133,10 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     utils::logger()->warn(
       "[Pipeline] run_mode=direct 已弃用（哨兵串口统一由 sentry_bridge wire v4 独占）；"
       "日常单调请使用 sentry_bridge autoaim_debug.launch.py + run_mode:=bridge");
+    if (enable_self_vel_comp_) {
+      utils::logger()->warn(
+        "[Pipeline] run_mode=direct 下未启动 ROS Bridge 回调线程，enable_self_vel_comp:=true 不会生效");
+    }
     sentry_ = std::make_unique<io::Sentry>(app_config.sentry);
   } else {
     if (app_config.sentry.q_calib) {
@@ -135,6 +163,23 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
       [this](const autoaim_msgs::msg::GimbalState::SharedPtr msg) {
         gimbal_state_callback(msg);
       });
+
+    if (enable_self_vel_comp_) {
+      utils::SelfVelocityEstimator::Config vel_cfg;
+      vel_cfg.timeout_s = odom_timeout_s;
+      vel_cfg.max_speed_mps = max_self_speed_mps;
+      vel_cfg.yaw_offset_rad = odom_yaw_offset_rad;
+      vel_cfg.lpf_alpha = odom_lpf_alpha;
+      self_vel_estimator_ = std::make_unique<utils::SelfVelocityEstimator>(vel_cfg);
+      odom_sub_ = ros_node_->create_subscription<nav_msgs::msg::Odometry>(
+        odom_topic, rclcpp::SensorDataQoS(),
+        [this](const nav_msgs::msg::Odometry::SharedPtr msg) {
+          odom_callback(msg);
+        });
+      utils::logger()->info(
+        "[Pipeline/Bridge] 已启用自车速度前馈补偿: topic={} timeout={:.3f}s max_speed={:.2f}m/s yaw_offset={:.4f}rad alpha={:.2f}",
+        odom_topic, odom_timeout_s, max_self_speed_mps, odom_yaw_offset_rad, odom_lpf_alpha);
+    }
   }
 
   visualization_frame_counter_.store(0);
@@ -159,6 +204,10 @@ int PipelineApp::run()
 {
   start_threads();
   std::string last_state = tracker_->state();
+  std::optional<tracker::TargetVariant> latest_roi_target;
+  std::chrono::steady_clock::time_point latest_roi_target_time{};
+  std::optional<cv::Point2f> last_matched_center;
+  int roi_temp_lost_frames = 0;
 
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
@@ -220,11 +269,60 @@ int PipelineApp::run()
 
     solver_->updateIMU(orientation, timestamp_sec);
 
-    auto armor = detector_->detect(debug_packet.rgb_image);
+    // 在 YOLO 推理前即对齐真实图像曝光时刻（同步扣除 bridge_image_imu_offset_）采样自车速度，
+    // 避免长推理导致负 age_s 误触发 fail-closed 或读入未来速度
+    const auto exposure_stamp =
+      (run_mode_ == SentryRunMode::Bridge) ? (timestamp - bridge_image_imu_offset_) : timestamp;
+    const Eigen::Vector3d track_self_vel =
+      (enable_self_vel_comp_ && self_vel_estimator_)
+        ? self_vel_estimator_->step_average_velocity(exposure_stamp)
+        : Eigen::Vector3d::Zero();
+
+    // 基于 EKF 目标状态 + 本帧最新云台姿态重投影动态 ROI（detecting / tracking / 短暂 temp_lost <= 3 帧维持）：
+    // 彻底免疫 6 m 起跟失锁、单帧受击闪烁/数字误判失焦雪崩与友军/他车占窗
+    constexpr int kMaxTempLostRoiFrames = 3;
+    std::optional<cv::Point2f> roi_hint;
+    const std::string pre_track_state = tracker_->state();
+    if (
+      latest_roi_target.has_value() &&
+      (pre_track_state == "tracking" || pre_track_state == "detecting" ||
+       (pre_track_state == "temp_lost" && roi_temp_lost_frames <= kMaxTempLostRoiFrames))) {
+      const double roi_dt = utils::delta_time(timestamp, latest_roi_target_time);
+      roi_hint = tracker::predict_roi_center_hint(
+        *latest_roi_target, roi_dt, *solver_, debug_packet.rgb_image.cols,
+        debug_packet.rgb_image.rows, track_self_vel);
+      if (!roi_hint.has_value() && pre_track_state == "detecting" &&
+          std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
+        roi_hint = last_matched_center;
+      }
+    }
+
+    auto armor = detector_->detect(debug_packet.rgb_image, roi_hint, nullptr, tracker_->enemy_color());
 
     std::list<armor_auto_aim::Armor> armor_list(
       armor.begin(), armor.end());
-    auto targets = tracker_->track(armor_list, timestamp);
+    auto targets = tracker_->track(armor_list, timestamp, true, track_self_vel);
+
+    const std::string post_track_state = tracker_->state();
+    if (!targets.empty() && (post_track_state == "tracking" || post_track_state == "detecting" ||
+                             post_track_state == "temp_lost")) {
+      latest_roi_target = targets.front();
+      latest_roi_target_time = timestamp;
+      roi_temp_lost_frames = (post_track_state == "temp_lost") ? (roi_temp_lost_frames + 1) : 0;
+      const auto tracked_name = std::visit([](const auto & t) { return t.name; }, targets.front());
+      const auto tracked_type = std::visit([](const auto & t) { return t.armor_type; }, targets.front());
+      last_matched_center.reset();
+      for (const auto & a : armor_list) {
+        if (a.name == tracked_name && a.type == tracked_type) {
+          last_matched_center = a.center;
+          break;
+        }
+      }
+    } else {
+      latest_roi_target.reset();
+      last_matched_center.reset();
+      roi_temp_lost_frames = 0;
+    }
 
     // 图像<->IMU 偏移标定：核对 last_pnp.success 且本帧确实执行过 PnP
     // （注意 tracker.cpp 传给 solver_.processArmor() 的是 steady_clock 绝对秒数而非相对 start_time_ 的秒数）。
@@ -466,8 +564,13 @@ void PipelineApp::planner_loop()
     auto target = target_queue.front();
 
     auto gs = runtime_state();
+    const auto plan_now = std::chrono::steady_clock::now();
+    const Eigen::Vector3d plan_self_vel =
+      (enable_self_vel_comp_ && self_vel_estimator_)
+        ? self_vel_estimator_->velocity(plan_now)
+        : Eigen::Vector3d::Zero();
 
-    auto plan_result = planner_->plan(target, gs.bullet_speed);
+    auto plan_result = planner_->plan(target, gs.bullet_speed, plan_now, plan_self_vel);
 
     // 先做未标定硬锁与有限性安全兜底，再进入 checkfire，避免未标定内参或非有限规划角驱动云台/开火
     const bool plan_finite =
@@ -677,6 +780,44 @@ void PipelineApp::gimbal_state_callback(const autoaim_msgs::msg::GimbalState::Sh
       bridge_imu_buffer_->clear();
     }
     bridge_imu_buffer_->push(q_corrected, sample_time);
+  }
+}
+
+void PipelineApp::odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg)
+{
+  if (!enable_self_vel_comp_ || !self_vel_estimator_ || !msg) {
+    return;
+  }
+  const auto rx_steady = std::chrono::steady_clock::now();
+  const auto rx_sys = std::chrono::system_clock::now();
+  const int64_t msg_stamp_ns =
+    static_cast<int64_t>(msg->header.stamp.sec) * 1000000000LL +
+    static_cast<int64_t>(msg->header.stamp.nanosec);
+  // Point-LIO 扫描+解算延迟常在 60–150 ms，放宽传输窗口至 300 ms 避免跨 200 ms 边界回退抖动
+  const auto sample_time = tools::resolve_bridge_sample_time(
+    rx_steady, rx_sys, msg_stamp_ns, std::chrono::milliseconds(300));
+
+  const Eigen::Quaterniond q_child_to_odom(
+    msg->pose.pose.orientation.w,
+    msg->pose.pose.orientation.x,
+    msg->pose.pose.orientation.y,
+    msg->pose.pose.orientation.z);
+  const Eigen::Vector3d v_child(
+    msg->twist.twist.linear.x,
+    msg->twist.twist.linear.y,
+    msg->twist.twist.linear.z);
+
+  if (!self_vel_estimator_->update_from_child_twist(q_child_to_odom, v_child, sample_time)) {
+    if (rx_steady - odom_last_invalid_warn_ > std::chrono::seconds(1)) {
+      if (self_vel_estimator_->is_valid(rx_steady)) {
+        utils::logger()->warn(
+          "[Pipeline/Bridge] 丢弃轻微乱序 /odom 旧帧，保留最近有效自车速度");
+      } else {
+        utils::logger()->warn(
+          "[Pipeline/Bridge] 丢弃非法/超速/回拨 /odom 速度样本，已 fail-closed 归零自车速度前馈");
+      }
+      odom_last_invalid_warn_ = rx_steady;
+    }
   }
 }
 

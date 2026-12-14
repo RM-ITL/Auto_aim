@@ -130,7 +130,8 @@ void Tracker::inject_uv_context()
 std::list<TargetVariant> Tracker::track(
   std::list<Armors> & armors,
   std::chrono::steady_clock::time_point t,
-  bool use_enemy_color)
+  bool use_enemy_color,
+  const Eigen::Vector3d & self_vel)
 {
   auto dt = utils::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
@@ -140,6 +141,7 @@ std::list<TargetVariant> Tracker::track(
     RCLCPP_WARN(rclcpp::get_logger("Tracker"),
                 "时间间隔过长 (%.3fs)，重置为lost状态", dt);
     state_ = "lost";
+    mislabel_fallback_count_ = 0;
   }
 
   // 根据配置过滤敌方装甲板
@@ -175,9 +177,10 @@ std::list<TargetVariant> Tracker::track(
   bool found = false;
 
   if (state_ == "lost") {
+    mislabel_fallback_count_ = 0;
     found = set_target(armors, t);
   } else {
-    found = update_target(armors, t);
+    found = update_target(armors, t, self_vel);
   }
 
   state_machine(found);
@@ -429,10 +432,11 @@ bool Tracker::set_target(std::list<Armors> & armors,
 }
 
 bool Tracker::update_target(std::list<Armors> & armors,
-                           std::chrono::steady_clock::time_point t)
+                           std::chrono::steady_clock::time_point t,
+                           const Eigen::Vector3d & self_vel)
 {
-  // 先进行预测
-  std::visit([t](auto & target) { target.predict(t); }, target_);
+  // 先进行预测（普通 Target 与 OutpostTarget 统一注入自车帧间速度，使 EKF 速度状态与自车机动解耦）
+  std::visit([t, &self_vel](auto & target) { target.predict(t, self_vel); }, target_);
 
   // 获取目标名称和类型
   auto target_name = std::visit([](auto & target) { return target.name; }, target_);
@@ -447,7 +451,85 @@ bool Tracker::update_target(std::list<Armors> & armors,
   }
 
   if (matched.empty()) {
-    if (auto * normal = std::get_if<predict::Target>(&target_)) {
+    // 严格 3D 空间+朝向+可见性门控的短时数字误判容错：
+    // 仅在普通车辆已进入 tracking/temp_lost 后，连续最多容忍 2 帧精确 name+type 失配；
+    // 候选筛查走 solveArmorPoseReadOnly 不污染 Solver 最近状态，通过全部门控后直接 commit 避免重复 PnP/Yaw 优化。
+    auto * normal = std::get_if<predict::Target>(&target_);
+    constexpr int kMaxConsecutiveMislabelFallback = 2;
+    if (
+      normal && !is_tracking_outpost_ && target_name != armor_auto_aim::ArmorName::base &&
+      (state_ == "tracking" || state_ == "temp_lost") &&
+      mislabel_fallback_count_ < kMaxConsecutiveMislabelFallback && !armors.empty()) {
+      constexpr double kMaxMislabelAssocDistM = 0.18;
+      constexpr double kMaxMislabelYawDiffRad = 0.70;
+      const auto pred_plates = normal->armor_xyza_list();
+      const double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
+      const int n_plates = static_cast<int>(pred_plates.size());
+      std::vector<bool> has_best_per_slot(n_plates, false);
+      std::vector<solver::Armor_pose> best_pose_per_slot(n_plates);
+      std::vector<solver::PnPResult> best_pnp_per_slot(n_plates);
+      std::vector<double> best_dist_per_slot(n_plates, kMaxMislabelAssocDistM + 1.0);
+
+      for (auto & armor : armors) {
+        if (armor.type != target_type) continue;
+        if (armor.name == armor_auto_aim::ArmorName::not_armor ||
+            armor.name == armor_auto_aim::ArmorName::outpost ||
+            armor.name == armor_auto_aim::ArmorName::base) {
+          continue;
+        }
+        // 候选解算时使用已锁定目标的真实编号，防止英雄大装甲误判为大 3/4/5 时被 Solver 跳过 YawOptimizer
+        armor_auto_aim::Armor candidate = armor;
+        candidate.name = target_name;
+        solver::PnPResult pnp_res;
+        const solver::Armor_pose pose = solver_.solveArmorPoseReadOnly(candidate, timestamp, pnp_res);
+        if (!pnp_res.success || !pose.world_position.allFinite()) continue;
+
+        int best_slot = -1;
+        double best_dist = kMaxMislabelAssocDistM + 1.0;
+        for (int i = 0; i < n_plates; ++i) {
+          if (normal->single_plate_mode && i != normal->last_id) continue;
+          if (!pred_plates[i].allFinite()) continue;
+          // 仅允许匹配面向相机的可见预测板（排除背向板）
+          const double d_xy = std::hypot(pred_plates[i][0], pred_plates[i][1]);
+          if (d_xy <= 1e-6) continue;
+          const double cos_inc =
+            (pred_plates[i][0] * std::cos(pred_plates[i][3]) +
+             pred_plates[i][1] * std::sin(pred_plates[i][3])) / d_xy;
+          if (cos_inc <= 0.0) continue;
+          const double yaw_diff =
+            std::abs(utils::limit_rad(pose.world_orientation.yaw - pred_plates[i][3]));
+          if (yaw_diff > kMaxMislabelYawDiffRad) continue;
+          const Eigen::Vector3d p(pred_plates[i][0], pred_plates[i][1], pred_plates[i][2]);
+          const double d = (pose.world_position - p).norm();
+          if (d <= kMaxMislabelAssocDistM && d < best_dist) {
+            best_dist = d;
+            best_slot = i;
+          }
+        }
+        if (best_slot >= 0 && best_dist < best_dist_per_slot[best_slot]) {
+          best_dist_per_slot[best_slot] = best_dist;
+          best_pose_per_slot[best_slot] = pose;
+          best_pnp_per_slot[best_slot] = pnp_res;
+          has_best_per_slot[best_slot] = true;
+        }
+      }
+
+      std::vector<solver::Armor_pose> fallback_poses;
+      for (int i = 0; i < n_plates; ++i) {
+        if (!has_best_per_slot[i]) continue;
+        solver::Armor_pose pose = best_pose_per_slot[i];
+        pose.id = target_name;
+        solver_.commitArmorPose(pose, best_pnp_per_slot[i]);
+        fallback_poses.push_back(std::move(pose));
+      }
+      if (!fallback_poses.empty()) {
+        ++mislabel_fallback_count_;
+        inject_uv_context();
+        normal->update(fallback_poses);
+        return true;
+      }
+    }
+    if (normal) {
       normal->update(std::vector<solver::Armor_pose>{});
     }
     return false;
@@ -456,7 +538,7 @@ bool Tracker::update_target(std::list<Armors> & armors,
   double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
 
   // 普通 Target：每帧用上全部可见装甲板序贯更新（对每块 PnP，成功的收集后一次性喂进 EKF）。
-  // OutpostTarget：保持单块（其自带马氏距离匹配路径，不在本次改动范围）。
+  // OutpostTarget：保持单块（其自带马氏距离匹配路径）。
   if (auto * normal = std::get_if<predict::Target>(&target_)) {
     std::vector<solver::Armor_pose> poses;
     poses.reserve(matched.size());
@@ -470,6 +552,7 @@ bool Tracker::update_target(std::list<Armors> & armors,
       normal->update(std::vector<solver::Armor_pose>{});
       return false;
     }
+    mislabel_fallback_count_ = 0;
     inject_uv_context();  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
     return true;
@@ -490,6 +573,7 @@ bool Tracker::update_target(std::list<Armors> & armors,
     return false;
   }
 
+  mislabel_fallback_count_ = 0;
   std::visit([&armor_pose](auto & target) { target.update(armor_pose); }, target_);
 
   return true;
