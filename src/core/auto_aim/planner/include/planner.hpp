@@ -95,6 +95,7 @@ private:
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;  // 系统延迟时间的补偿
   double shoot_delay_;  // 拨盘发弹延迟(通信+拨弹+摩擦轮出膛)，与ω无关的物理常量
+  double air_drag_k_ = 0.0;  // 单位质量二次空气阻力系数 (1/m)，0 走真空闭式解
   bool compensate_compute_time_ = true;  // 是否叠加挂钟 MPC 求解耗时 EMA
   double compute_lead_ = 0.0;  // MPC求解耗时的EMA估计(s)，用上一帧补这一帧(now→下发的compute空档)
   utils::PerformanceMonitor perf_;  // 统计 mpc_compute 耗时，定期打印

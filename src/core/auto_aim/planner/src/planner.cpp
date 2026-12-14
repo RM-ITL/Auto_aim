@@ -65,6 +65,7 @@ Planner::Planner(const app_config::PlannerConfig & config)
   high_speed_delay_time_ = config.high_speed_delay_time;
   low_speed_delay_time_ = config.low_speed_delay_time;
   shoot_delay_ = config.shoot_delay;
+  air_drag_k_ = config.air_drag_k;
   plate_switch_margin_ = config.plate_switch_margin;
   plate_switch_hold_time_ = config.plate_switch_hold_time;
   max_fire_aim_jump_ = config.max_fire_aim_jump;
@@ -78,6 +79,7 @@ Planner::Planner(const app_config::PlannerConfig & config)
   utils::logger()->info("[Planner] high_speed_delay_time = {:.6f}", high_speed_delay_time_);
   utils::logger()->info("[Planner] low_speed_delay_time  = {:.6f}", low_speed_delay_time_);
   utils::logger()->info("[Planner] shoot_delay           = {:.6f} s", shoot_delay_);
+  utils::logger()->info("[Planner] air_drag_k            = {:.6f} 1/m", air_drag_k_);
 
   setup_yaw_solver(config);
   setup_pitch_solver(config);
@@ -114,7 +116,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
       reset_selection();
       return {false};
     }
-    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z(), air_drag_k_);
     if (
       bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
       !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
@@ -129,11 +131,16 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   }
   target.predict(fly_time, safe_self_vel);
 
+  const double max_future_delay = static_cast<double>(HORIZON - HALF_HORIZON - 1) * DT;
+  const double safe_shoot_delay =
+    std::isfinite(shoot_delay_) ? std::clamp(shoot_delay_, 0.0, max_future_delay) : 0.0;
+
   // 2. Get trajectory
   double yaw0;
   int plan_aim_id = -1;
   double aim_plate_dist = 0.0;
   double aim_plate_cos_inc = 1.0;
+  bool exit_plate_visible = true;
   Trajectory traj;
   try {
     select_plate(target);  // Assess visibility at the predicted projectile arrival time.
@@ -141,6 +148,24 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     plan_aim_id = aim_sel_id_;
     aim_plate_dist = debug_xyza.head<2>().norm();
     aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
+    // 必须在 get_trajectory(target, ...) 推进 target 时间状态之前，基于 t_arrival 评估 t_arrival + safe_shoot_delay 可见性；
+    // 旋转多板模式下与 select_plate 的切板阈 (0.50) 对齐，防止拨弹延迟窗内半途触发切板甩头。
+    if (safe_shoot_delay > 1e-4) {
+      predict::Target exit_target = target;
+      exit_target.predict(safe_shoot_delay, safe_self_vel);
+      const auto exit_plates = exit_target.armor_xyza_list();
+      const bool spinning_multi =
+        !target.single_plate_mode && std::isfinite(target.ekf_x()[7]) &&
+        std::abs(target.ekf_x()[7]) >= 1.0;
+      const double min_exit_cos = spinning_multi ? 0.50 : 0.35;
+      if (
+        plan_aim_id >= 0 && plan_aim_id < static_cast<int>(exit_plates.size()) &&
+        exit_plates[plan_aim_id].allFinite()) {
+        exit_plate_visible = plate_cos_incidence(exit_plates[plan_aim_id]) >= min_exit_cos;
+      } else {
+        exit_plate_visible = false;
+      }
+    }
     traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
@@ -170,6 +195,9 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   tiny_solve(pitch_solver_);
 
   auto shoot_offset_ = 2;
+  const int delay_offset = std::clamp(
+    static_cast<int>(std::llround(safe_shoot_delay / DT)),
+    0, HORIZON - HALF_HORIZON - 1);
   if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
     utils::logger()->warn("[Planner] TinyMPC output non-finite on Target, resetting workspace & fail-closed");
     reset_mpc_workspace(yaw_solver_);
@@ -195,11 +223,22 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  plan.fire =
+  const bool near_on_traj =
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
         pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  // 双时刻判火：当 safe_shoot_delay > 0 时，额外校验未来出膛时刻 (t_now + safe_shoot_delay) 的轨迹贴合度，
+  // 以及被选板在出膛并飞行到达时仍处于有效正向可见面（防止现在对准但拨弹延迟后已转入侧刃切板脱靶）。
+  bool exit_on_traj = true;
+  if (safe_shoot_delay > 1e-4) {
+    exit_on_traj =
+      std::hypot(
+        traj(0, HALF_HORIZON + delay_offset) - yaw_solver_->work->x(0, HALF_HORIZON + delay_offset),
+        traj(2, HALF_HORIZON + delay_offset) -
+          pitch_solver_->work->x(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
+  }
+  plan.fire = near_on_traj && exit_on_traj && exit_plate_visible;
   const bool command_jump = command_valid_ &&
     (std::abs(utils::limit_rad(plan.yaw - last_command_yaw_)) > max_fire_aim_jump_ ||
      std::abs(plan.pitch - last_command_pitch_) > max_fire_aim_jump_);
@@ -400,7 +439,7 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double 
     throw std::runtime_error("Degenerate target distance!");
   }
   auto azim = std::atan2(xyz.y(), xyz.x());
-  auto bullet_traj = utils::Trajectory(bullet_speed, horiz_dist, xyz.z());
+  auto bullet_traj = utils::Trajectory(bullet_speed, horiz_dist, xyz.z(), air_drag_k_);
   if (bullet_traj.unsolvable || !std::isfinite(bullet_traj.pitch) || !std::isfinite(bullet_traj.fly_time)) {
     throw std::runtime_error("Unsolvable bullet trajectory!");
   }
@@ -469,7 +508,7 @@ Plan Planner::plan(
     if (!std::isfinite(min_dist) || min_dist <= kMinPlanDistance || min_dist >= 1e10 || !xyz.allFinite()) {
       return {false};
     }
-    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+    auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z(), air_drag_k_);
     if (
       bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
       !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
@@ -483,17 +522,34 @@ Plan Planner::plan(
   }
   target.predict(fly_time, safe_self_vel);
 
+  const double max_future_delay = static_cast<double>(HORIZON - HALF_HORIZON - 1) * DT;
+  const double safe_shoot_delay =
+    std::isfinite(shoot_delay_) ? std::clamp(shoot_delay_, 0.0, max_future_delay) : 0.0;
+
   // 2. Get trajectory
   double yaw0;
   int plan_aim_id = -1;
   double aim_plate_dist = 0.0;
   double aim_plate_cos_inc = 1.0;
+  bool exit_plate_visible = true;
   Trajectory traj;
   try {
     yaw0 = aim(target, bullet_speed)(0);
     plan_aim_id = aim_sel_id_;
     aim_plate_dist = debug_xyza.head<2>().norm();
     aim_plate_cos_inc = plate_cos_incidence(debug_xyza);
+    if (safe_shoot_delay > 1e-4) {
+      predict::OutpostTarget exit_target = target;
+      exit_target.predict(safe_shoot_delay, safe_self_vel);
+      const auto exit_plates = exit_target.armor_xyza_list();
+      if (
+        plan_aim_id >= 0 && plan_aim_id < static_cast<int>(exit_plates.size()) &&
+        exit_plates[plan_aim_id].allFinite()) {
+        exit_plate_visible = plate_cos_incidence(exit_plates[plan_aim_id]) >= 0.35;
+      } else {
+        exit_plate_visible = false;
+      }
+    }
     traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable outpost target {:.2f}", bullet_speed);
@@ -522,6 +578,9 @@ Plan Planner::plan(
   tiny_solve(pitch_solver_);
 
   auto shoot_offset_ = 2;
+  const int delay_offset = std::clamp(
+    static_cast<int>(std::llround(safe_shoot_delay / DT)),
+    0, HORIZON - HALF_HORIZON - 1);
   if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
     utils::logger()->warn("[Planner] TinyMPC output non-finite on OutpostTarget, resetting workspace & fail-closed");
     reset_mpc_workspace(yaw_solver_);
@@ -549,11 +608,20 @@ Plan Planner::plan(
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
 
-  plan.fire =
+  const bool near_on_traj =
     std::hypot(
       traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
         pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+  bool exit_on_traj = true;
+  if (safe_shoot_delay > 1e-4) {
+    exit_on_traj =
+      std::hypot(
+        traj(0, HALF_HORIZON + delay_offset) - yaw_solver_->work->x(0, HALF_HORIZON + delay_offset),
+        traj(2, HALF_HORIZON + delay_offset) -
+          pitch_solver_->work->x(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
+  }
+  plan.fire = near_on_traj && exit_on_traj && exit_plate_visible;
   return plan;
 }
 
@@ -581,7 +649,7 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, 
   debug_xyza = Eigen::Vector4d(xyz.x(), xyz.y(), xyz.z(), yaw);
 
   auto azim = std::atan2(xyz.y(), xyz.x());
-  auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z());
+  auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z(), air_drag_k_);
   if (bullet_traj.unsolvable || !std::isfinite(bullet_traj.pitch) || !std::isfinite(bullet_traj.fly_time)) {
     throw std::runtime_error("Unsolvable bullet trajectory!");
   }
@@ -646,9 +714,11 @@ Plan Planner::plan(
   // 使用 std::visit 获取 ekf_x
   double omega = std::visit([](auto & t) { return std::abs(t.ekf_x()[7]); }, *target);
   double delay_time = omega > decision_speed_ ? high_speed_delay_time_ : low_speed_delay_time_;
-  // compute_lead_：仅在启用挂钟补偿时（实车默认开启）叠加 MPC 求解耗时 EMA；仿真时钟/离线单测关闭以保严格确定性
+  // compute_lead_：仅在启用挂钟补偿时（实车默认开启）叠加 MPC 求解耗时 EMA；仿真时钟/离线单测关闭以保严格确定性。
+  // shoot_delay_（拨弹发弹延迟）已与云台瞄准角 lead_time 解耦：云台跟踪仅补偿通信/执行滞后与计算耗时，
+  // 避免拨弹延迟期间云台持续跟进而被双重提前；shoot_delay_ 专门用于开火时的未来出膛双时刻校验。
   const double active_compute_lead = compensate_compute_time_ ? compute_lead_ : 0.0;
-  double lead_time = delay_time + shoot_delay_ + active_compute_lead;
+  double lead_time = delay_time + active_compute_lead;
   if (!std::isfinite(lead_time)) {
     lead_time = 0.0;
   } else {

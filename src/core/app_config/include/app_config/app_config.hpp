@@ -292,6 +292,7 @@ struct PlannerConfig
   double high_speed_delay_time{};       // required
   double low_speed_delay_time{};        // required
   double shoot_delay{};                 // 拨盘发弹延迟(s)，缺省 0（缺 key 不报错）
+  double air_drag_k = 0.0;              // 二次空气阻力系数 (1/m)，缺省 0.0 走真空闭式解（17 mm 典型值约 0.01903）
   // setup_yaw_solver 段
   double max_yaw_acc{};                 // required
   std::vector<double> Q_yaw{};          // required

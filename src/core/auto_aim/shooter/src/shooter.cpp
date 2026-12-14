@@ -139,8 +139,15 @@ bool Shooter::checkfire(
   }
 
   const double eff_dist = std::clamp(plate_dist, kMinDistance, kMaxDistance);
+  // 俯仰有效投影计入装甲板 ±15° 物理倾角（普通装甲朝上 +15°、前哨站朝下 -15°；gs.pitch 向下为正，
+  // 视线仰角 los_pitch_up = -gs.pitch，外法向 (-cosα,0,sinα)·(-cos el,0,-sin el) = cos(α + los_pitch_up) = cos(α - gs.pitch)）
+  const auto target_name = std::visit([](const auto & t) { return t.name; }, target);
+  const double armor_tilt_up =
+    (target_name == armor_auto_aim::ArmorName::outpost) ? (-15.0 * M_PI / 180.0) : (15.0 * M_PI / 180.0);
+  const double los_pitch_up = -static_cast<double>(gs.pitch);
+  const double pitch_cos_proj = std::clamp(std::cos(armor_tilt_up + los_pitch_up), 0.5, 1.0);
   const double yaw_phys = std::atan2(half_w * std::clamp(cos_inc, 0.35, 1.0), eff_dist);
-  const double pitch_phys = std::atan2(half_h, eff_dist);
+  const double pitch_phys = std::atan2(half_h * pitch_cos_proj, eff_dist);
   if (!std::isfinite(yaw_phys) || !std::isfinite(pitch_phys)) {
     return false;
   }

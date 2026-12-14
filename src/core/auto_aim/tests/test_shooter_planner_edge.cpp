@@ -14,6 +14,7 @@
 #include "outpost_target.hpp"
 #include "planner.hpp"
 #include "shooter.hpp"
+#include "trajectory.hpp"
 
 namespace
 {
@@ -378,6 +379,267 @@ void test_planner_spin_adaptive_plate_switch()
   }
 }
 
+void test_trajectory_quadratic_drag_rk4(const std::string & yaml_path)
+{
+  // 独立 0.5 ms 时域 RK4 物理真值前向仿真器（完全独立于 trajectory.cpp 的 x 域实现）
+  auto simulate_truth = [](double v0, double pitch_rad, double d, double k, double & out_y, double & out_t) {
+    constexpr double g = 9.7833;
+    constexpr double dt = 0.0005;
+    double x = 0.0, y = 0.0, t = 0.0;
+    double vx = v0 * std::cos(pitch_rad);
+    double vy = v0 * std::sin(pitch_rad);
+    auto step_deriv = [k](double vx_i, double vy_i, double & ax, double & ay) {
+      const double spd = std::hypot(vx_i, vy_i);
+      ax = -k * spd * vx_i;
+      ay = -g - k * spd * vy_i;
+    };
+    while (x < d && t < 5.0 && vx > 1e-3) {
+      const double x_prev = x, y_prev = y, t_prev = t;
+      double ax1, ay1, ax2, ay2, ax3, ay3, ax4, ay4;
+      step_deriv(vx, vy, ax1, ay1);
+      const double vx2 = vx + 0.5 * dt * ax1, vy2 = vy + 0.5 * dt * ay1;
+      step_deriv(vx2, vy2, ax2, ay2);
+      const double vx3 = vx + 0.5 * dt * ax2, vy3 = vy + 0.5 * dt * ay2;
+      step_deriv(vx3, vy3, ax3, ay3);
+      const double vx4 = vx + dt * ax3, vy4 = vy + dt * ay3;
+      step_deriv(vx4, vy4, ax4, ay4);
+
+      x += (dt / 6.0) * (vx + 2.0 * vx2 + 2.0 * vx3 + vx4);
+      y += (dt / 6.0) * (vy + 2.0 * vy2 + 2.0 * vy3 + vy4);
+      vx += (dt / 6.0) * (ax1 + 2.0 * ax2 + 2.0 * ax3 + ax4);
+      vy += (dt / 6.0) * (ay1 + 2.0 * ay2 + 2.0 * ay3 + ay4);
+      t += dt;
+
+      if (x >= d) {
+        const double alpha = (d - x_prev) / (x - x_prev);
+        out_y = y_prev + alpha * (y - y_prev);
+        out_t = t_prev + alpha * (t - t_prev);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // 1) k=0 与 3 参数构造完全等价
+  const utils::Trajectory vac3(23.0, 5.0, 0.3);
+  const utils::Trajectory vac4(23.0, 5.0, 0.3, 0.0);
+  check(!vac3.unsolvable && !vac4.unsolvable, "真空弹道应可解");
+  check(vac3.pitch == vac4.pitch && vac3.fly_time == vac4.fly_time, "k=0 应与原真空闭式解比特一致");
+
+  // 2) 非法参数与有阻力超射程必须严格 fail-closed
+  check(utils::Trajectory(23.0, 5.0, 0.0, -0.01).unsolvable, "负阻力系数必须 unsolvable");
+  check(utils::Trajectory(23.0, 5.0, 0.0, std::numeric_limits<double>::quiet_NaN()).unsolvable, "NaN 阻力系数必须 unsolvable");
+  check(utils::Trajectory(23.0, 5.0, 0.0, std::numeric_limits<double>::infinity()).unsolvable, "Inf 阻力系数必须 unsolvable");
+  check(utils::Trajectory(12.0, 25.0, 0.0, 0.02).unsolvable, "超出真空射程必须 unsolvable");
+  // 真空最大射程 v0^2/g ≈ 23.0 m（真空可解），但叠加 k=0.05 二次阻力后 18 m 不可达，验证 RK4 阻力分支 fail-closed
+  check(!utils::Trajectory(15.0, 18.0, 0.0, 0.0).unsolvable, "对照组 15 m/s @ 18 m 真空应可解");
+  check(utils::Trajectory(15.0, 18.0, 0.0, 0.05).unsolvable, "真空可解但有阻力超射程必须在 RK4 分支 fail-closed");
+
+  // 3) 17 mm (k=0.01903) 与陡仰角 (>55 deg) / 大俯射 / 42 mm 多工况精度验证：高度 < 0.5 mm，飞时 < 0.2 ms
+  struct Case { double v0; double d; double h; double k; };
+  const Case cases[] = {
+    {23.0, 3.0,  0.0, 0.01903},
+    {23.0, 5.0,  0.0, 0.01903},
+    {23.0, 7.0,  0.0, 0.01903},
+    {23.0, 5.0,  1.5, 0.01903},
+    {23.0, 7.0,  2.0, 0.01903},
+    {23.0, 3.0,  4.8, 0.01903},  // 陡仰角 (~60 deg) 验证虚拟高度映射 cos^2 缩放与低弧锁定
+    {23.0, 5.0, -1.2, 0.01903},
+    {15.0, 7.0,  1.5, 0.00556},
+  };
+  for (const auto & c : cases) {
+    const utils::Trajectory tr(c.v0, c.d, c.h, c.k);
+    const utils::Trajectory vac(c.v0, c.d, c.h, 0.0);
+    check(!tr.unsolvable && std::isfinite(tr.pitch) && std::isfinite(tr.fly_time), "合法阻力工况必须可解");
+    check(tr.pitch > vac.pitch, "有阻力时所需抬枪仰角必须高于真空解");
+    check(tr.fly_time > vac.fly_time, "有阻力时飞行时间必须长于真空解");
+
+    double y_truth = 0.0, t_truth = 0.0;
+    check(simulate_truth(c.v0, tr.pitch, c.d, c.k, y_truth, t_truth), "独立真值 RK4 仿真应到达目标水平距离");
+    check(std::abs(y_truth - c.h) < 5e-4, "二次阻力弹道落点高度误差必须 < 0.5 mm");
+    check(std::abs(t_truth - tr.fly_time) < 2e-4, "二次阻力弹道飞行时间误差必须 < 0.2 ms");
+  }
+
+  // 4) Planner 透传 air_drag_k 验证：远距 6 m 横移靶下，开启阻力抬枪更多且提前量更大
+  auto cfg_vac = app_config::AppConfig::load(yaml_path);
+  cfg_vac.planner.air_drag_k = 0.0;
+  cfg_vac.planner.low_speed_delay_time = 0.0;
+  cfg_vac.planner.high_speed_delay_time = 0.0;
+  cfg_vac.planner.shoot_delay = 0.0;
+  auto cfg_drag = cfg_vac;
+  cfg_drag.planner.air_drag_k = 0.01903;
+
+  plan::Planner p_vac(cfg_vac.planner);
+  plan::Planner p_drag(cfg_drag.planner);
+  p_vac.set_compensate_compute_time(false);
+  p_drag.set_compensate_compute_time(false);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  solver::Armor_pose ap;
+  ap.id = armor_auto_aim::three;
+  ap.type = armor_auto_aim::small;
+  ap.world_position = {6.0 - 0.24, 0.0, 0.2};
+  const auto ypd = utils::xyz2ypd(ap.world_position);
+  ap.world_spherical.yaw = ypd[0];
+  ap.world_spherical.pitch = ypd[1];
+  ap.world_spherical.distance = ypd[2];
+  ap.world_orientation.yaw = 0.0;
+  ap.timestamp = 0.0;
+  Eigen::VectorXd P0(11);
+  P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+  predict::Target moving(ap, t0, 0.24, 4, P0);
+  auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(moving.ekf());
+  ekf.x << 6.0, 0.0, 0.0, 2.0, 0.2, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+  moving.predict(0.0);
+
+  const auto out_vac = p_vac.plan(moving, 23.0);
+  const auto out_drag = p_drag.plan(moving, 23.0);
+  check(out_vac.control && out_drag.control, "真空与阻力 Planner 均应成功规划");
+  // Planner 坐标系中 pitch = -bullet_traj.pitch - pitch_offset（抬头更负）
+  check(out_drag.target_pitch < out_vac.target_pitch - 0.002f, "6 m 开启二次阻力时 Planner 应抬高俯仰角");
+  check(out_drag.target_yaw > out_vac.target_yaw + 0.002f, "6 m 横移目标开启二次阻力因飞时更长应加大横向提前量");
+}
+
+void test_shoot_delay_decoupled_and_dual_time_fire(const std::string & yaml_path)
+{
+  auto cfg_zero = app_config::AppConfig::load(yaml_path);
+  cfg_zero.planner.air_drag_k = 0.0;
+  cfg_zero.planner.low_speed_delay_time = 0.0;
+  cfg_zero.planner.high_speed_delay_time = 0.0;
+  cfg_zero.planner.shoot_delay = 0.0;
+  auto cfg_delay = cfg_zero;
+  cfg_delay.planner.shoot_delay = 0.06;  // 60 ms 实车拨弹延迟
+
+  plan::Planner p_zero(cfg_zero.planner);
+  plan::Planner p_delay(cfg_delay.planner);
+  p_zero.set_compensate_compute_time(false);
+  p_delay.set_compensate_compute_time(false);
+
+  const auto t0 = std::chrono::steady_clock::now();
+  solver::Armor_pose ap;
+  ap.id = armor_auto_aim::three;
+  ap.type = armor_auto_aim::small;
+  ap.world_position = {4.0 - 0.24, 0.0, 0.1};
+  const auto ypd = utils::xyz2ypd(ap.world_position);
+  ap.world_spherical.yaw = ypd[0];
+  ap.world_spherical.pitch = ypd[1];
+  ap.world_spherical.distance = ypd[2];
+  ap.world_orientation.yaw = 0.0;
+  ap.timestamp = 0.0;
+  Eigen::VectorXd P0(11);
+  P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+
+  // 1) 解耦验证：移动目标下 shoot_delay=0 与 shoot_delay=60ms 的云台跟踪角必须完全一致（不得混入 lead_time）
+  predict::Target moving(ap, t0, 0.24, 4, P0);
+  auto & ekf_m = const_cast<motion_model::ExtendedKalmanFilter &>(moving.ekf());
+  ekf_m.x << 4.0, 0.0, 0.0, 2.0, 0.1, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+  moving.predict(0.0);
+
+  const auto out_zero = p_zero.plan(std::optional<plan::TargetVariant>(moving), 23.0, t0);
+  const auto out_delay = p_delay.plan(std::optional<plan::TargetVariant>(moving), 23.0, t0);
+  check(out_zero.control && out_delay.control, "解耦测试下两个 Planner 均应成功规划");
+  check(
+    std::abs(out_zero.target_yaw - out_delay.target_yaw) < 1e-6f &&
+      std::abs(out_zero.target_pitch - out_delay.target_pitch) < 1e-6f,
+    "shoot_delay 必须与云台瞄准角 lead_time 彻底解耦，不得使目标角双重提前");
+
+  // 2) 出膛时刻可见性护栏（解除 settling 干扰并设阳性对照 p_zero.fire == true）：
+  //    单板模式下当前板在 t_arrival 处于 +1.05 rad (cos ≈ 0.50 >= 0.35)，
+  //    但 +60 ms 后旋转 0.48 rad 至 cos ≈ 0.04 < 0.35 -> p_zero 放行而 p_delay 必须拦截！
+  auto cfg_no_hold_zero = cfg_zero;
+  cfg_no_hold_zero.planner.plate_switch_hold_time = 0.0;
+  cfg_no_hold_zero.planner.fire_thresh = 0.05;  // 排除 MPC 轨迹误差干扰，纯检验 exit_plate_visible 门控
+  auto cfg_no_hold_delay = cfg_no_hold_zero;
+  cfg_no_hold_delay.planner.shoot_delay = 0.06;
+  plan::Planner p_zero_nh(cfg_no_hold_zero.planner);
+  plan::Planner p_delay_nh(cfg_no_hold_delay.planner);
+  p_zero_nh.set_compensate_compute_time(false);
+  p_delay_nh.set_compensate_compute_time(false);
+
+  predict::Target leaving(ap, t0, 0.24, 4, P0);
+  leaving.dual_model_enabled = false;
+  leaving.single_plate_mode = true;
+  leaving.last_id = 0;
+  auto & ekf_l = const_cast<motion_model::ExtendedKalmanFilter &>(leaving.ekf());
+  const double omega = 8.0;
+  const double fly_approx = 3.85 / 23.0;
+  ekf_l.x << 4.0, 0.0, 0.0, 0.0, 0.1, 0.0, 1.05 - omega * fly_approx, omega, 0.24, 0.0, 0.0;
+  leaving.predict(0.0);
+  const auto zero_plan = p_zero_nh.plan(leaving, 23.0);
+  const auto delay_plan = p_delay_nh.plan(leaving, 23.0);
+  check(zero_plan.control && delay_plan.control, "转出侧刃目标仍可跟踪");
+  check(zero_plan.fire, "阳性对照：shoot_delay=0 且已解除 settling 时当前板正对 (cos≈0.50) 应允许开火");
+  check(!delay_plan.fire, "60 ms 拨弹延迟后板已转出可见面（cos<0.35），必须提前禁火拦截废弹");
+
+  // 3) OutpostTarget 路径同样验证阳性对照 + 140 ms 延迟转出侧刃拦截
+  solver::Armor_pose op;
+  op.id = armor_auto_aim::outpost;
+  op.type = armor_auto_aim::small;
+  op.world_position = {4.0 - 0.2765, 0.0, 0.5};
+  const auto ypd_op = utils::xyz2ypd(op.world_position);
+  op.world_spherical.yaw = ypd_op[0];
+  op.world_spherical.pitch = ypd_op[1];
+  op.world_spherical.distance = ypd_op[2];
+  op.world_orientation.yaw = 0.0;
+  Eigen::VectorXd p0_op(11);
+  p0_op << 0.01, 1.0, 0.01, 1.0, 0.01, 1.0, 0.05, 1.0, 0.01, 0.01, 0.01;
+  predict::OutpostTarget outpost_leaving(op, t0, 0.2765, p0_op);
+  auto & ekf_op = const_cast<motion_model::ExtendedKalmanFilter &>(outpost_leaving.ekf());
+  // 3 块前哨板间隔 120°：使到达时刻板 0 处于 +0.96 rad (+55°, 最近板被 aim 选中，cos≈0.57 >= 0.35；
+  // 板 2 在 -65° 更远)，但 +0.14 s (2.51 rad/s * 0.14 s ≈ +20°) 后板 0 转至 +75° (cos≈0.26 < 0.35)！
+  const double op_fly = 3.85 / 23.0;
+  ekf_op.x << 4.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.96 - 2.51 * op_fly, 2.51, 0.2765, 0.0, 0.0;
+  auto cfg_op_delay = cfg_no_hold_zero;
+  cfg_op_delay.planner.shoot_delay = 0.14;
+  plan::Planner p_op_delay(cfg_op_delay.planner);
+  p_op_delay.set_compensate_compute_time(false);
+  const auto op_zero_plan = p_zero_nh.plan(outpost_leaving, 23.0);
+  const auto op_delay_plan = p_op_delay.plan(outpost_leaving, 23.0);
+  check(op_zero_plan.control && op_delay_plan.control, "前哨站转出侧刃仍应可跟踪");
+  check(op_zero_plan.aim_plate_index == 0, "到达时刻板 0 (+55°) 应为最近被选板");
+  check(op_zero_plan.fire, "前哨站阳性对照：shoot_delay=0 时板 0 仍正对 (cos≈0.57) 应允许开火");
+  check(!op_delay_plan.fire, "前哨站 140 ms 延迟后板 0 转出可见面（cos<0.35）应提前禁火");
+}
+
+void test_shooter_pitch_tilt_projection()
+{
+  app_config::ShooterConfig cfg;
+  cfg.first_tolerance = 3.0;
+  cfg.second_tolerance = 3.0;
+  cfg.judge_distance = 2.0;
+  cfg.auto_fire = true;
+  shooter::Shooter shooter(cfg);
+
+  // 3.0 m 处小装甲（half_h = 0.0625 * 0.85 = 0.053125 m）：
+  // 有效俯仰投影因子 = cos(armor_tilt_up - gs.pitch)（gs.pitch 向下为正）：
+  // - 平射 (gs.pitch = 0): cos(±15°) = 0.966 -> pitch_phys ≈ 0.0171 rad (0.98 deg)
+  // - 低头 30° 俯射 (gs.pitch = +0.52 rad，高打低):
+  //     普通车 (+15° 朝天) -> cos(15° - 30°) = cos(-15°) = 0.966 (正对，0.85 deg 放行)
+  //     前哨站 (-15° 朝地) -> cos(-15° - 30°) = cos(-45°) = 0.707 (变窄，0.85 deg 拒火)
+  // - 抬头 30° 仰射 (gs.pitch = -0.52 rad，低打高):
+  //     普通车 (+15° 朝天) -> cos(15° + 30°) = cos(45°) = 0.707 (变窄，0.85 deg 拒火)
+  //     前哨站 (-15° 朝地) -> cos(-15° + 30°) = cos(15°) = 0.966 (正对，0.85 deg 放行)
+  const shooter::TargetVariant car = make_static_target(3.0);
+  predict::Target outpost_like = make_static_target(3.0);
+  outpost_like.name = armor_auto_aim::ArmorName::outpost;
+  const shooter::TargetVariant outpost_var = outpost_like;
+
+  io::GimbalState gs_flat{};
+  io::GimbalState gs_down{}; gs_down.pitch = 0.52f;   // 低头 30° 俯射
+  io::GimbalState gs_up{};   gs_up.pitch = -0.52f;    // 抬头 30° 仰射
+
+  const double pitch_err = 0.85 * M_PI / 180.0;
+  check(shooter.checkfire(0.0, pitch_err, gs_flat, car, 3.0, 1.0), "平射普通车 0.85 deg 应放行");
+  check(shooter.checkfire(0.0, gs_down.pitch + pitch_err, gs_down, car, 3.0, 1.0),
+        "低头 30° 俯射朝上 +15° 普通车更正对，0.85 deg 应放行");
+  check(!shooter.checkfire(0.0, gs_down.pitch + pitch_err, gs_down, outpost_var, 3.0, 1.0),
+        "低头 30° 俯射朝下 -15° 前哨站有效投影收窄，0.85 deg 应拒火");
+  check(!shooter.checkfire(0.0, gs_up.pitch + pitch_err, gs_up, car, 3.0, 1.0),
+        "抬头 30° 仰射朝上 +15° 普通车有效投影收窄，0.85 deg 应拒火");
+  check(shooter.checkfire(0.0, gs_up.pitch + pitch_err, gs_up, outpost_var, 3.0, 1.0),
+        "抬头 30° 仰射朝下 -15° 前哨站更正对，0.85 deg 应放行");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -390,8 +652,11 @@ int main(int argc, char ** argv)
     test_limit_rad_nonfinite_and_bounds();
     test_shooter_checkfire_pi_wrap_and_nonfinite();
     test_shooter_physical_chord_tolerance();
+    test_shooter_pitch_tilt_projection();
     test_planner_spin_adaptive_plate_switch();
     test_planner_nonfinite_bullet_speed(argv[1]);
+    test_trajectory_quadratic_drag_rk4(argv[1]);
+    test_shoot_delay_decoupled_and_dual_time_fire(argv[1]);
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
     test_resolve_bridge_sample_time();
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";

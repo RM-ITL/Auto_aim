@@ -182,6 +182,8 @@ void validate_planner(ConfigValidator & v, const PlannerConfig & p)
   v.check_finite_non_negative("planner.plate_switch_margin", p.plate_switch_margin);
   v.check_finite_non_negative("planner.plate_switch_hold_time", p.plate_switch_hold_time);
   v.check_range("planner.max_fire_aim_jump", p.max_fire_aim_jump, 1e-6, 3.141592653589793);
+  v.check_range("planner.air_drag_k", p.air_drag_k, 0.0, 0.2);
+  v.check_range("planner.shoot_delay", p.shoot_delay, 0.0, 0.49);
 }
 
 void validate_aim_planner(ConfigValidator & v, const AimPlannerConfig & p)
@@ -347,6 +349,15 @@ std::vector<std::string> validate_collect_errors(const AppConfig & cfg, const YA
       validate_detector_yolov5(v, cfg.detector.yolov5);
     } else if (cfg.detector.yolo_name == "yolo11") {
       validate_detector_yolo11(v, cfg.detector.yolo11);
+    }
+    if (root["Tracker"] && root["yolo"]["enemy_color"]) {
+      const auto yolo_color = root["yolo"]["enemy_color"].as<std::string>();
+      if (yolo_color != cfg.tracker.enemy_color) {
+        v.add_error(fmt::format(
+          "yolo.enemy_color ('{}') conflicts with tracker.enemy_color ('{}'); "
+          "Tracker.enemy_color is the single source of truth (keep them identical or omit yolo.enemy_color)",
+          yolo_color, cfg.tracker.enemy_color));
+      }
     }
   }
   if (root["DM_IMU"]) {
