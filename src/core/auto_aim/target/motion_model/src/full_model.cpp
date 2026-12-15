@@ -74,11 +74,13 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
 
   // 卡方检验阈值按观测维数动态确定（95% 上分位）：
-  // dim z = 4 → χ²(4) = 9.488；dim z = 8（联合双灯条 UV）→ χ²(8) = 15.507；
+  // dim z = 4 → χ²(4) = 9.488；dim z = 8（联合四角 UV）→ χ²(8) = 15.507；
+  // dim z = 9（单板 8D UV + 1D 左右灯条深度差）→ χ²(9) = 16.919；
   // 其余维度采用 Wilson-Hilferty 95% 近似（z_0.95 = 1.6448536）。
   auto chi2_95 = [](int dof) -> double {
     if (dof == 4) return 9.488;
     if (dof == 8) return 15.507;
+    if (dof == 9) return 16.919;
     if (dof <= 0) return 9.488;
     const double d = static_cast<double>(dof);
     const double term = 1.0 - 2.0 / (9.0 * d) + 1.6448536 * std::sqrt(2.0 / (9.0 * d));

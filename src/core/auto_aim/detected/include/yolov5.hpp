@@ -1,6 +1,7 @@
 #ifndef AUTO_AIM__YOLOV5_HPP
 #define AUTO_AIM__YOLOV5_HPP
 
+#include <array>
 #include <opencv2/opencv.hpp>
 #include <openvino/openvino.hpp>
 #include <optional>
@@ -43,12 +44,17 @@ private:
 
   ov::Core core_;
   ov::CompiledModel compiled_model_;
-  // input_buf_ 必须声明在 infer_request_ 之前：确保逆序析构时先析构绑定裸指针的 infer_request_，
-  // 再释放 input_buf_ 像素内存，彻底杜绝析构期悬空指针。
-  cv::Mat input_buf_;
-  ov::InferRequest infer_request_;
-  int last_letterbox_w_ = 0;
-  int last_letterbox_h_ = 0;
+  // 双槽推理池（槽 0 主路 + 槽 1 异步中心补扫路）：
+  // 每槽内 input_buf 必须声明在 infer_request 之前，确保逆序析构时先销毁绑定裸指针的
+  // infer_request，再释放 input_buf 像素内存，彻底杜绝析构期悬空指针。
+  struct InferSlot
+  {
+    cv::Mat input_buf;
+    ov::InferRequest infer_request;
+    int last_letterbox_w = 0;
+    int last_letterbox_h = 0;
+  };
+  std::array<InferSlot, 2> infer_slots_;
   uint64_t center_fallback_counter_ = 0;
   bool last_center_fallback_hit_ = false;
 
@@ -57,6 +63,13 @@ private:
   cv::Mat tmp_img_;
 
   Traditional_Detector detector_;
+
+  double prepare_full_slot(InferSlot & slot, const cv::Mat & bgr_src);
+  cv::Point2f prepare_roi_slot(
+    InferSlot & slot, const cv::Mat & bgr_src, const cv::Point2f & center_hint);
+  std::vector<Armor> parse_slot_output(
+    InferSlot & slot, double scale, const cv::Point2f & offset,
+    const cv::Mat & bgr_src, int frame_count);
 
   std::vector<Armor> detect_full(const cv::Mat & bgr_img, int frame_count);
   std::vector<Armor> detect_in_roi(

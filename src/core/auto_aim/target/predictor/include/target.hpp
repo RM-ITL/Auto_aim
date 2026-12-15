@@ -239,7 +239,9 @@ private:
   bool is_parameter_reliable(int param_idx, double threshold) const;  // 置信度检查，来进行l和h状态变量的可用性判断
 
   void update_ypda(const solver::Armor_pose & armor_pose, int id);  // yaw pitch distance angle
-  void update_uv(const solver::Armor_pose & armor_pose, int id);    // 灯条端点像素 uv（单灯条 4 维）
+  // 去畸变 8D 联合 UV 像素更新；单板观测（single_plate_obs=true）时附加 1D 左右灯条深度差约束（9D），
+  // 返回本次实际生效的观测级 NIS 门限供恢复验收严格对齐。
+  double update_uv(const solver::Armor_pose & armor_pose, int id, bool single_plate_obs = false);
   void clamp_state();                                               // 状态 clamp：防 r 穿负 / 速度爆炸(§9-F)
 
   // uv 观测辅助

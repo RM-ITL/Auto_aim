@@ -61,9 +61,12 @@ YOLOV5Detector::YOLOV5Detector(const app_config::DetectorConfig & config, bool d
   model = ppp.build();
   compiled_model_ = core_.compile_model(
     model, device_, ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY));
-  infer_request_ = compiled_model_.create_infer_request();
-  input_buf_ = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
-  infer_request_.set_input_tensor(ov::Tensor(ov::element::u8, {1, 640, 640, 3}, input_buf_.data));
+  for (auto & slot : infer_slots_) {
+    slot.input_buf = cv::Mat(640, 640, CV_8UC3, cv::Scalar(0, 0, 0));
+    slot.infer_request = compiled_model_.create_infer_request();
+    slot.infer_request.set_input_tensor(
+      ov::Tensor(ov::element::u8, {1, 640, 640, 3}, slot.input_buf.data));
+  }
 }
 
 std::vector<Armor> YOLOV5Detector::detect(const cv::Mat & raw_img, int frame_count)
@@ -111,23 +114,63 @@ std::vector<Armor> YOLOV5Detector::detect(
     return detect_full(raw_img, frame_count);
   }
 
-  auto full_armors = detect_full(raw_img, frame_count);
-  if (has_target(full_armors)) {
-    last_center_fallback_hit_ = false;
-    return full_armors;
-  }
-  // 搜索态（无 ROI 提示）若整图未检出目标色且画幅大于 640x640：
-  // - 纯空帧巡检按 1/2 交替补扫画面中心 640x640 原分辨窗以控制 CPU 负载；
-  // - 一旦上一帧中心补扫检出目标色（如 6 m 远距进入 detecting 态），连续帧不再跳扫，
-  //   彻底杜绝与 Tracker min_detect_count=3 冲突导致的 lost<->detecting 死锁。
-  if (raw_img.cols > 640 && raw_img.rows > 640) {
+  // 搜索态（无 ROI 提示）：若画幅大于 640x640 且本帧需要中心 640x640 原分辨补扫，
+  // 使用双槽 InferRequest 异步重叠执行（槽 0 整图 + 槽 1 中心窗），把中心窗预处理与整图 parse()
+  // 完全隐藏在异步推理中，消除单帧双串行 infer() 延迟尖峰。
+  const bool large_frame = (raw_img.cols > 640 && raw_img.rows > 640);
+  if (large_frame) {
     const bool should_scan_center =
       last_center_fallback_hit_ || ((center_fallback_counter_++ & 1ULL) == 0ULL);
     if (should_scan_center) {
+      cv::Mat bgr_full = raw_img;
+      if (bgr_full.type() != CV_8UC3) {
+        cv::cvtColor(
+          raw_img, bgr_full,
+          raw_img.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
+      }
+
+      const double full_scale = prepare_full_slot(infer_slots_[0], bgr_full);
+      infer_slots_[0].infer_request.start_async();
+      struct AsyncWaitGuard
+      {
+        ov::InferRequest * req{nullptr};
+        bool waited{false};
+        void wait()
+        {
+          if (req && !waited) {
+            req->wait();
+            waited = true;
+          }
+        }
+        ~AsyncWaitGuard() { wait(); }
+      };
+      AsyncWaitGuard guard0{&infer_slots_[0].infer_request};
+
       const cv::Point2f img_center(
-        static_cast<float>(raw_img.cols) * 0.5f,
-        static_cast<float>(raw_img.rows) * 0.5f);
-      auto center_armors = detect_in_roi(raw_img, img_center, frame_count);
+        static_cast<float>(bgr_full.cols) * 0.5f,
+        static_cast<float>(bgr_full.rows) * 0.5f);
+      const cv::Point2f center_offset = prepare_roi_slot(infer_slots_[1], bgr_full, img_center);
+      infer_slots_[1].infer_request.start_async();
+      AsyncWaitGuard guard1{&infer_slots_[1].infer_request};
+
+      guard0.wait();
+      use_roi_ = false;
+      offset_ = cv::Point2f(0.0f, 0.0f);
+      auto full_armors =
+        parse_slot_output(infer_slots_[0], full_scale, offset_, bgr_full, frame_count);
+      if (has_target(full_armors)) {
+        guard1.wait();
+        last_center_fallback_hit_ = false;
+        return full_armors;
+      }
+
+      guard1.wait();
+      use_roi_ = true;
+      offset_ = center_offset;
+      roi_ = cv::Rect(
+        static_cast<int>(center_offset.x), static_cast<int>(center_offset.y), 640, 640);
+      auto center_armors =
+        parse_slot_output(infer_slots_[1], 1.0, center_offset, bgr_full, frame_count);
       const bool center_hit = has_target(center_armors);
       last_center_fallback_hit_ = center_hit;
       if (center_hit) {
@@ -136,21 +179,69 @@ std::vector<Armor> YOLOV5Detector::detect(
       return full_armors;
     }
   }
+
+  auto full_armors = detect_full(raw_img, frame_count);
   last_center_fallback_hit_ = false;
   return full_armors;
+}
+
+double YOLOV5Detector::prepare_full_slot(InferSlot & slot, const cv::Mat & bgr_src)
+{
+  const auto x_scale = static_cast<double>(640) / bgr_src.rows;
+  const auto y_scale = static_cast<double>(640) / bgr_src.cols;
+  const auto scale = std::min(x_scale, y_scale);
+  const auto h = std::clamp(static_cast<int>(bgr_src.rows * scale), 1, 640);
+  const auto w = std::clamp(static_cast<int>(bgr_src.cols * scale), 1, 640);
+
+  // 仅当 letterbox 有效区域缩小（如刚从 640x640 ROI 切回整图）时清零黑边区
+  if (w < slot.last_letterbox_w || h < slot.last_letterbox_h) {
+    if (h < 640) {
+      slot.input_buf(cv::Rect(0, h, 640, 640 - h)).setTo(cv::Scalar(0, 0, 0));
+    }
+    if (w < 640) {
+      slot.input_buf(cv::Rect(w, 0, 640 - w, h)).setTo(cv::Scalar(0, 0, 0));
+    }
+  }
+  slot.last_letterbox_w = w;
+  slot.last_letterbox_h = h;
+
+  if (bgr_src.cols == w && bgr_src.rows == h) {
+    bgr_src.copyTo(slot.input_buf(cv::Rect(0, 0, w, h)));
+  } else {
+    cv::resize(bgr_src, slot.input_buf(cv::Rect(0, 0, w, h)), {w, h}, 0.0, 0.0, cv::INTER_LINEAR);
+  }
+  return scale;
+}
+
+cv::Point2f YOLOV5Detector::prepare_roi_slot(
+  InferSlot & slot, const cv::Mat & bgr_src, const cv::Point2f & center_hint)
+{
+  const double cx = std::clamp(static_cast<double>(center_hint.x), 0.0, static_cast<double>(bgr_src.cols));
+  const double cy = std::clamp(static_cast<double>(center_hint.y), 0.0, static_cast<double>(bgr_src.rows));
+  const int x0 = std::clamp(static_cast<int>(std::lround(cx)) - 320, 0, bgr_src.cols - 640);
+  const int y0 = std::clamp(static_cast<int>(std::lround(cy)) - 320, 0, bgr_src.rows - 640);
+  const cv::Rect crop(x0, y0, 640, 640);
+
+  cv::Mat dst = slot.input_buf(cv::Rect(0, 0, 640, 640));
+  bgr_src(crop).copyTo(dst);
+  slot.last_letterbox_w = 640;
+  slot.last_letterbox_h = 640;
+  return cv::Point2f(static_cast<float>(x0), static_cast<float>(y0));
+}
+
+std::vector<Armor> YOLOV5Detector::parse_slot_output(
+  InferSlot & slot, double scale, const cv::Point2f & offset,
+  const cv::Mat & bgr_src, int frame_count)
+{
+  auto output_tensor = slot.infer_request.get_output_tensor();
+  auto output_shape = output_tensor.get_shape();
+  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+  return parse(scale, offset, output, bgr_src, frame_count);
 }
 
 std::vector<Armor> YOLOV5Detector::detect_in_roi(
   const cv::Mat & raw_img, const cv::Point2f & center_hint, int frame_count)
 {
-  const double cx = std::clamp(static_cast<double>(center_hint.x), 0.0, static_cast<double>(raw_img.cols));
-  const double cy = std::clamp(static_cast<double>(center_hint.y), 0.0, static_cast<double>(raw_img.rows));
-  const int x0 = std::clamp(static_cast<int>(std::lround(cx)) - 320, 0, raw_img.cols - 640);
-  const int y0 = std::clamp(static_cast<int>(std::lround(cy)) - 320, 0, raw_img.rows - 640);
-  roi_ = cv::Rect(x0, y0, 640, 640);
-  offset_ = cv::Point2f(static_cast<float>(x0), static_cast<float>(y0));
-  use_roi_ = true;
-
   // 保证传给下游 parse()/Traditional_Detector 的原图为 CV_8UC3，防止 1/4 通道图在 cvtColor(BGR2GRAY) 崩溃
   cv::Mat bgr_full = raw_img;
   if (bgr_full.type() != CV_8UC3) {
@@ -159,19 +250,12 @@ std::vector<Armor> YOLOV5Detector::detect_in_roi(
       raw_img.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
   }
 
-  // 1:1 零缩放拷贝到连续 640x640 推理缓冲（已绑定至 infer_request_ 输入张量，使用子视图确保绝不重分配底层内存）
-  cv::Mat dst = input_buf_(cv::Rect(0, 0, 640, 640));
-  bgr_full(roi_).copyTo(dst);
-  last_letterbox_w_ = 640;
-  last_letterbox_h_ = 640;
+  offset_ = prepare_roi_slot(infer_slots_[0], bgr_full, center_hint);
+  roi_ = cv::Rect(static_cast<int>(offset_.x), static_cast<int>(offset_.y), 640, 640);
+  use_roi_ = true;
 
-  infer_request_.infer();
-
-  auto output_tensor = infer_request_.get_output_tensor();
-  auto output_shape = output_tensor.get_shape();
-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-
-  return parse(1.0, offset_, output, bgr_full, frame_count);
+  infer_slots_[0].infer_request.infer();
+  return parse_slot_output(infer_slots_[0], 1.0, offset_, bgr_full, frame_count);
 }
 
 std::vector<Armor> YOLOV5Detector::detect_full(const cv::Mat & raw_img, int frame_count)
@@ -192,41 +276,14 @@ std::vector<Armor> YOLOV5Detector::detect_full(const cv::Mat & raw_img, int fram
   use_roi_ = false;
   offset_ = cv::Point2f(0.0f, 0.0f);
 
-  const auto x_scale = static_cast<double>(640) / raw_img.rows;
-  const auto y_scale = static_cast<double>(640) / raw_img.cols;
-  const auto scale = std::min(x_scale, y_scale);
-  const auto h = std::clamp(static_cast<int>(raw_img.rows * scale), 1, 640);
-  const auto w = std::clamp(static_cast<int>(raw_img.cols * scale), 1, 640);
-
-  // 仅当 letterbox 有效区域缩小（如刚从 640x640 ROI 切回整图）时清零黑边区
-  if (w < last_letterbox_w_ || h < last_letterbox_h_) {
-    if (h < 640) {
-      input_buf_(cv::Rect(0, h, 640, 640 - h)).setTo(cv::Scalar(0, 0, 0));
-    }
-    if (w < 640) {
-      input_buf_(cv::Rect(w, 0, 640 - w, h)).setTo(cv::Scalar(0, 0, 0));
-    }
-  }
-  last_letterbox_w_ = w;
-  last_letterbox_h_ = h;
-
   cv::Mat src = raw_img;
   if (src.type() != CV_8UC3) {
     cv::cvtColor(src, src, src.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
   }
-  if (src.cols == w && src.rows == h) {
-    src.copyTo(input_buf_(cv::Rect(0, 0, w, h)));
-  } else {
-    cv::resize(src, input_buf_(cv::Rect(0, 0, w, h)), {w, h}, 0.0, 0.0, cv::INTER_LINEAR);
-  }
+  const double scale = prepare_full_slot(infer_slots_[0], src);
 
-  infer_request_.infer();
-
-  auto output_tensor = infer_request_.get_output_tensor();
-  auto output_shape = output_tensor.get_shape();
-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
-
-  return parse(scale, offset_, output, src, frame_count);
+  infer_slots_[0].infer_request.infer();
+  return parse_slot_output(infer_slots_[0], scale, offset_, src, frame_count);
 }
 
 std::vector<Armor> YOLOV5Detector::parse(

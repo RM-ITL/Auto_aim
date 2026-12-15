@@ -559,6 +559,39 @@ void uv_duplicate_slot_dedup(const app_config::AppConfig & cfg)
   check(
     ekf8.last_nis > 9.488 && ekf8.last_nis < 15.507 && ekf8.data.at("nis_fail") == 0.0,
     "8D EKF update with NIS=12.0 must pass chi2(8)=15.507 without false nis_fail");
+
+  // 验证 full_model.cpp 动态 χ²(9) 95% 阈值 (=16.919，用于单板 8D UV + 1D 深度差联合更新)：
+  motion_model::ExtendedKalmanFilter ekf9(x0_chi2, P0_chi2);
+  Eigen::MatrixXd H9 = Eigen::MatrixXd::Zero(9, 11);
+  Eigen::MatrixXd R9 = Eigen::MatrixXd::Identity(9, 9);
+  Eigen::VectorXd z9 = Eigen::VectorXd::Constant(9, std::sqrt(1.8));  // NIS = 9 * 1.8 = 16.2 ∈ (15.507, 16.919)
+  ekf9.update(z9, H9, R9);
+  check(
+    ekf9.last_nis > 15.507 && ekf9.last_nis < 16.919 && ekf9.data.at("nis_fail") == 0.0,
+    "9D EKF update with NIS=16.2 must pass chi2(9)=16.919 without false nis_fail");
+
+  // 单板 9D DiffMeasure 深度差约束收敛验证：
+  // 构造真实的单板深度-偏航退化态：保持槽位 0 装甲板 3D 中心完全重合于 armor_pos，
+  // 仅将车体朝向与圆心绕板心旋转 +0.30 rad，验证单板 9D 联合观测能显著拉回 yaw 误差。
+  predict::Target yaw_target(obs, t0, 0.24, 4, p0);
+  yaw_target.dual_model_enabled = false;
+  yaw_target.set_uv_context(&solver, true, 6.0, 0.10, 0.40, true);
+  auto & y_ekf = const_cast<motion_model::ExtendedKalmanFilter &>(yaw_target.ekf());
+  const double init_yaw_bias = 0.30;
+  y_ekf.x[6] = init_yaw_bias;
+  y_ekf.x[0] = armor_pos.x() + 0.24 * std::cos(init_yaw_bias);
+  y_ekf.x[2] = armor_pos.y() + 0.24 * std::sin(init_yaw_bias);
+  yaw_target.predict(0.0);
+  const double err_before = std::abs(utils::limit_rad(yaw_target.ekf_x()[6] - 0.0));
+  for (int k = 0; k < 8; ++k) {
+    yaw_target.predict(0.01);
+    yaw_target.update(std::vector<solver::Armor_pose>{obs});
+  }
+  const double err_after = std::abs(utils::limit_rad(yaw_target.ekf_x()[6] - 0.0));
+  check(
+    yaw_target.ekf().update_count() >= 8 && err_before > 0.25 && err_after < err_before * 0.2,
+    "Single-plate 9D UV + DiffMeasure update must strongly pull biased yaw toward truth (before=" +
+      std::to_string(err_before) + ", after=" + std::to_string(err_after) + ")");
 }
 
 void planner_nonfinite_recovery()
