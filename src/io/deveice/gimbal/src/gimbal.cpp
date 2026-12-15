@@ -1,5 +1,7 @@
 #include "gimbal.hpp"
 
+#include <cmath>
+
 #include "logger.hpp"
 #include "math_tools.hpp"
 
@@ -68,6 +70,17 @@ GimbalState Gimbal::state() const
 {
   std::lock_guard<std::mutex> lock(mutex_);
   return state_;
+}
+
+bool Gimbal::has_fresh_state(double timeout_s) const
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!has_rx_state_ || reconnecting_.load()) {
+    return false;
+  }
+  const double age =
+    std::chrono::duration<double>(std::chrono::steady_clock::now() - last_rx_time_).count();
+  return std::isfinite(age) && age >= 0.0 && age <= timeout_s;
 }
 
 std::string Gimbal::str(GimbalMode mode) const
@@ -224,10 +237,28 @@ void Gimbal::read_thread()
       continue;
     }
 
+    // 校验数值有限性与非零四元数，防止损坏串口帧污染 EKF 与姿态缓冲
+    const float q0 = rx_data_.q[0];
+    const float q1 = rx_data_.q[1];
+    const float q2 = rx_data_.q[2];
+    const float q3 = rx_data_.q[3];
+    const double q_norm_sq =
+      static_cast<double>(q0) * q0 + static_cast<double>(q1) * q1 +
+      static_cast<double>(q2) * q2 + static_cast<double>(q3) * q3;
+    if (
+      !std::isfinite(rx_data_.yaw) || !std::isfinite(rx_data_.yaw_vel) ||
+      !std::isfinite(rx_data_.pitch) || !std::isfinite(rx_data_.pitch_vel) ||
+      !std::isfinite(rx_data_.bullet_speed) || !std::isfinite(q_norm_sq) ||
+      q_norm_sq < 1e-6) {
+      error_count++;
+      continue;
+    }
+
     // 数据包有效，清空错误计数
     error_count = 0;
 
     // 更新云台状态
+    const auto rx_now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
     state_.yaw = rx_data_.yaw;
@@ -236,25 +267,16 @@ void Gimbal::read_thread()
     state_.pitch_vel = rx_data_.pitch_vel;
     state_.bullet_speed = rx_data_.bullet_speed;
     state_.bullet_count = rx_data_.bullet_count;
+    has_rx_state_ = true;
+    last_rx_time_ = rx_now;
 
-    // 读取四元数 (wxyz顺序)
-    float q0 = rx_data_.q[0];  // w
-    float q1 = rx_data_.q[1];  // x
-    float q2 = rx_data_.q[2];  // y
-    float q3 = rx_data_.q[3];  // z
+    Eigen::Quaterniond q_converted(q0, q1, q2, q3);
 
-    Eigen::Quaterniond q_converted(
-        q0,
-        q1,
-        q2,
-        q3
-    );
-
-    // 使用标定四元数校正下位机IMU四元数: q_corrected = q_lower * q_calib^(-1)
+    // 使用标定四元数校正下位机IMU四元数
     Eigen::Quaterniond q_corrected = (q_calib_ * q_converted).normalized();
 
     // 推入校正后的四元数供 q()/q_for_image() 插值使用
-    imu_buffer_.push(q_corrected, std::chrono::steady_clock::now());
+    imu_buffer_.push(q_corrected, rx_now);
 
     // utils::logger()->debug(
     //     "[Gimbal] 原始: w:{:.3f}, x:{:.3f}, y:{:.3f}, z:{:.3f} -> 校正后: w:{:.3f}, x:{:.3f}, y:{:.3f}, z:{:.3f}",
@@ -288,6 +310,11 @@ void Gimbal::read_thread()
 void Gimbal::reconnect()
 {
   reconnecting_ = true;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    has_rx_state_ = false;
+    imu_buffer_.clear();
+  }
 
   while (!quit_) {
     utils::logger()->warn("[Gimbal] 尝试重连: {} ...", serial_.getPort());

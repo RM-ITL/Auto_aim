@@ -23,6 +23,32 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 
+add_library(direct_autoaim_app STATIC
+  src/direct_app.cpp
+)
+
+target_include_directories(direct_autoaim_app PUBLIC
+  include
+)
+
+ament_target_dependencies(direct_autoaim_app
+  rclcpp
+  Eigen3
+  deveice
+  auto_aim
+  utils
+  app_config
+  serial
+  autoaim_msgs
+)
+
+target_link_libraries(direct_autoaim_app
+  ${OpenCV_LIBS}
+  deveice::deveice
+  auto_aim::auto_aim
+  app_config::app_config
+)
+
 add_executable(sentry_node
   src/sentry.cpp
 )
@@ -62,24 +88,6 @@ ament_target_dependencies(sentry_node
   std_msgs
 )
 
-ament_target_dependencies(standard3_node
-  Eigen3
-  deveice
-  auto_aim
-  utils
-  app_config
-  serial
-)
-
-ament_target_dependencies(hero_node
-  Eigen3
-  deveice
-  auto_aim
-  utils
-  app_config
-  serial
-)
-
 target_link_libraries(sentry_node
   ${OpenCV_LIBS}
   deveice::deveice
@@ -88,18 +96,11 @@ target_link_libraries(sentry_node
 )
 
 target_link_libraries(standard3_node
-  ${OpenCV_LIBS}
-  deveice::deveice
-  auto_aim::auto_aim
-  app_config::app_config
+  direct_autoaim_app
 )
 
-
 target_link_libraries(hero_node
-  ${OpenCV_LIBS}
-  deveice::deveice
-  auto_aim::auto_aim
-  app_config::app_config
+  direct_autoaim_app
 )
 
 install(TARGETS

@@ -91,6 +91,7 @@ public:
 
   GimbalMode mode() const;
   GimbalState state() const;
+  bool has_fresh_state(double timeout_s = 0.3) const;
   std::string str(GimbalMode mode) const;
   Eigen::Quaterniond q(std::chrono::steady_clock::time_point t);
 
@@ -122,6 +123,8 @@ private:
 
   GimbalMode mode_{GimbalMode::IDLE};
   GimbalState state_{};
+  bool has_rx_state_{false};
+  std::chrono::steady_clock::time_point last_rx_time_{};
   // 姿态插值缓冲：非破坏性二分查找 + 小间隙 clamp，取代旧的破坏性队列 + identity 兜底。
   tools::ImuSnapshotBuffer imu_buffer_{1000, 0.010};
 
