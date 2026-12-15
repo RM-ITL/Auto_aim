@@ -77,7 +77,7 @@ yolo:
   yolov5_model_path: "src/model/yolov5.xml"
   # 推理设备
   device: "CPU"  # 可选: CPU, GPU, MYRIAD
-  enemy_color: "blue"  # 须与 Tracker.enemy_color 一致（实际生效真源为 Tracker.enemy_color）
+  enemy_color: "red"  # 须与 Tracker.enemy_color 一致（实际生效真源为 Tracker.enemy_color）
   # 检测阈值
   min_confidence: 0.6   # 最终过滤
   score_threshold: 0.7  # 初步筛选低置信度框
@@ -150,7 +150,7 @@ Solver:
 
 # Tracker参数
 Tracker:
-  enemy_color: "blue"  # 或 "blue"
+  enemy_color: "red"  # 或 "blue"
   # 跟踪状态机参数
   min_detect_count: 3              # 最小检测次数
   max_temp_lost_count: 15          # 普通目标的最大临时丢失容忍度
@@ -191,8 +191,8 @@ Tracker:
   geom_var_threshold: 0.04         # P_r/P_l 低于此值才记为可靠几何
   radius_margin: 0.05              # m，r 或 r+l 距发散边界(0.05,0.5)小于此值即降级
   vehicle_nis_warn_rate: 0.25      # 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
-  # 单板模式关联门限
-  single_assoc_max_xy: 0.15        # m
+  # 单板模式关联门限（2026-12-15 实车快甩复盘：0.15m 在急停折返边缘偏紧，放宽至 0.30m 防误拒 reinit 瞬跳）
+  single_assoc_max_xy: 0.30        # m
   single_assoc_max_yaw: 0.40       # rad
 
 
@@ -213,7 +213,7 @@ Shooter:
   first_tolerance: 0.1 # 近距离射击容差，degree
   second_tolerance: 0.1 # 远距离射击容差，degree
   judge_distance: 2 #距离判断阈值
-  auto_fire: true # 是否由自瞄控制射击
+  auto_fire: false # 是否由自瞄控制射击
 
 # planner调参：
 
@@ -228,7 +228,7 @@ Shooter:
 ###planner参数###
 Planner:
   fire_thresh: 0.003 # Planner内部的判断，是其当前值与规划序列的判断，不是闭环反馈
-  max_yaw_acc: 5 #20 最大Yaw加速度上限
+  max_yaw_acc: 20 # 2026-12-15 实车摆臂实测云台 |a_yaw| P95=69.6 rad/s^2，由 5 提至 20
   Q_yaw: [9e6, 0] # 状态权重矩阵Q的对角线元素：[位置权重, 速度权重]。
   # 9e6的高位置权重意味着强调精确跟踪目标角度，速度权重为0表示不惩罚速度偏差 
   R_yaw: [1]
@@ -240,8 +240,9 @@ Planner:
   decision_speed: 7 # rad/s， 高低速的判断阈值，大于此值的为高速目标
   # high_speed_delay_time: 0.1 # s，高速目标的额外时间补偿
   # low_speed_delay_time: 0.3 # s，低速目标的额外时间补偿
-  high_speed_delay_time: 0.0
-  low_speed_delay_time: 0.0
+  # 2026-12-15 单板实车摆臂 1ms 精细对齐实测：yaw comm_latency=45~49ms (全段48ms)，pitch=45ms
+  high_speed_delay_time: 0.048
+  low_speed_delay_time: 0.048
   # 拨盘发弹延迟：下发fire→弹丸出膛(通信+拨弹+摩擦轮)。高速摄影标定：弹着偏前调小、偏后调大。
   # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
   shoot_delay: 0.0 # s

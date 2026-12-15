@@ -464,14 +464,21 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
   const Eigen::Vector4d prior = armor_model_.xyza();
   const double slot_angle = 2.0 * CV_PI / std::max(1, armor_num_);
 
+  // 单板同槽匹配放宽法向角门限至 <0.45*slot_angle（4板约 40.5°），避免近正面 IPPE/运动模糊
+  // 造成 23°~35° 法向角抖动误拒同一块板并触发 reinit 速度归零瞬跳；相邻板/二号板仍严守 single_assoc_max_yaw。
+  const double same_plate_yaw_gate = std::max(single_assoc_max_yaw, 0.45 * slot_angle);
+  // 短暂偶丢 1~3 帧（如高速摆动运动模糊）适当放宽位置门限，直接平滑更新而不清零速度。
+  const bool brief_miss = armor_model_.stale_frames() > 1 && armor_model_.stale_frames() <= 4;
+  const double same_plate_xy_gate = brief_miss ? (1.5 * single_assoc_max_xy) : single_assoc_max_xy;
+
   int best = -1;
   double best_cost = 1e18;
   for (std::size_t i = 0; i < armor_poses.size(); ++i) {
     const auto & pose = armor_poses[i];
     const double dxy = (pose.world_position.head<2>() - prior.head<2>()).norm();
     const double dyaw = std::abs(utils::limit_rad(pose.world_orientation.yaw - prior[3]));
-    if (dxy > single_assoc_max_xy || dyaw > single_assoc_max_yaw) continue;
-    const double cost = dxy / single_assoc_max_xy + dyaw / single_assoc_max_yaw;
+    if (dxy > same_plate_xy_gate || dyaw > same_plate_yaw_gate) continue;
+    const double cost = dxy / same_plate_xy_gate + dyaw / same_plate_yaw_gate;
     if (cost < best_cost) { best_cost = cost; best = static_cast<int>(i); }
   }
 
@@ -522,19 +529,25 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
   const auto & pose = armor_poses[nearest];
   const int k = slot_offset(pose, prior[3]);
   if (k == 0) {
-    const bool missed_frames = armor_model_.stale_frames() > 1;  // 正常每帧 predict 一次后 stale=1
-    if (!missed_frames && single_reject_frames_ < model_switch_debounce_frames) return;
+    const bool prolonged_miss = armor_model_.stale_frames() > 4;  // 连续丢 >=4 帧才立即重捕获
+    if (!prolonged_miss && single_reject_frames_ < model_switch_debounce_frames) return;
     single_reject_frames_ = 0;
     frame_slots_ = {last_id};
     update_frame_bookkeeping(last_id);
-    armor_prior_xyza_ = prior;
-    armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
-    armor_obs_valid_ = true;
-    // 平移速度清零：漂移正是旧速度外推造成的；角速度保留（低速下接近 0）。
-    armor_model_.reinit(pose, last_id, Eigen::Vector3d::Zero(), armor_model_.yaw_rate());
     recovery_observations_.push_back({nearest, last_id});
     recovering_vehicle_ = false;
-    utils::logger()->debug("[Target] SingleArmor 重新捕获 id={} dxy={:.3f}", last_id, nearest_dxy);
+    if (nearest_dxy <= 0.60) {
+      // 中等偏移（非跨车瞬移）：直接平滑滤波拉回，避免 reinit 硬瞬移 + 速度归零抽动云台。
+      feed_armor_model(pose, last_id);
+      utils::logger()->debug("[Target] SingleArmor 平滑拉回 id={} dxy={:.3f}", last_id, nearest_dxy);
+    } else {
+      armor_prior_xyza_ = prior;
+      armor_obs_xyza_ << pose.world_position, utils::limit_rad(pose.world_orientation.yaw);
+      armor_obs_valid_ = true;
+      // 真正大幅漂移（>0.60m）：清零旧速度重新捕获。
+      armor_model_.reinit(pose, last_id, Eigen::Vector3d::Zero(), armor_model_.yaw_rate());
+      utils::logger()->debug("[Target] SingleArmor 重新捕获 id={} dxy={:.3f}", last_id, nearest_dxy);
+    }
     return;
   }
   single_reject_frames_ = 0;
@@ -1497,9 +1510,17 @@ bool Target::observation_matches_vehicle(const solver::Armor_pose & pose, int sl
 void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & poses)
 {
   std::string evidence;
+  // 仅靠单板角速度 (high_omega) 无法从零观测四板车的 r/l/h：
+  // 若此前从未在多板观测中标定过可信名义几何，严禁仅凭单板晃动强行恢复 Vehicle11D（防止奇数槽 1/3
+  // 通过 r+l / z+h 耦合把方差压低导致假恢复与 10°~28° 闪切跳变）。
+  const bool has_calibrated_geom =
+    (armor_num_ == 4) ? (nominal_valid_[0] && nominal_valid_[1] && nominal_valid_[2])
+                      : nominal_valid_[0];
   if (frame_both_classes_) evidence = "both_seen";
   else if (adjacent_match_) evidence = "adjacent_match";
-  else if (armor_obs_valid_ && std::abs(armor_model_.yaw_rate()) > model_switch_high_omega)
+  else if (
+    has_calibrated_geom && armor_obs_valid_ &&
+    std::abs(armor_model_.yaw_rate()) > model_switch_high_omega)
     evidence = "high_omega";
 
   if (recovery_observations_.empty() || (!recovering_vehicle_ && evidence.empty())) {
@@ -1520,6 +1541,14 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
   }
   // Stop a dual-plate recovery if its complementary-class evidence disappears.
   if (recovery_reason_ == "both_seen" && !frame_both_classes_) {
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_good_time_ = 0.0;
+    return;
+  }
+  if (
+    recovery_reason_ == "high_omega" &&
+    (!armor_obs_valid_ || std::abs(armor_model_.yaw_rate()) < model_switch_low_omega)) {
     recovering_vehicle_ = false;
     recovery_good_frames_ = 0;
     recovery_good_time_ = 0.0;

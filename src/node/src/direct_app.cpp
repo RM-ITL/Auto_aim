@@ -365,6 +365,9 @@ void DirectAutoAimApp::visualization_loop()
   auto last_fps_tick = std::chrono::steady_clock::now();
   int fps_frames = 0;
   double vis_fps = 0.0;
+  // OpenCV 4.5 GTK3 下 WND_PROP_VISIBLE 不受支持并恒返回 -1.0；
+  // 仅当曾经观测到 >= 1.0 后再跌落才认定窗口被用户关闭，防止首帧误退。
+  bool window_seen_visible = false;
 
   while (!quit_.load() && !g_direct_stop_requested.load()) {
     DirectDebugPacket packet;
@@ -440,7 +443,10 @@ void DirectAutoAimApp::visualization_loop()
         request_stop();
         break;
       }
-      if (cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE) < 1.0) {
+      const double visible = cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE);
+      if (visible >= 1.0) {
+        window_seen_visible = true;
+      } else if (window_seen_visible && visible < 1.0) {
         utils::logger()->info("[{}] 可视化窗口已关闭，正在停止...", app_tag_);
         request_stop();
         break;

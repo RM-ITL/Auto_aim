@@ -12,10 +12,14 @@ namespace motion_model
 {
 namespace
 {
-constexpr double kPositionAccelVariance = 16.0;
+// 实车 100Hz 摆臂录包反演标定（2026-12-15）：
+// - (16.0, 0.01, σ=10cm) 过慢(τ≈160ms)，快折返滞后 >30cm 反复触发拒收与 reinit 瞬跳；
+// - (64.0, 0.0009, σ=3cm) 在高速偶发掉帧段(50~60Hz)速度增益 K_vel 偏大(7.7)，易产生端点过冲鞭打；
+// - (25.0, 0.0025, σ=5cm) 兼顾低滞后(100Hz max_dxy≈22cm < 30cm 零拒收)与速度平滑(K_vel 降半)。
+constexpr double kPositionAccelVariance = 25.0;
 constexpr double kYawAccelVariance = 100.0;
-constexpr double kPositionMeasurementVariance = 0.01;
-constexpr double kYawMeasurementVariance = 0.04;
+constexpr double kPositionMeasurementVariance = 0.0025;
+constexpr double kYawMeasurementVariance = 0.02;
 constexpr int kMaxHealthyStaleFrames = 60;
 constexpr double kMaxHealthyPositionVariance = 4.0;
 constexpr double kMaxHealthyYawVariance = 4.0;

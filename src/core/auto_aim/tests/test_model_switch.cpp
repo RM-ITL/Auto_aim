@@ -862,6 +862,80 @@ void tracker_double_buffer_smooth_switch(const app_config::AppConfig & cfg)
   }
 }
 
+void single_armor_brisk_reversal_and_no_false_uv_promotion(const app_config::AppConfig & cfg)
+{
+  // 1) 单板 100Hz 剧烈往返摆动（1.6m 处 ±0.55m @ 0.8Hz，叠加 ±28° 法向角瞬时抖动 + 偶丢 1 帧）：
+  //    SingleArmorModel 必须稳定跟踪不触发拒收与 reinit 速度归零瞬跳（单帧方位角跳变 < 2.5 deg）
+  {
+    Fixture f;
+    f.target.single_assoc_max_xy = 0.30;
+    for (int i = 0; i < 40; ++i) f.step({pose(0.0)}, 0.01);
+    check(f.target.active_model() == Model::SingleArmor, "brisk reversal: enters SingleArmor");
+    double prev_az = 0.0;
+    bool has_prev = false;
+    double max_step_deg = 0.0;
+    for (int i = 0; i < 300; ++i) {
+      const double t_s = i * 0.01;
+      const double y = 0.55 * std::sin(2.0 * CV_PI * 0.8 * t_s);
+      if (i == 100 || i == 200) {
+        // 模拟运动模糊偶丢 1 帧，下帧恢复不得触发 reinit 速度归零瞬跳
+        f.step({}, 0.01);
+        continue;
+      }
+      solver::Armor_pose p;
+      p.id = armor_auto_aim::three;
+      p.type = armor_auto_aim::small;
+      p.world_position = {2.76, y, 0.10};
+      const auto ypd = utils::xyz2ypd(p.world_position);
+      p.world_spherical.yaw = ypd[0];
+      p.world_spherical.pitch = ypd[1];
+      p.world_spherical.distance = ypd[2];
+      // 在第 101/201 帧叠加 0.50 rad (28.6° > 0.40) PnP 法向角翻转
+      p.world_orientation.yaw = (i == 101 || i == 201) ? 0.50 : 0.0;
+      f.step({p}, 0.01);
+      const auto plates = f.target.armor_xyza_list();
+      const auto & a = plates[f.target.last_id];
+      const double az = std::atan2(a[1], a[0]);
+      if (has_prev) {
+        const double step_deg = std::abs(utils::limit_rad(az - prev_az)) * 180.0 / CV_PI;
+        max_step_deg = std::max(max_step_deg, step_deg);
+      }
+      prev_az = az;
+      has_prev = true;
+    }
+    check(f.target.active_model() == Model::SingleArmor,
+          "brisk reversal: pure translating single plate stays in SingleArmor");
+    check(max_step_deg < 2.5,
+          "brisk reversal: SingleArmor must track smoothly without reinit teleport (max_step_deg=" +
+            std::to_string(max_step_deg) + ")");
+  }
+
+  // 2) 从未观测双板/未标定几何的单板在奇数槽 (id=1) 快速晃动 (|omega|>0.8) 时，
+  //    UV 观测不得因 r+l/z+h 耦合把方差压低而误触发 high_omega 假恢复 Vehicle11D
+  {
+    solver::Solver solver(cfg.solver);
+    solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    Fixture f;
+    f.target.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    auto proj = [&](solver::Armor_pose p) {
+      p.detected_corners = solver.getYawOptimizer()->reproject_armor_out(
+        p.world_position, p.world_orientation.yaw, p.type, p.id);
+      return p;
+    };
+    for (int i = 0; i < 66; ++i) f.step({proj(pose(-CV_PI / 4))}, 0.02);
+    check(f.target.active_model() == Model::SingleArmor, "odd-slot guard: enters SingleArmor");
+    f.target.last_id = 1;  // 强制置为奇数槽 (触碰 r+l 与 h)
+    for (int i = 0; i < 120; ++i) {
+      const double yaw = -CV_PI / 4 + 0.35 * std::sin(2.0 * CV_PI * 0.9 * (i * 0.01));  // |omega| 峰值 ~2.0 rad/s
+      solver::Armor_pose p = pose(-CV_PI / 4);
+      p.world_orientation.yaw = yaw;
+      f.step({proj(p)}, 0.01);
+    }
+    check(f.target.active_model() == Model::SingleArmor && f.target.diag().model_switch_count == 1,
+          "odd-slot guard: uncalibrated rotating single plate must NOT false-promote to Vehicle11D");
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -879,6 +953,7 @@ int main(int argc, char ** argv)
     tracker_mislabel_tolerance(cfg);
     tracker_double_buffer_smooth_switch(cfg);
     roi_hint_negative_k3_foldback_guard(cfg);
+    single_armor_brisk_reversal_and_no_false_uv_promotion(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {
