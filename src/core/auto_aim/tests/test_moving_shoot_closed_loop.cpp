@@ -654,6 +654,48 @@ int main(int argc, char ** argv)
       throw std::runtime_error(joined);
     }
 
+    // 补充验证：底盘偏心杠杆臂 ω × r 与枪口云台切向速度前馈（精确物理值 + fail-closed 护栏）
+    {
+      using Clock = utils::SelfVelocityEstimator::Clock;
+      const auto t0 = Clock::now();
+      utils::SelfVelocityEstimator::Config lcfg;
+      lcfg.gimbal_lever_arm_child = Eigen::Vector3d(0.15, 0.0, 0.0);  // 云台偏心 +15 cm
+      lcfg.max_angular_speed_rad_s = 20.0;
+      lcfg.lpf_alpha = 1.0;
+      utils::SelfVelocityEstimator est(lcfg);
+
+      // ω = (0, 0, +6 rad/s), r = (0.15, 0, 0) => ω × r = (0, +0.90, 0) m/s
+      const bool ok = est.update_from_child_twist(
+        Eigen::Quaterniond::Identity(), Eigen::Vector3d(1.0, 0.0, 0.0),
+        Eigen::Vector3d(0.0, 0.0, 6.0), t0);
+      const Eigen::Vector3d v = est.velocity(t0);
+      if (!ok || (v - Eigen::Vector3d(1.0, 0.90, 0.0)).norm() > 1e-6) {
+        throw std::runtime_error("底盘杠杆臂 ω × r 切向速度计算不准确");
+      }
+      // 角速度超限（> 20 rad/s）与 NaN 必须 fail-closed 归零
+      const bool bad_w = est.update_from_child_twist(
+        Eigen::Quaterniond::Identity(), Eigen::Vector3d(1.0, 0.0, 0.0),
+        Eigen::Vector3d(0.0, 0.0, 30.0), t0 + std::chrono::milliseconds(20));
+      if (bad_w || est.velocity(t0 + std::chrono::milliseconds(20)).norm() > 1e-9) {
+        throw std::runtime_error("底盘角速度超限时必须 fail-closed 归零");
+      }
+
+      // 枪口切向速度：yaw=0, pitch=0, yaw_vel=+4 rad/s, pitch_vel=+2 rad/s(向下), L=0.22 m
+      // => v_muzzle = (0, +0.88, -0.44) m/s
+      const Eigen::Vector3d vm = utils::SelfVelocityEstimator::muzzle_tangential_velocity(
+        0.0, 0.0, 4.0, 2.0, 0.22);
+      if ((vm - Eigen::Vector3d(0.0, 0.88, -0.44)).norm() > 1e-6) {
+        throw std::runtime_error("枪口云台切向速度公式不准确");
+      }
+      // NaN / 超速 / 零杆长必须 fail-closed 返回零向量
+      const double nan = std::numeric_limits<double>::quiet_NaN();
+      if (utils::SelfVelocityEstimator::muzzle_tangential_velocity(nan, 0.0, 1.0, 0.0, 0.22).norm() > 1e-9 ||
+          utils::SelfVelocityEstimator::muzzle_tangential_velocity(0.0, 0.0, 50.0, 0.0, 0.22, 3.0).norm() > 1e-9 ||
+          utils::SelfVelocityEstimator::muzzle_tangential_velocity(0.0, 0.0, 4.0, 0.0, 0.0).norm() > 1e-9) {
+        throw std::runtime_error("枪口切向速度异常输入必须 fail-closed 归零");
+      }
+    }
+
     std::cout << "test_moving_shoot_closed_loop: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

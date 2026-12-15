@@ -94,6 +94,20 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     ros_node_->declare_parameter<double>("odom_yaw_offset_rad", 0.0);
   const double odom_lpf_alpha =
     ros_node_->declare_parameter<double>("odom_lpf_alpha", 0.6);
+  const auto odom_gimbal_lever_arm_vec =
+    ros_node_->declare_parameter<std::vector<double>>("odom_gimbal_lever_arm", {0.0, 0.0, 0.0});
+  muzzle_lever_arm_m_ =
+    ros_node_->declare_parameter<double>("muzzle_lever_arm_m", 0.0);
+  if (
+    odom_gimbal_lever_arm_vec.size() != 3 ||
+    !std::isfinite(odom_gimbal_lever_arm_vec[0]) ||
+    !std::isfinite(odom_gimbal_lever_arm_vec[1]) ||
+    !std::isfinite(odom_gimbal_lever_arm_vec[2])) {
+    throw std::invalid_argument("odom_gimbal_lever_arm 必须是长度为 3 的有限实数数组 [x, y, z]");
+  }
+  if (!std::isfinite(muzzle_lever_arm_m_) || muzzle_lever_arm_m_ < 0.0 || muzzle_lever_arm_m_ > 1.0) {
+    throw std::invalid_argument("muzzle_lever_arm_m 必须在 [0.0, 1.0] m 内");
+  }
   if (!std::isfinite(bridge_state_timeout_s) || bridge_state_timeout_s <= 0.0) {
     throw std::invalid_argument("bridge_state_timeout_s 必须是有限正数");
   }
@@ -182,6 +196,8 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
       vel_cfg.max_speed_mps = max_self_speed_mps;
       vel_cfg.yaw_offset_rad = odom_yaw_offset_rad;
       vel_cfg.lpf_alpha = odom_lpf_alpha;
+      vel_cfg.gimbal_lever_arm_child = Eigen::Vector3d(
+        odom_gimbal_lever_arm_vec[0], odom_gimbal_lever_arm_vec[1], odom_gimbal_lever_arm_vec[2]);
       self_vel_estimator_ = std::make_unique<utils::SelfVelocityEstimator>(vel_cfg);
       odom_sub_ = ros_node_->create_subscription<nav_msgs::msg::Odometry>(
         odom_topic, rclcpp::SensorDataQoS(),
@@ -189,8 +205,10 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
           odom_callback(msg);
         });
       utils::logger()->info(
-        "[Pipeline/Bridge] 已启用自车速度前馈补偿: topic={} timeout={:.3f}s max_speed={:.2f}m/s yaw_offset={:.4f}rad alpha={:.2f}",
-        odom_topic, odom_timeout_s, max_self_speed_mps, odom_yaw_offset_rad, odom_lpf_alpha);
+        "[Pipeline/Bridge] 已启用自车速度前馈补偿: topic={} timeout={:.3f}s max_speed={:.2f}m/s yaw_offset={:.4f}rad alpha={:.2f} lever=[{:.3f},{:.3f},{:.3f}]m muzzle={:.3f}m",
+        odom_topic, odom_timeout_s, max_self_speed_mps, odom_yaw_offset_rad, odom_lpf_alpha,
+        vel_cfg.gimbal_lever_arm_child.x(), vel_cfg.gimbal_lever_arm_child.y(),
+        vel_cfg.gimbal_lever_arm_child.z(), muzzle_lever_arm_m_);
     }
   }
 
@@ -802,10 +820,14 @@ void PipelineApp::planner_loop()
 
     auto gs = runtime_state();
     const auto plan_now = std::chrono::steady_clock::now();
-    const Eigen::Vector3d plan_self_vel =
+    Eigen::Vector3d plan_self_vel =
       (enable_self_vel_comp_ && self_vel_estimator_)
         ? self_vel_estimator_->velocity(plan_now)
         : Eigen::Vector3d::Zero();
+    if (enable_self_vel_comp_ && muzzle_lever_arm_m_ > 0.0) {
+      plan_self_vel += utils::SelfVelocityEstimator::muzzle_tangential_velocity(
+        gs.yaw, gs.pitch, gs.yaw_vel, gs.pitch_vel, muzzle_lever_arm_m_);
+    }
 
     auto plan_result = planner_->plan(target, gs.bullet_speed, plan_now, plan_self_vel);
 
@@ -1043,8 +1065,13 @@ void PipelineApp::odom_callback(const nav_msgs::msg::Odometry::SharedPtr msg)
     msg->twist.twist.linear.x,
     msg->twist.twist.linear.y,
     msg->twist.twist.linear.z);
+  const Eigen::Vector3d omega_child(
+    msg->twist.twist.angular.x,
+    msg->twist.twist.angular.y,
+    msg->twist.twist.angular.z);
 
-  if (!self_vel_estimator_->update_from_child_twist(q_child_to_odom, v_child, sample_time)) {
+  if (!self_vel_estimator_->update_from_child_twist(
+        q_child_to_odom, v_child, omega_child, sample_time)) {
     if (rx_steady - odom_last_invalid_warn_ > std::chrono::seconds(1)) {
       if (self_vel_estimator_->is_valid(rx_steady)) {
         utils::logger()->warn(
