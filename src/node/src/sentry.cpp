@@ -68,6 +68,12 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     "enable_visualization", false);
   enable_record_stream_ = ros_node_->declare_parameter<bool>(
     "enable_record_stream", false);
+  record_trigger_on_engage_ = ros_node_->declare_parameter<bool>(
+    "record_trigger_on_engage", false);
+  record_pre_buffer_sec_ = ros_node_->declare_parameter<double>(
+    "record_pre_buffer_sec", record_pre_buffer_sec_);
+  record_post_hold_sec_ = ros_node_->declare_parameter<double>(
+    "record_post_hold_sec", record_post_hold_sec_);
   record_fps_ = ros_node_->declare_parameter<double>("record_fps", record_fps_);
   record_image_topic_ = ros_node_->declare_parameter<std::string>(
     "record_image_topic", record_image_topic_);
@@ -77,6 +83,12 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     "record_frame_id", record_frame_id_);
   if (!std::isfinite(record_fps_)) {
     throw std::invalid_argument("record_fps 必须是有限实数（<=0 表示不抽帧全发）");
+  }
+  if (!std::isfinite(record_pre_buffer_sec_) || record_pre_buffer_sec_ < 0.0 || record_pre_buffer_sec_ > 15.0) {
+    throw std::invalid_argument("record_pre_buffer_sec 必须在 [0.0, 15.0] s 内");
+  }
+  if (!std::isfinite(record_post_hold_sec_) || record_post_hold_sec_ < 0.0 || record_post_hold_sec_ > 15.0) {
+    throw std::invalid_argument("record_post_hold_sec 必须在 [0.0, 15.0] s 内");
   }
   const double bridge_state_timeout_s =
     ros_node_->declare_parameter<double>("bridge_state_timeout_s", 0.3);
@@ -219,10 +231,13 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     record_imu_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>(
       record_imu_topic_, record_qos);
     utils::logger()->info(
-      "[Pipeline/Record] 已启用在线同步录包发布: image={} imu={} fps={}",
+      "[Pipeline/Record] 已启用在线同步录包发布: image={} imu={} fps={} mode={}",
       record_image_topic_, record_imu_topic_,
       record_fps_ > 0.0 ? std::to_string(static_cast<int>(record_fps_)) + " (抽帧)"
-                        : std::string("全发"));
+                        : std::string("全发"),
+      record_trigger_on_engage_
+        ? fmt::format("接敌环形触发(pre={:.1f}s,post={:.1f}s)", record_pre_buffer_sec_, record_post_hold_sec_)
+        : std::string("全量直通"));
   }
 
   visualization_frame_counter_.store(0);
@@ -293,28 +308,6 @@ int PipelineApp::run()
     }
     orientation = *orientation_opt;
 
-    if (enable_record_stream_ && record_image_pub_ && record_imu_pub_) {
-      bool should_record = true;
-      if (record_fps_ > 0.0 && has_record_published_) {
-        const double min_interval_s = 1.0 / record_fps_;
-        const double since_last =
-          std::chrono::duration<double>(timestamp - last_record_stamp_).count();
-        if (since_last < min_interval_s) {
-          should_record = false;
-        }
-      }
-      if (should_record) {
-        RecordPacket rec;
-        rec.raw_image = img.clone();
-        rec.timestamp = timestamp;
-        rec.orientation = orientation;
-        rec.valid = true;
-        record_queue_.push(std::move(rec));
-        has_record_published_ = true;
-        last_record_stamp_ = timestamp;
-      }
-    }
-
     if (orientation_pub_) {
       auto msg = autoaim_msgs::msg::Orienta{};
       msg.w = orientation.w(),
@@ -369,6 +362,29 @@ int PipelineApp::run()
     auto targets = tracker_->track(armor_list, timestamp, true, track_self_vel);
 
     const std::string post_track_state = tracker_->state();
+    if (enable_record_stream_ && record_image_pub_ && record_imu_pub_) {
+      bool should_record = true;
+      if (record_fps_ > 0.0 && has_record_published_) {
+        const double min_interval_s = 1.0 / record_fps_;
+        const double since_last =
+          std::chrono::duration<double>(timestamp - last_record_stamp_).count();
+        if (since_last < min_interval_s) {
+          should_record = false;
+        }
+      }
+      if (should_record) {
+        RecordPacket rec;
+        rec.raw_image = img.clone();
+        rec.timestamp = timestamp;
+        rec.orientation = orientation;
+        rec.engaged = (post_track_state != "lost");
+        rec.valid = true;
+        record_queue_.push(std::move(rec));
+        has_record_published_ = true;
+        last_record_stamp_ = timestamp;
+      }
+    }
+
     if (!targets.empty() && (post_track_state == "tracking" || post_track_state == "detecting" ||
                              post_track_state == "temp_lost")) {
       latest_roi_target = targets.front();
@@ -690,6 +706,65 @@ void PipelineApp::record_loop()
   std::uint64_t window_frames = 0;
   auto last_log = std::chrono::steady_clock::now();
 
+  // 接敌环形缓冲触发态状态（仅在 record_trigger_on_engage_ == true 时使用）
+  constexpr std::size_t kMaxPreBufferFrames = 240;
+  std::deque<RecordPacket> pre_buffer;
+  bool ever_engaged = false;
+  bool recording_active = false;
+  std::chrono::steady_clock::time_point last_engaged_stamp{};
+
+  auto publish_one = [&](const RecordPacket & pkt) {
+    cv::Mat bgr;
+    if (is_mindvision) {
+      cv::cvtColor(pkt.raw_image, bgr, cv::COLOR_RGB2BGR);
+    } else if (pkt.raw_image.channels() == 1) {
+      cv::cvtColor(pkt.raw_image, bgr, cv::COLOR_GRAY2BGR);
+    } else if (!pkt.raw_image.isContinuous()) {
+      bgr = pkt.raw_image.clone();
+    } else {
+      bgr = pkt.raw_image;
+    }
+
+    if (bgr.type() != CV_8UC3) {
+      utils::logger()->warn(
+        "[Pipeline/Record] 跳过非 CV_8UC3 图像帧 (type={})", bgr.type());
+      return;
+    }
+
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      pkt.timestamp.time_since_epoch()).count();
+    const rclcpp::Time stamp(ns, RCL_STEADY_TIME);
+
+    sensor_msgs::msg::Image img_msg;
+    img_msg.header.stamp = stamp;
+    img_msg.header.frame_id = record_frame_id_;
+    img_msg.height = static_cast<std::uint32_t>(bgr.rows);
+    img_msg.width = static_cast<std::uint32_t>(bgr.cols);
+    img_msg.encoding = "bgr8";
+    img_msg.is_bigendian = false;
+    img_msg.step = static_cast<std::uint32_t>(bgr.cols * 3);
+    const std::size_t bytes = bgr.total() * bgr.elemSize();
+    img_msg.data.assign(bgr.data, bgr.data + bytes);
+
+    autoaim_msgs::msg::Orienta imu_msg;
+    imu_msg.w = static_cast<float>(pkt.orientation.w());
+    imu_msg.x = static_cast<float>(pkt.orientation.x());
+    imu_msg.y = static_cast<float>(pkt.orientation.y());
+    imu_msg.z = static_cast<float>(pkt.orientation.z());
+    imu_msg.dm_w = 0.0f;
+    imu_msg.dm_x = 0.0f;
+    imu_msg.dm_y = 0.0f;
+    imu_msg.dm_z = 0.0f;
+
+    // 严格先发图像再发姿态，保持与 record_node / replay_node 1:1 顺序配对契约
+    record_image_pub_->publish(img_msg);
+    record_imu_pub_->publish(imu_msg);
+
+    ++total_frames;
+    record_published_frames_.store(total_frames);
+    ++window_frames;
+  };
+
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
       break;
@@ -702,61 +777,57 @@ void PipelineApp::record_loop()
     }
 
     try {
-      cv::Mat bgr;
-      if (is_mindvision) {
-        cv::cvtColor(packet.raw_image, bgr, cv::COLOR_RGB2BGR);
-      } else if (packet.raw_image.channels() == 1) {
-        cv::cvtColor(packet.raw_image, bgr, cv::COLOR_GRAY2BGR);
-      } else if (!packet.raw_image.isContinuous()) {
-        bgr = packet.raw_image.clone();
+      if (!record_trigger_on_engage_) {
+        publish_one(packet);
+      } else if (packet.engaged) {
+        if (!recording_active) {
+          utils::logger()->info(
+            "[Pipeline/Record] 检测到接敌，冲刷环形预缓冲 {} 帧并开始同步录包", pre_buffer.size());
+          while (!pre_buffer.empty()) {
+            publish_one(pre_buffer.front());
+            pre_buffer.pop_front();
+          }
+          recording_active = true;
+        }
+        ever_engaged = true;
+        last_engaged_stamp = packet.timestamp;
+        publish_one(packet);
       } else {
-        bgr = packet.raw_image;
+        const bool in_post_hold =
+          ever_engaged &&
+          std::chrono::duration<double>(packet.timestamp - last_engaged_stamp).count() <=
+            record_post_hold_sec_;
+        if (recording_active && in_post_hold) {
+          publish_one(packet);
+        } else {
+          if (recording_active) {
+            utils::logger()->info(
+              "[Pipeline/Record] 脱战尾录 {:.1f}s 完成，恢复环形待机缓冲", record_post_hold_sec_);
+            recording_active = false;
+          }
+          if (record_pre_buffer_sec_ > 0.0) {
+            pre_buffer.push_back(std::move(packet));
+            while (pre_buffer.size() > kMaxPreBufferFrames) {
+              pre_buffer.pop_front();
+            }
+            const auto newest = pre_buffer.back().timestamp;
+            while (
+              pre_buffer.size() > 1 &&
+              std::chrono::duration<double>(newest - pre_buffer.front().timestamp).count() >
+                record_pre_buffer_sec_) {
+              pre_buffer.pop_front();
+            }
+          }
+        }
       }
 
-      if (bgr.type() != CV_8UC3) {
-        utils::logger()->warn(
-          "[Pipeline/Record] 跳过非 CV_8UC3 图像帧 (type={})", bgr.type());
-        continue;
-      }
-
-      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        packet.timestamp.time_since_epoch()).count();
-      const rclcpp::Time stamp(ns, RCL_STEADY_TIME);
-
-      sensor_msgs::msg::Image img_msg;
-      img_msg.header.stamp = stamp;
-      img_msg.header.frame_id = record_frame_id_;
-      img_msg.height = static_cast<std::uint32_t>(bgr.rows);
-      img_msg.width = static_cast<std::uint32_t>(bgr.cols);
-      img_msg.encoding = "bgr8";
-      img_msg.is_bigendian = false;
-      img_msg.step = static_cast<std::uint32_t>(bgr.cols * 3);
-      const std::size_t bytes = bgr.total() * bgr.elemSize();
-      img_msg.data.assign(bgr.data, bgr.data + bytes);
-
-      autoaim_msgs::msg::Orienta imu_msg;
-      imu_msg.w = static_cast<float>(packet.orientation.w());
-      imu_msg.x = static_cast<float>(packet.orientation.x());
-      imu_msg.y = static_cast<float>(packet.orientation.y());
-      imu_msg.z = static_cast<float>(packet.orientation.z());
-      imu_msg.dm_w = 0.0f;
-      imu_msg.dm_x = 0.0f;
-      imu_msg.dm_y = 0.0f;
-      imu_msg.dm_z = 0.0f;
-
-      // 严格先发图像再发姿态，保持与 record_node / replay_node 1:1 顺序配对契约
-      record_image_pub_->publish(img_msg);
-      record_imu_pub_->publish(imu_msg);
-
-      ++total_frames;
-      record_published_frames_.store(total_frames);
-      ++window_frames;
       const auto now = std::chrono::steady_clock::now();
       if (now - last_log >= std::chrono::seconds(5)) {
         const double elapsed = std::chrono::duration<double>(now - last_log).count();
         const double fps = elapsed > 0.0 ? static_cast<double>(window_frames) / elapsed : 0.0;
         utils::logger()->info(
-          "[Pipeline/Record] 已发布同步录包 {} 帧，当前 {:.1f} fps", total_frames, fps);
+          "[Pipeline/Record] 已发布同步录包 {} 帧，当前 {:.1f} fps (pre_buf={})",
+          total_frames, fps, pre_buffer.size());
         last_log = now;
         window_frames = 0;
       }

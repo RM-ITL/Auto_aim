@@ -63,6 +63,7 @@ struct RecordPacket
   cv::Mat raw_image;
   std::chrono::steady_clock::time_point timestamp{};
   Eigen::Quaterniond orientation{Eigen::Quaterniond::Identity()};
+  bool engaged{false};
   bool valid{false};
 };
 
@@ -136,6 +137,9 @@ private:
   // 在线闭环同步录包发布流（默认关闭，零开销；开启后异步按 record_fps 抽帧发布
   // 严格 1:1 对齐的原始 BGR8 图像 + 曝光时刻同步四元数，与 test_pipeline/replay_node 100% 兼容）
   bool enable_record_stream_{false};
+  bool record_trigger_on_engage_{false};
+  double record_pre_buffer_sec_{3.0};
+  double record_post_hold_sec_{3.0};
   double record_fps_{60.0};
   std::string record_image_topic_{"/image_raw"};
   std::string record_imu_topic_{"/imu/quaternion"};

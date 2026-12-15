@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <list>
@@ -46,12 +47,20 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
 
   image_topic_ = ros_node_->declare_parameter<std::string>("image_topic", image_topic_);
   imu_topic_ = ros_node_->declare_parameter<std::string>("imu_topic", imu_topic_);
+  use_dynamic_roi_ = ros_node_->declare_parameter<bool>("use_dynamic_roi", true);
+  replay_bullet_speed_ = ros_node_->declare_parameter<double>("bullet_speed", 23.0);
+  if (!std::isfinite(replay_bullet_speed_) || replay_bullet_speed_ <= 0.0) {
+    replay_bullet_speed_ = 23.0;
+  }
 
   detector_ = std::make_unique<armor_auto_aim::Detector>(app_config.detector);
   solver_ = std::make_unique<solver::Solver>(app_config.solver);
   yaw_optimizer_ = solver_->getYawOptimizer();
-  // 接上 tracker，使解算结果流入 EKF，从而产出 NIS/归一化残差用于一致性对比。
+  // 全链路：Detector -> Solver -> Tracker -> Planner(确定性包时钟) -> Shooter
   tracker_ = std::make_unique<tracker::Tracker>(app_config.tracker, *solver_);
+  planner_ = std::make_unique<plan::Planner>(app_config.planner);
+  planner_->set_compensate_compute_time(false);
+  shooter_ = std::make_unique<shooter::Shooter>(app_config.shooter);
   uv_mode_ = app_config.tracker.use_uv_observation;  // 决定 [NIS-STAT] 逐维残差标签语义
 
   const auto diag_path = ros_node_->declare_parameter<std::string>("diag_csv", "");
@@ -61,12 +70,16 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
                  "armor_init,armor_healthy,armor_conf,armor_nis_rate,armor_yaw_rate,"
                  "armor_x,armor_y,armor_z,armor_yaw,prior_x,prior_y,prior_z,prior_yaw,"
                  "obs_valid,obs_x,obs_y,obs_z,obs_yaw,nis_x,nis_y,nis_z,nis_yaw,"
-                 "r,l,h,P_h,vehicle_nis_rate,t_other,out_x,out_y,out_z,out_yaw,omega_out,recovering_vehicle,recovery_good_frames,valid_slot_count,P_r,P_l\n";
+                 "r,l,h,P_h,vehicle_nis_rate,t_other,out_x,out_y,out_z,out_yaw,omega_out,"
+                 "recovering_vehicle,recovery_good_frames,valid_slot_count,P_r,P_l,"
+                 "plan_control,plan_fire,shooter_fire,aim_plate_index,plan_yaw,plan_pitch\n";
     utils::logger()->info("[Replay] 逐帧诊断 CSV: {}", diag_path);
   }
 
   orientation_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>(
     "orientation", rclcpp::QoS(10));
+  debug_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Debug>(
+    "debug", rclcpp::QoS(10));
 
   // 与 record_node 一致：可靠 QoS + 深队列，避免回放丢帧。
   auto qos = rclcpp::QoS(rclcpp::KeepLast(50)).reliable();
@@ -77,17 +90,23 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
     imu_topic_, qos,
     [this](const autoaim_msgs::msg::Orienta::ConstSharedPtr msg) { imu_callback(msg); });
 
-  try {
-    cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
-    window_created_ = true;
-  } catch (const cv::Exception & e) {
-    utils::logger()->warn("[Replay] 创建可视化窗口失败: {}", e.what());
+  const char * display = std::getenv("DISPLAY");
+  if (display != nullptr && display[0] != '\0') {
+    try {
+      cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
+      window_created_ = true;
+    } catch (const cv::Exception & e) {
+      utils::logger()->warn("[Replay] 创建可视化窗口失败: {}", e.what());
+    }
+  } else {
+    utils::logger()->info("[Replay] 未检测到 DISPLAY，自动无头模式运行");
   }
 
-  utils::logger()->info("[Replay] 模块初始化完成");
+  utils::logger()->info("[Replay] 全链路模块初始化完成 (dynamic_roi={}, bullet_speed={:.1f}m/s)",
+                        use_dynamic_roi_, replay_bullet_speed_);
   utils::logger()->info("[Replay] 图像话题: {}", image_topic_);
   utils::logger()->info("[Replay] 四元数话题: {}", imu_topic_);
-  utils::logger()->info("[Replay] 检测+解算+tracker(EKF)，输出 [NIS-STAT] 一致性统计");
+  utils::logger()->info("[Replay] 检测+解算+Tracker+Planner+Shooter 全链路离线回放，输出 /debug 与 [NIS-STAT]");
   g_app_instance = this;
 }
 
@@ -153,7 +172,31 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
 
   solver_->updateIMU(orientation, last_ts_sec_);
 
-  const auto armors = detector_->detect(rgb, std::nullopt, nullptr, tracker_->enemy_color());
+  // 包内单调时间戳（确定性回放）
+  const auto track_t = std::chrono::steady_clock::time_point(
+    std::chrono::nanoseconds(static_cast<std::int64_t>(last_ts_sec_ * 1e9)));
+
+  // 可选 EKF 重投影动态 ROI（与实车节点 100% 同源）
+  constexpr int kMaxTempLostRoiFrames = 3;
+  std::optional<cv::Point2f> roi_hint;
+  if (use_dynamic_roi_) {
+    const std::string pre_track_state = tracker_->state();
+    if (
+      latest_roi_target_.has_value() &&
+      (pre_track_state == "tracking" || pre_track_state == "detecting" ||
+       (pre_track_state == "temp_lost" && roi_temp_lost_frames_ <= kMaxTempLostRoiFrames))) {
+      const double roi_dt = utils::delta_time(track_t, latest_roi_target_time_);
+      roi_hint = tracker::predict_roi_center_hint(
+        *latest_roi_target_, roi_dt, *solver_, rgb.cols, rgb.rows);
+      if (
+        !roi_hint.has_value() && pre_track_state == "detecting" &&
+        std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
+        roi_hint = last_matched_center_;
+      }
+    }
+  }
+
+  const auto armors = detector_->detect(rgb, roi_hint, nullptr, tracker_->enemy_color());
 
   std::vector<Visualization> reprojected;
   reprojected.reserve(armors.size());
@@ -187,12 +230,85 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     }
   }
 
-  // tracker/EKF：用包内相对时间戳（单调递增），保证 dt 与录制时一致、回放确定。
-  const auto track_t = std::chrono::steady_clock::time_point(
-    std::chrono::nanoseconds(static_cast<std::int64_t>(last_ts_sec_ * 1e9)));
   std::list<armor_auto_aim::Armor> armor_list(armors.begin(), armors.end());
   auto targets = tracker_->track(armor_list, track_t);
-  write_diag_row(targets);
+
+  const std::string post_track_state = tracker_->state();
+  if (
+    !targets.empty() &&
+    (post_track_state == "tracking" || post_track_state == "detecting" ||
+     post_track_state == "temp_lost")) {
+    latest_roi_target_ = targets.front();
+    latest_roi_target_time_ = track_t;
+    roi_temp_lost_frames_ = (post_track_state == "temp_lost") ? (roi_temp_lost_frames_ + 1) : 0;
+    const auto tracked_name = std::visit([](const auto & t) { return t.name; }, targets.front());
+    const auto tracked_type =
+      std::visit([](const auto & t) { return t.armor_type; }, targets.front());
+    last_matched_center_.reset();
+    for (const auto & a : armor_list) {
+      if (a.name == tracked_name && a.type == tracked_type) {
+        last_matched_center_ = a.center;
+        break;
+      }
+    }
+  } else {
+    latest_roi_target_.reset();
+    last_matched_center_.reset();
+    roi_temp_lost_frames_ = 0;
+  }
+
+  // 全链路 Planner + Shooter 离线评估（使用包内同步时间戳与当前云台角）
+  std::optional<tracker::TargetVariant> opt_target;
+  if (!targets.empty()) {
+    opt_target = targets.front();
+  }
+  const auto plan_result = planner_->plan(opt_target, replay_bullet_speed_, track_t);
+  const auto angles = solver_->getCurrentAngles();
+  io::GimbalState gs{};
+  gs.yaw = static_cast<float>(angles.yaw);
+  gs.pitch = static_cast<float>(angles.pitch);
+  gs.bullet_speed = static_cast<float>(replay_bullet_speed_);
+  bool shooter_fire = false;
+  if (opt_target.has_value() && plan_result.control) {
+    shooter_fire = plan_result.fire && shooter_->checkfire(
+      plan_result.yaw, plan_result.pitch, gs, *opt_target,
+      plan_result.aim_plate_dist, plan_result.aim_plate_cos_inc);
+  }
+
+  if (debug_pub_) {
+    auto dmsg = autoaim_msgs::msg::Debug{};
+    dmsg.enable_control = plan_result.control;
+    dmsg.fire = shooter_fire;
+    dmsg.yaw = static_cast<float>(plan_result.yaw);
+    dmsg.pitch = static_cast<float>(plan_result.pitch);
+    dmsg.yaw_gimbal = gs.yaw;
+    dmsg.pitch_gimbal = gs.pitch;
+    dmsg.bullet_speed = gs.bullet_speed;
+    dmsg.yaw_vel = static_cast<float>(plan_result.yaw_vel);
+    dmsg.pitch_vel = static_cast<float>(plan_result.pitch_vel);
+    dmsg.yaw_acc = static_cast<float>(plan_result.yaw_acc);
+    dmsg.pitch_acc = static_cast<float>(plan_result.pitch_acc);
+    dmsg.target_valid = opt_target.has_value();
+    dmsg.aim_plate_index = plan_result.aim_plate_index;
+    dmsg.target_yaw = static_cast<float>(plan_result.target_yaw);
+    if (opt_target.has_value()) {
+      std::visit([&dmsg](const auto & t) {
+        const auto x = t.ekf_x();
+        if (x.size() >= 9) {
+          dmsg.theta = static_cast<float>(x[6]);
+          dmsg.omega = static_cast<float>(x[7]);
+          dmsg.center_yaw = static_cast<float>(std::atan2(x[2], x[0]));
+          dmsg.radius = static_cast<float>(x[8]);
+        }
+      }, *opt_target);
+      if (const auto * normal = std::get_if<predict::Target>(&(*opt_target))) {
+        dmsg.single_plate = normal->single_plate_mode;
+      }
+    }
+    debug_pub_->publish(dmsg);
+  }
+
+  write_diag_row(targets, plan_result, shooter_fire);
 
   if (!targets.empty()) {
     // 取当前锁定目标的 EKF 诊断数据（Target/OutpostTarget 均暴露 ekf()）。
@@ -201,10 +317,11 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
       targets.front());
 
     const double nis = data.at("nis");
+    const double nis_thresh = uv_mode_ ? 15.507 : 9.488;
     ++nis_frames_window_;
     nis_sum_window_ += nis;
     nis_max_window_ = std::max(nis_max_window_, nis);
-    if (nis > 9.488) ++nis_over_window_;  // χ²(4) 95% 上分位
+    if (nis > nis_thresh) ++nis_over_window_;
 
     const char * nres_keys[4] = {"nres_yaw", "nres_pitch", "nres_distance", "nres_angle"};
     for (int i = 0; i < 4; ++i) {
@@ -258,7 +375,9 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
   }
 }
 
-void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets)
+void ReplayApp::write_diag_row(
+  const std::list<tracker::TargetVariant> & targets,
+  const plan::Plan & plan_result, bool shooter_fire)
 {
   if (!diag_csv_.is_open()) return;
 
@@ -266,7 +385,12 @@ void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets
   const predict::Target * t =
     targets.empty() ? nullptr : std::get_if<predict::Target>(&targets.front());
   if (t == nullptr) {
-    diag_csv_ << std::string(42, ',') << "\n";
+    diag_csv_ << std::string(42, ',')
+              << fmt::format(
+                   ",{},{},{},{},{:.5f},{:.5f}\n",
+                   plan_result.control ? 1 : 0, plan_result.fire ? 1 : 0,
+                   shooter_fire ? 1 : 0, plan_result.aim_plate_index,
+                   plan_result.yaw, plan_result.pitch);
     return;
   }
 
@@ -287,8 +411,12 @@ void ReplayApp::write_diag_row(const std::list<tracker::TargetVariant> & targets
     d.armor_last_nis[3], d.r, d.l, d.h, d.P_h, d.vehicle_nis_fail_rate, d.time_since_other_class,
     out[0], out[1], out[2], out[3], t->ekf_x()[7]);
   diag_csv_ << fmt::format(
-    ",{},{},{},{:.5f},{:.5f}\n", d.recovering_vehicle ? 1 : 0, d.recovery_good_frames,
-    d.valid_slot_count, d.P_r, d.P_l);
+    ",{},{},{},{:.5f},{:.5f},{},{},{},{},{:.5f},{:.5f}\n",
+    d.recovering_vehicle ? 1 : 0, d.recovery_good_frames,
+    d.valid_slot_count, d.P_r, d.P_l,
+    plan_result.control ? 1 : 0, plan_result.fire ? 1 : 0,
+    shooter_fire ? 1 : 0, plan_result.aim_plate_index,
+    plan_result.yaw, plan_result.pitch);
 }
 
 int ReplayApp::run()
@@ -334,9 +462,11 @@ int main(int argc, char ** argv)
       << "用法: ros2 run test_pipeline replay_node [config-path] [--ros-args -p key:=val ...]\n"
       << "默认 config-path: src/config/standard3.yaml\n\n"
       << "ROS 参数（通过 --ros-args -p key:=val 传入）:\n"
-      << "  image_topic : 图像话题 (默认 /image_raw)\n"
-      << "  imu_topic   : 四元数话题 (默认 /imu/quaternion)\n"
-      << "  diag_csv    : 逐帧 EKF 诊断 CSV 输出路径 (默认空=关闭)\n";
+      << "  image_topic     : 图像话题 (默认 /image_raw)\n"
+      << "  imu_topic       : 四元数话题 (默认 /imu/quaternion)\n"
+      << "  use_dynamic_roi : 启用 EKF 重投影动态 ROI (默认 true)\n"
+      << "  bullet_speed    : 回放 Planner/Shooter 使用弹速 m/s (默认 23.0)\n"
+      << "  diag_csv        : 逐帧全链路诊断 CSV 输出路径 (默认空=关闭)\n";
     rclcpp::shutdown();
     return 0;
   }

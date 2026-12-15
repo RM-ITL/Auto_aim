@@ -2,9 +2,11 @@
 #define REPLAY_NODE_HPP_
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <Eigen/Geometry>
@@ -13,9 +15,12 @@
 
 #include "app_config/app_config.hpp"
 #include "detect_node.hpp"
+#include "planner.hpp"
+#include "shooter.hpp"
 #include "solver_node.hpp"
 #include "tracker.hpp"
 
+#include "autoaim_msgs/msg/debug.hpp"
 #include "autoaim_msgs/msg/orienta.hpp"
 #include "sensor_msgs/msg/image.hpp"
 
@@ -45,19 +50,30 @@ private:
   void image_callback(const sensor_msgs::msg::Image::ConstSharedPtr & msg);
   void imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & msg);
 
-  // 组件
+  // 组件（全链路：Detector -> Solver -> Tracker -> Planner -> Shooter）
   std::unique_ptr<armor_auto_aim::Detector> detector_;
   std::unique_ptr<solver::Solver> solver_;
   solver::YawOptimizer * yaw_optimizer_{nullptr};
   std::unique_ptr<tracker::Tracker> tracker_;
+  std::unique_ptr<plan::Planner> planner_;
+  std::unique_ptr<shooter::Shooter> shooter_;
 
   rclcpp::Node::SharedPtr ros_node_;
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
   rclcpp::Subscription<autoaim_msgs::msg::Orienta>::SharedPtr imu_sub_;
   rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr orientation_pub_;
+  rclcpp::Publisher<autoaim_msgs::msg::Debug>::SharedPtr debug_pub_;
 
   std::string image_topic_{"/image_raw"};
   std::string imu_topic_{"/imu/quaternion"};
+  bool use_dynamic_roi_{true};
+  double replay_bullet_speed_{23.0};
+
+  // EKF 重投影动态 ROI 缓存（与实车 sentry_node / DirectAutoAimApp 同源）
+  std::optional<tracker::TargetVariant> latest_roi_target_;
+  std::chrono::steady_clock::time_point latest_roi_target_time_{};
+  std::optional<cv::Point2f> last_matched_center_;
+  int roi_temp_lost_frames_{0};
 
   // 缓存最新一帧（image 回调写，imu 回调读；单线程 spin，回调串行，无需锁）。
   cv::Mat last_bgr_;
@@ -87,9 +103,11 @@ private:
   double nres_sq_sum_[4]{0, 0, 0, 0};       // 各维归一化残差平方和 -> RMS
   bool uv_mode_{false};                     // uv 观测模式：决定 [NIS-STAT] 逐维残差标签语义
 
-  // 逐帧诊断 CSV（ROS 参数 diag_csv，空=关闭）：tracker 状态、双模型、单板影子模型、几何。
+  // 逐帧诊断 CSV（ROS 参数 diag_csv，空=关闭）：tracker 状态、双模型、单板影子模型、几何与 Planner/Shooter 控火。
   std::ofstream diag_csv_;
-  void write_diag_row(const std::list<tracker::TargetVariant> & targets);
+  void write_diag_row(
+    const std::list<tracker::TargetVariant> & targets,
+    const plan::Plan & plan_result, bool shooter_fire);
 
   std::atomic<bool> quit_{false};
 };
