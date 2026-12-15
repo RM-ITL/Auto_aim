@@ -640,6 +640,95 @@ void test_shooter_pitch_tilt_projection()
         "抬头 30° 仰射朝下 -15° 前哨站更正对，0.85 deg 应放行");
 }
 
+void test_planner_high_spin_center_degraded()
+{
+  app_config::PlannerConfig cfg;
+  cfg.max_yaw_acc = 10.0;
+  cfg.max_pitch_acc = 20.0;
+  cfg.Q_yaw = cfg.Q_pitch = {9e6, 0};
+  cfg.R_yaw = cfg.R_pitch = {1};
+  cfg.fire_thresh = 0.003;
+  cfg.decision_speed = 7.0;
+  cfg.plate_switch_margin = 0.03;
+  cfg.plate_switch_hold_time = 0.0;  // 消除 settling 干扰，直接验证几何与门控
+  cfg.max_fire_aim_jump = 0.04;
+  cfg.shoot_delay = 0.02;            // 20 ms 拨弹延迟
+  plan::Planner planner(cfg);
+  planner.set_compensate_compute_time(false);
+
+  // d = 2.5 m, r = 0.24 m, N = 4, max_yaw_acc = 10.0:
+  // stroke ≈ 0.146 rad -> omega_crit = (pi/4)*sqrt(10/0.146) ≈ 6.50 rad/s
+  // 进入 CenterDegraded 门限 (1.68x) ≈ 10.92 rad/s；退出门限 (1.45x) ≈ 9.42 rad/s。
+  predict::Target t = make_static_target(2.5);
+  t.dual_model_enabled = false;
+  auto eval_state = [&](double dt, double angle, double omega, double vy = 0.0, double h_diff = 0.0,
+                        const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero()) {
+    t.predict(t.observed_at() + std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(dt)));
+    t.update(std::vector<solver::Armor_pose>{});
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
+    ekf.x << 2.5, 0.0, 0.0, vy, 0.15, 0.0, angle, omega, 0.24, 0.0, h_diff;
+    t.predict(0.0);
+    return planner.plan(t, 23.0, self_vel);
+  };
+
+  // 1) 中低速 omega = 4.0 rad/s (< 10.92)：应处于 NormalPlate 追板模式，板偏角会引起明显非零 yaw
+  //    t_fly ≈ (2.5 - 0.24) / 23 ≈ 0.098 s -> 设初始 angle 使到达时刻 angle ≈ +0.40 rad (plate y < 0 -> yaw < -0.03 rad)
+  const auto p_chase = eval_state(0.02, 0.40 - 4.0 * 0.098, 4.0);
+  check(p_chase.control && std::abs(p_chase.target_yaw) > 0.03f,
+        "未超临界转速应保持 NormalPlate 追板，target_yaw 跟随侧偏装甲板");
+
+  // 2) 超临界 omega = 12.0 rad/s (> 10.92)：自动切入 CenterDegraded，target_yaw 稳锁中心射线 (≈0)
+  //    先热切 1 帧让 last_command_yaw_ 对齐中心射线（跳过首帧 command_jump 保护），再验稳态点射。
+  const double total_t = 0.0983 + cfg.shoot_delay;
+  const auto p_enter = eval_state(0.02, -12.0 * total_t, 12.0);
+  check(p_enter.control && std::abs(p_enter.target_yaw) < 0.005f,
+        "超临界转速应切入 CenterDegraded，稳锁中心前缘射线");
+  const auto p_on_ray = eval_state(0.02, -12.0 * total_t, 12.0);
+  check(p_on_ray.control && std::abs(p_on_ray.target_yaw) < 0.005f,
+        "CenterDegraded 稳态应持续锁住中心前缘射线");
+  check(p_on_ray.fire,
+        "CenterDegraded 下当 t_arrival + shoot_delay 有正面板正扫过中心射线时应允许点射");
+
+  //    令 t_arrival + shoot_delay 时四块板分别位于 ±45° / ±135° (横向偏离中心射线 ~0.17 m >> 有效半宽)
+  const auto p_off_ray = eval_state(0.02, M_PI / 4.0 - 12.0 * total_t, 12.0);
+  check(p_off_ray.control && std::abs(p_off_ray.target_yaw) < 0.005f,
+        "CenterDegraded 空窗期仍应稳锁中心前缘");
+  check(!p_off_ray.fire,
+        "CenterDegraded 下当 t_arrival + shoot_delay 无板扫过中心射线时必须禁火");
+
+  // 3) 施密特滞回验证：降速至 omega = 10.0 rad/s (介于 9.42 与 10.92 之间) 应继续维持 CenterDegraded
+  const auto p_hyst = eval_state(0.02, 0.40 - 10.0 * 0.098, 10.0);
+  check(p_hyst.control && std::abs(p_hyst.target_yaw) < 0.005f,
+        "转速处于施密特滞回区间时应维持 CenterDegraded 不闪烁");
+
+  //    继续降速至 omega = 6.0 rad/s (< 9.42) 应平滑退回 NormalPlate 追板
+  const auto p_exit = eval_state(0.02, 0.40 - 6.0 * 0.098, 6.0);
+  check(p_exit.control && std::abs(p_exit.target_yaw) > 0.03f,
+        "转速回落到退出门限以下时应平滑退出 CenterDegraded 恢复追板");
+
+  // 4) 高低板异高 (h_diff = -0.10 m) 锁同高度板对：
+  //    从板 0 正对进入 CenterDegraded (锁定 pair 0 = {0, 2})，首帧切入后第 2 帧起稳态点射
+  (void)eval_state(0.02, -12.0 * total_t, 12.0, 0.0, -0.10);
+  const auto p_pair0_in = eval_state(0.02, -12.0 * total_t, 12.0, 0.0, -0.10);
+  check(p_pair0_in.control && p_pair0_in.fire,
+        "高低板异高车 CenterDegraded 锁定 pair 0 时板 0 过线应放行点射");
+  //    转过 90° 让板 3 (pair 1, 高度低 10 cm) 正过中心射线：应禁火且 pitch 保持不变
+  const auto p_pair1_pass = eval_state(0.02, M_PI / 2.0 - 12.0 * total_t, 12.0, 0.0, -0.10);
+  check(p_pair1_pass.control && !p_pair1_pass.fire,
+        "高低板异高车 CenterDegraded 锁定 pair 0 时非同高度板过线必须禁火");
+  check(std::abs(p_pair1_pass.target_pitch - p_pair0_in.target_pitch) < 1e-4f,
+        "高低板异高车 CenterDegraded 锁定同高度板对时 pitch 必须保持静稳不上下跳变");
+
+  // 5) CenterDegraded 下保留完整平动 + 自车速度前馈解耦
+  const auto p_move = eval_state(0.02, -12.0 * total_t, 12.0, 2.0, 0.0, Eigen::Vector3d::Zero());
+  const auto p_self_match = eval_state(0.02, -12.0 * total_t, 12.0, 2.0, 0.0, Eigen::Vector3d(0.0, 2.0, 0.0));
+  check(p_move.control && p_move.target_yaw > 0.05f,
+        "CenterDegraded 下目标 +y 平动时中心前缘应正确前移补偿");
+  check(p_self_match.control && std::abs(p_self_match.target_yaw) < 0.005f,
+        "CenterDegraded 下自车等速同向跟跑时相对侧移归零，target_yaw 应回到 0");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -654,6 +743,7 @@ int main(int argc, char ** argv)
     test_shooter_physical_chord_tolerance();
     test_shooter_pitch_tilt_projection();
     test_planner_spin_adaptive_plate_switch();
+    test_planner_high_spin_center_degraded();
     test_planner_nonfinite_bullet_speed(argv[1]);
     test_trajectory_quadratic_drag_rk4(argv[1]);
     test_shoot_delay_decoupled_and_dual_time_fire(argv[1]);

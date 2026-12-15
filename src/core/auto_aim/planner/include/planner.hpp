@@ -84,12 +84,31 @@ private:
   int selection_switch_count_ = 0;
   double selection_settling_time_ = 0.0;
   double plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_;
+  double max_yaw_acc_ = 20.0;
   double last_command_yaw_ = 0.0, last_command_pitch_ = 0.0;
+
+  enum class SpinAimMode
+  {
+    NormalPlate,     // 常规 / 转速自适应切板 MPC 跟踪具体板 selected_plate_
+    CenterDegraded,  // 超临界高速陀螺：退化为车体中心前缘点 + t_impact armor_on_ray 点射
+  };
+  SpinAimMode spin_aim_mode_ = SpinAimMode::NormalPlate;
+  bool center_degraded_hyst_ = false;   // 进入/退出超临界中心退化的施密特滞回锁存
+  int center_locked_pair_ = -1;         // 4 板车显著高低差时锁定的同高度板对 (0 -> {0,2}, 1 -> {1,3}, -1 -> 全部)
 
   void reset_selection();
   void select_plate(const predict::Target & target);
   bool plate_visible(const Eigen::Vector4d & plate) const;
   double plate_cos_incidence(const Eigen::Vector4d & plate) const;
+  double compute_spin_half_window(const predict::Target & target, bool & out_degraded) const;
+  int pick_center_pair(const predict::Target & target) const;
+  Eigen::Vector4d compute_center_aim_xyza(
+    const predict::Target & target, int locked_pair, int & out_ref_id) const;
+  bool check_armor_on_ray(
+    const predict::Target & target, int locked_pair, int & out_hit_id,
+    double & out_hit_dist, double & out_hit_cos) const;
+  Eigen::Matrix<double, 2, 1> aim_point_xyz(
+    const Eigen::Vector3d & xyz, double bullet_speed) const;
   double yaw_offset_;
   double pitch_offset_;
   double fire_thresh_;
