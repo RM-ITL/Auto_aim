@@ -272,26 +272,35 @@ void Target::set_uv_context(
   radius_min_ = radius_min;
   radius_max_ = radius_max;
   uv_jacobian_analytic_ = jacobian_analytic;
-  // UV 像素观测精度高、初始线性化误差大：将刚起跟时的几何先验方差限制在物理合理上限
-  // （动态高于 geom_var_threshold 与 max_var_h，确保必须经真实后验观测才判收敛），
-  // 采用对称行列缩放 S*P*S 保证任意情况下均维持半正定，避免首几帧把 r/l 直接踢到硬边界。
-  if (use_uv_ && update_count_ == 0 && vehicle_ekf_.P.rows() == 11 && vehicle_ekf_.P.cols() == 11) {
+  // UV 像素观测精度高、初始线性化误差大：将刚起跟时的运动学与几何先验方差统一限制在物理合理上限（BL-14），
+  // 消除原 YPDA 时代 P_pos=1.0 vs P_vel=64 / P_omega=100 失配导致的「第1帧憋死、第2帧 K_v≈1/dt 速度/角速度爆冲」，
+  // 同时几何上限动态高于 geom_var_threshold 与 max_var_h（确保必须经真实后验观测才判收敛）。
+  // 采用对称行列缩放 S*P*S 保证任意情况下均维持半正定，且仅上限截断，不抬高测试/特殊目标的更紧先验。
+  // 用一次性标志 uv_prior_capped_ 保护，避免 Tracker::update_target() 在第 1 帧 predict() 之后
+  // 再次注入 UV 上下文时二次截断已生成的 F*P*F^T + Q 及位置-速度互协方差。
+  if (
+    use_uv_ && !uv_prior_capped_ && update_count_ == 0 && vehicle_ekf_.P.rows() == 11 &&
+    vehicle_ekf_.P.cols() == 11)
+  {
     const double r_cap = std::max(0.05, geom_var_threshold * 1.25);
     const double h_cap = std::max(0.02, max_var_h * 2.0);
-    const double caps[3] = {r_cap, r_cap, h_cap};
-    for (int i = 0; i < 3; ++i) {
-      const int idx = 8 + i;
+    const double caps[11] = {
+      0.02, 9.0, 0.02, 9.0, 0.02, 9.0,
+      0.06, 25.0,
+      r_cap, r_cap, h_cap};
+    for (int idx = 0; idx < 11; ++idx) {
       const double cur = vehicle_ekf_.P(idx, idx);
-      if (std::isfinite(cur) && cur > caps[i] && caps[i] > 0.0) {
-        const double s = std::sqrt(caps[i] / cur);
+      if (std::isfinite(cur) && cur > caps[idx] && caps[idx] > 0.0) {
+        const double s = std::sqrt(caps[idx] / cur);
         vehicle_ekf_.P.row(idx) *= s;
         vehicle_ekf_.P.col(idx) *= s;
-        vehicle_ekf_.P(idx, idx) = caps[i];
+        vehicle_ekf_.P(idx, idx) = caps[idx];
       }
-      if (p0_diag_.size() == 11 && p0_diag_[idx] > caps[i]) {
-        p0_diag_[idx] = caps[i];
+      if (p0_diag_.size() == 11 && p0_diag_[idx] > caps[idx]) {
+        p0_diag_[idx] = caps[idx];
       }
     }
+    uv_prior_capped_ = true;
   }
 }
 
@@ -748,7 +757,15 @@ double Target::update_uv(const solver::Armor_pose & armor_pose, int id, bool sin
     }
   }
   const double angle_factor = 1.0 / std::sqrt(std::clamp(cos_inc, 0.35, 1.0));
-  const double eff_std = uv_pixel_std_ * scale_factor * angle_factor;
+  // 冷启动前 3 次观测更新（update_frame_bookkeeping 在 update_uv 前先递增，故对应 update_count_ = 1, 2, 3，
+  // 与 Target::convergened() 的 update_count_ > 3 门槛严格对齐）线性放宽 UV 观测标准差（2.5x -> 2.0x -> 1.5x -> 1.0x）：
+  // 抑制近距 UV 紧 R 与初始线性化误差叠加在首 2 帧把单帧噪声放大成 1/dt 级速度/角速度爆冲，同时保持 50–80 ms 内收敛（BL-14）。
+  constexpr int kUvColdStartUpdates = 3;
+  const double cold_start_factor =
+    (update_count_ > 0 && update_count_ <= kUvColdStartUpdates)
+      ? (1.0 + 0.5 * static_cast<double>(kUvColdStartUpdates + 1 - update_count_))
+      : 1.0;
+  const double eff_std = uv_pixel_std_ * scale_factor * angle_factor * cold_start_factor;
 
   // 单板 1D 左右灯条中点深度差约束（DiffMeasure）：
   // 仅当本帧为单板观测且入射较正 (cos_inc >= 0.45) 时启用，利用已消歧的 world_orientation.yaw
@@ -814,7 +831,7 @@ double Target::update_uv(const solver::Armor_pose & armor_pose, int id, bool sin
         H9.row(8) = H_diff;
 
         constexpr double kDepthDiffBaseStdM = 0.045;  // 45 mm 温和软约束（既打破单板退化，又避免高速小陀螺 PnP 偏航噪声拉偏 UV）
-        const double diff_std = kDepthDiffBaseStdM * angle_factor;
+        const double diff_std = kDepthDiffBaseStdM * angle_factor * cold_start_factor;
         Eigen::MatrixXd R9 = Eigen::MatrixXd::Zero(9, 9);
         R9.topLeftCorner<8, 8>() = (eff_std * eff_std) * Eigen::MatrixXd::Identity(8, 8);
         R9(8, 8) = diff_std * diff_std;

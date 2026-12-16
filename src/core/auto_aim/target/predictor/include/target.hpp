@@ -161,6 +161,7 @@ public:
 
   bool diverged() const;
   bool convergened();
+  int update_count() const { return update_count_; }
   // Stable identity and observation time survive prediction on Planner copies.
   std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
   std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
@@ -256,6 +257,7 @@ private:
   // uv 观测上下文（由 set_uv_context 注入）
   solver::Solver * solver_ = nullptr;  // 重投影 h(x) 与 world→camera 变换来源；Solver 生命周期覆盖 Target
   bool use_uv_ = false;
+  bool uv_prior_capped_ = false;
   double uv_pixel_std_ = 6.0;
   double radius_min_ = 0.10;
   double radius_max_ = 0.40;

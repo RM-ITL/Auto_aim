@@ -366,6 +366,8 @@ void selection_hysteresis()
   plan::Planner planner(config);
   Fixture f;
   f.target.dual_model_enabled = false;
+  // 预热跨过前 3 帧冷启动锁板期（BL-14），验证稳态多板滞回切换逻辑
+  for (int i = 0; i < 4; ++i) f.step(dual(), 0.02);
   auto sample = [&](double angle, double omega = 0.0) {
     f.step({}, 0.02);
     auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(f.target.ekf());
@@ -936,6 +938,194 @@ void single_armor_brisk_reversal_and_no_false_uv_promotion(const app_config::App
   }
 }
 
+void uv_cold_start_smooth_and_convergent(const app_config::AppConfig & cfg)
+{
+  // BL-14 回归：近距 UV 冷启动（100 Hz）防第 2 帧速度/角速度爆冲与虚构切板，同时保证真运动/真高速小陀螺快速收敛。
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto proj_armor = [&](const Eigen::Vector3d & pos, double yaw, double px_dx = 0.0, double yaw_err = 0.0) {
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = pos;
+    const auto ypd = utils::xyz2ypd(pos);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = utils::limit_rad(yaw + yaw_err);
+    p.detected_corners = solver.getYawOptimizer()->reproject_armor_out(pos, yaw, p.type, p.id);
+    for (auto & c : p.detected_corners) c.x += static_cast<float>(px_dx);
+    return p;
+  };
+
+  auto p_cfg = cfg.planner;
+  p_cfg.low_speed_delay_time = 0.048;
+  p_cfg.high_speed_delay_time = 0.048;
+  p_cfg.max_yaw_acc = 20.0;
+
+  // 1) 1.45 m 处单板以 1.2 m/s 横移重捕 + 第 2 帧叠加 2.0 px 角点抖动与 -8° PnP 偏航尖峰：
+  //    修复前 K_v≈94 / K_w≈50 会在第 2 帧炸出 +12°~17° 指令跳变并切向虚构 1 号板；
+  //    修复后首 10 帧单步规划角跳变 < 5.0°、冷启动期内严禁切向未观测侧板、且 100 ms 内速度收敛。
+  {
+    const auto t0 = Clock::now();
+    const double dt = 0.01;
+    const double v_true = 1.2;
+    auto p0 = proj_armor({1.45, 0.0, 0.05}, 0.0);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    // 验证 set_uv_context 11D 对称先验截断生效且保持对称半正定
+    const double expected_caps[11] = {0.02, 9.0, 0.02, 9.0, 0.02, 9.0, 0.06, 25.0, 0.05, 0.05, 0.02};
+    for (int d = 0; d < 11; ++d) {
+      check(tgt.ekf().P(d, d) <= expected_caps[d] + 1e-9,
+            "uv cold start: P0 prior cap failed at dim " + std::to_string(d));
+    }
+    check((tgt.ekf().P - tgt.ekf().P.transpose()).cwiseAbs().maxCoeff() < 1e-12,
+          "uv cold start: P0 must remain symmetric");
+
+    plan::Planner planner(p_cfg);
+    planner.set_compensate_compute_time(false);
+    auto prev_plan = planner.plan(std::optional<plan::TargetVariant>(tgt), 22.0, t0);
+    check(prev_plan.control, "uv cold start: initial frame must plan");
+
+    double max_step_deg = 0.0;
+    double max_abs_w = 0.0;
+    for (int k = 1; k <= 10; ++k) {
+      const double elapsed = k * dt;
+      const auto tk = t0 + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(elapsed));
+      const double px_jitter = (k == 2) ? 2.0 : 0.0;
+      const double yaw_glitch = (k == 2) ? (-8.0 * CV_PI / 180.0) : 0.0;
+      auto pk = proj_armor({1.45, v_true * elapsed, 0.05}, 0.0, px_jitter, yaw_glitch);
+      pk.timestamp = elapsed;
+      tgt.predict(tk);
+      tgt.update({pk});
+      check(tgt.ekf().update_count() == k,
+            "uv cold start: frame " + std::to_string(k) + " update must be accepted (not NIS-rejected)");
+      const auto pl = planner.plan(std::optional<plan::TargetVariant>(tgt), 22.0, tk);
+      check(pl.control, "uv cold start: frame must plan");
+      const double step_deg = std::abs(utils::limit_rad(pl.yaw - prev_plan.yaw)) * 180.0 / CV_PI;
+      max_step_deg = std::max(max_step_deg, step_deg);
+      max_abs_w = std::max(max_abs_w, std::abs(tgt.ekf_x()[7]));
+      if (k <= 3) {
+        check(pl.aim_plate_index == 0,
+              "uv cold start: must lock onto observed plate 0 during first 3 updates");
+      }
+      prev_plan = pl;
+    }
+    check(max_step_deg < 5.0,
+          "uv cold start: max single-frame cmd_yaw jump must stay < 5 deg (got " +
+            std::to_string(max_step_deg) + ")");
+    check(max_abs_w < 3.5,
+          "uv cold start: single-frame yaw glitch must not blow up omega (got " +
+            std::to_string(max_abs_w) + ")");
+    check(std::abs(tgt.ekf_x()[3] - v_true) < 0.35,
+          "uv cold start: true lateral velocity must converge within 100ms (got " +
+            std::to_string(tgt.ekf_x()[3]) + ")");
+  }
+
+  // 2) 真实 8 rad/s 高速小陀螺（2.5 m 处双板可见）：冷启动 12 帧（120 ms）内角速度仍须快速收敛至 > 6.5 rad/s
+  {
+    const auto t0 = Clock::now();
+    const double dt = 0.01;
+    const double w_true = 8.0;
+    const double r_true = 0.24;
+    const Eigen::Vector3d center(2.5, 0.0, 0.05);
+    auto make_visible_plates = [&](double theta, double ts) {
+      std::vector<solver::Armor_pose> out;
+      for (int id = 0; id < 4; ++id) {
+        const double ang = utils::limit_rad(theta + id * CV_PI / 2.0);
+        const Eigen::Vector3d pos(
+          center.x() - r_true * std::cos(ang),
+          center.y() - r_true * std::sin(ang),
+          center.z());
+        // 仅保留朝向相机（cos_inc > 0.25）的板
+        const double cos_inc = (pos.x() * std::cos(ang) + pos.y() * std::sin(ang)) / pos.head<2>().norm();
+        if (cos_inc > 0.25) {
+          auto p = proj_armor(pos, ang);
+          p.timestamp = ts;
+          out.push_back(p);
+        }
+      }
+      return out;
+    };
+    const auto init_plates = make_visible_plates(-0.3, 0.0);
+    check(!init_plates.empty(), "spin cold start: init visible plate");
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(init_plates.front(), t0, 0.24, 4, P0);
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    for (int k = 1; k <= 12; ++k) {
+      const double elapsed = k * dt;
+      const auto tk = t0 + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(elapsed));
+      tgt.predict(tk);
+      tgt.update(make_visible_plates(-0.3 + w_true * elapsed, elapsed));
+    }
+    check(tgt.ekf_x()[7] > 6.5 && tgt.ekf_x()[7] < 9.5,
+          "uv cold start: true 8 rad/s spinner must still converge rapidly within 120ms (got " +
+            std::to_string(tgt.ekf_x()[7]) + ")");
+  }
+
+  // 3) 实车 Tracker::set_target() -> predict(33ms) -> Tracker::update_target() 再次 set_uv_context()：
+  //    第二次调用不得二次截断 predict() 生成的 F*P*F^T + Q 及位置-速度互协方差。
+  {
+    const auto t0 = Clock::now();
+    auto p0 = proj_armor({1.8, 0.0, 0.05}, 0.0);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    const auto t1 = t0 + std::chrono::milliseconds(33);
+    tgt.predict(t1);
+    const Eigen::MatrixXd P_after_predict = tgt.ekf().P;
+    check(P_after_predict(0, 0) > 0.02 + 1e-4 && P_after_predict(0, 1) > 1e-4,
+          "uv cold start: predict(33ms) must grow P_pos and pos-vel covariance");
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    const double max_diff = (tgt.ekf().P - P_after_predict).cwiseAbs().maxCoeff();
+    check(max_diff < 1e-12,
+          "uv cold start: second set_uv_context after predict must not double-cap P (diff=" +
+            std::to_string(max_diff) + ")");
+  }
+
+  // 4) 斜角 55° 起跟（update_count == 0 -> 4）：第 0 帧即须锁定实测板 0，严禁先选虚构侧板再第 1 帧回抽。
+  {
+    const auto t0 = Clock::now();
+    const double dt = 0.01;
+    const double yaw_oblique = 55.0 * CV_PI / 180.0;
+    auto p0 = proj_armor({1.8, 0.0, 0.05}, yaw_oblique);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+
+    plan::Planner planner(p_cfg);
+    planner.set_compensate_compute_time(false);
+    const auto pl0 = planner.plan(std::optional<plan::TargetVariant>(tgt), 22.0, t0);
+    check(pl0.control && pl0.aim_plate_index == 0,
+          "uv cold start oblique: frame 0 must lock onto observed plate 0 (got " +
+            std::to_string(pl0.aim_plate_index) + ")");
+
+    for (int k = 1; k <= 3; ++k) {
+      const double elapsed = k * dt;
+      const auto tk = t0 + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(elapsed));
+      auto pk = proj_armor({1.8, 0.0, 0.05}, yaw_oblique);
+      pk.timestamp = elapsed;
+      tgt.predict(tk);
+      tgt.update({pk});
+      const auto pl = planner.plan(std::optional<plan::TargetVariant>(tgt), 22.0, tk);
+      check(pl.control && pl.aim_plate_index == 0,
+            "uv cold start oblique: frame " + std::to_string(k) +
+              " must stay locked on observed plate 0");
+    }
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -954,6 +1144,7 @@ int main(int argc, char ** argv)
     tracker_double_buffer_smooth_switch(cfg);
     roi_hint_negative_k3_foldback_guard(cfg);
     single_armor_brisk_reversal_and_no_false_uv_promotion(cfg);
+    uv_cold_start_smooth_and_convergent(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {

@@ -624,7 +624,15 @@ void Planner::select_plate(const predict::Target & target)
   const double eff_margin =
     plate_switch_margin_ * (1.0 - alpha) + std::min(plate_switch_margin_, 0.01) * alpha;
 
-  const bool force_observed = target.single_plate_mode || model_changed || target.transitioning();
+  // 冷启动期（含实车第 0 帧 !spinning 与前 3 次观测更新 update_count ∈ {1,2,3}，尚未达到
+  // Target::convergened() 门槛）锁定实测板，防止斜角起跟首帧选向虚构侧板或未收敛假角速度
+  // 触发向未观测侧板硬切（±15°–25° 鞭打，BL-14）；
+  // update_count == 0 且 spinning == true 的合成旋转单元测试夹具不受影响。
+  const bool cold_starting =
+    (target.update_count() > 0 && target.update_count() <= 3) ||
+    (target.update_count() == 0 && !spinning);
+  const bool force_observed =
+    target.single_plate_mode || model_changed || target.transitioning() || cold_starting;
   const SpinAimMode prev_mode = spin_aim_mode_;
   bool degraded = false;
   if (!force_observed && spinning && plates.size() >= 2) {
@@ -636,7 +644,9 @@ void Planner::select_plate(const predict::Target & target)
   if (force_observed) {
     spin_aim_mode_ = SpinAimMode::NormalPlate;
     center_locked_pair_ = -1;
-    next = target.last_id;
+    next = (target.last_id >= 0 && target.last_id < static_cast<int>(plates.size()))
+             ? target.last_id
+             : best;
   } else if (degraded) {
     spin_aim_mode_ = SpinAimMode::CenterDegraded;
     if (prev_mode != SpinAimMode::CenterDegraded || new_track || model_changed) {
