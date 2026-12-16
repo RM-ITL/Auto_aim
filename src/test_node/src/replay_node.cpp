@@ -271,7 +271,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
   bool shooter_fire = false;
   if (opt_target.has_value() && plan_result.control) {
     shooter_fire = plan_result.fire && shooter_->checkfire(
-      plan_result.yaw, plan_result.pitch, gs, *opt_target,
+      plan_result.check_yaw, plan_result.check_pitch, gs, *opt_target,
       plan_result.aim_plate_dist, plan_result.aim_plate_cos_inc);
   }
 

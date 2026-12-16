@@ -671,7 +671,9 @@ void UsbGuideApp::planner_loop()
     if (target.has_value() && plan.control) {
       source = ControlSource::Main;
       plan.fire = guide_config_.allow_fire && plan.fire &&
-                  shooter_->checkfire(plan.yaw, plan.pitch, gs, target.value());
+                  shooter_->checkfire(
+                    plan.check_yaw, plan.check_pitch, gs, target.value(),
+                    plan.aim_plate_dist, plan.aim_plate_cos_inc);
     } else {
       plan = plan::Plan{};
       // 2. 主链路无目标超过 main_hold_s，且 USB 样本新鲜有效 -> USB 引导

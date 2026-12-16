@@ -184,6 +184,15 @@ void validate_planner(ConfigValidator & v, const PlannerConfig & p)
   v.check_range("planner.max_fire_aim_jump", p.max_fire_aim_jump, 1e-6, 3.141592653589793);
   v.check_range("planner.air_drag_k", p.air_drag_k, 0.0, 0.2);
   v.check_range("planner.shoot_delay", p.shoot_delay, 0.0, 0.49);
+  v.check_range("planner.bullet_speed_min", p.bullet_speed_min, 1e-3, 100.0);
+  v.check_range("planner.bullet_speed_max", p.bullet_speed_max, 1e-3, 100.0);
+  v.check_greater_than(
+    "planner.bullet_speed_max", p.bullet_speed_max,
+    "planner.bullet_speed_min", p.bullet_speed_min);
+  v.check_range(
+    "planner.bullet_speed_default", p.bullet_speed_default,
+    p.bullet_speed_min, p.bullet_speed_max);
+  v.check_range("planner.bullet_speed_lpf_alpha", p.bullet_speed_lpf_alpha, 1e-6, 1.0);
 }
 
 void validate_aim_planner(ConfigValidator & v, const AimPlannerConfig & p)

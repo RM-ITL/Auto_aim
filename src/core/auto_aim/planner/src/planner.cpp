@@ -66,6 +66,11 @@ Planner::Planner(const app_config::PlannerConfig & config)
   low_speed_delay_time_ = config.low_speed_delay_time;
   shoot_delay_ = config.shoot_delay;
   air_drag_k_ = config.air_drag_k;
+  bullet_speed_min_ = config.bullet_speed_min;
+  bullet_speed_max_ = config.bullet_speed_max;
+  bullet_speed_default_ = config.bullet_speed_default;
+  bullet_speed_lpf_alpha_ = config.bullet_speed_lpf_alpha;
+  filtered_bullet_speed_ = bullet_speed_default_;
   plate_switch_margin_ = config.plate_switch_margin;
   plate_switch_hold_time_ = config.plate_switch_hold_time;
   max_fire_aim_jump_ = config.max_fire_aim_jump;
@@ -81,9 +86,60 @@ Planner::Planner(const app_config::PlannerConfig & config)
   utils::logger()->info("[Planner] low_speed_delay_time  = {:.6f}", low_speed_delay_time_);
   utils::logger()->info("[Planner] shoot_delay           = {:.6f} s", shoot_delay_);
   utils::logger()->info("[Planner] air_drag_k            = {:.6f} 1/m", air_drag_k_);
+  utils::logger()->info(
+    "[Planner] bullet_speed          = [{:.1f}, {:.1f}] default={:.1f} m/s lpf_alpha={:.2f}",
+    bullet_speed_min_, bullet_speed_max_, bullet_speed_default_, bullet_speed_lpf_alpha_);
 
   setup_yaw_solver(config);
   setup_pitch_solver(config);
+}
+
+double Planner::filter_bullet_speed(double raw_speed)
+{
+  const bool valid =
+    std::isfinite(raw_speed) && raw_speed >= bullet_speed_min_ && raw_speed <= bullet_speed_max_;
+  if (!valid) {
+    return has_filtered_bullet_speed_ ? filtered_bullet_speed_ : bullet_speed_default_;
+  }
+  if (!has_filtered_bullet_speed_) {
+    filtered_bullet_speed_ = raw_speed;
+    last_raw_bullet_speed_ = raw_speed;
+    has_filtered_bullet_speed_ = true;
+  } else if (std::abs(raw_speed - last_raw_bullet_speed_) > 1e-4) {
+    // 变化触发一阶低通（借鉴 QD）：避免 100Hz 串口重复发送同一发弹速把滤波器冲平，同时抑制单发测速毛刺
+    filtered_bullet_speed_ += bullet_speed_lpf_alpha_ * (raw_speed - filtered_bullet_speed_);
+    last_raw_bullet_speed_ = raw_speed;
+  }
+  return filtered_bullet_speed_;
+}
+
+void Planner::fill_check_angles(Plan & plan, double yaw0, double lead_time) const
+{
+  if (!std::isfinite(lead_time) || std::abs(lead_time) < 1e-6) {
+    plan.check_yaw = plan.yaw;
+    plan.check_pitch = plan.pitch;
+    return;
+  }
+  const double idx_f = static_cast<double>(HALF_HORIZON) - lead_time / DT;
+  if (idx_f >= 0.0 && idx_f <= static_cast<double>(HORIZON - 1)) {
+    const int i0 = static_cast<int>(std::floor(idx_f));
+    const int i1 = std::min(HORIZON - 1, i0 + 1);
+    const double frac = idx_f - static_cast<double>(i0);
+    const double yaw_i0 = yaw_solver_->work->x(0, i0);
+    const double yaw_step = utils::limit_rad(yaw_solver_->work->x(0, i1) - yaw_i0);
+    const double rel_yaw = yaw_i0 + frac * yaw_step;
+    const double pitch =
+      pitch_solver_->work->x(0, i0) +
+      frac * (pitch_solver_->work->x(0, i1) - pitch_solver_->work->x(0, i0));
+    plan.check_yaw = static_cast<float>(utils::limit_rad(rel_yaw + yaw0));
+    plan.check_pitch = static_cast<float>(pitch);
+  } else {
+    plan.check_yaw = static_cast<float>(
+      utils::limit_rad(
+        static_cast<double>(plan.yaw) - static_cast<double>(plan.yaw_vel) * lead_time));
+    plan.check_pitch = static_cast<float>(
+      static_cast<double>(plan.pitch) - static_cast<double>(plan.pitch_vel) * lead_time);
+  }
 }
 
 // 子弹飞行时间补偿（含可选自车世界系速度 self_vel：弹丸出膛继承 v_self，
@@ -92,10 +148,8 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
 {
   const Eigen::Vector3d safe_self_vel =
     self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
-  // 0. Check bullet speed (显式拦截 NaN/Inf，避免非有限值绕过区间比较污染弹道)
-  if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
-    bullet_speed = 22.0;
-  }
+  // 0. 分兵种合法区间校验 + 变化触发一阶低通滤波
+  bullet_speed = filter_bullet_speed(bullet_speed);
 
   // 1. Predict fly_time（最多 10 轮不动点迭代闭合飞行时间、目标位移与自车出膛速度叠加，收敛阈 0.1 ms 早停）
   constexpr double kMinPlanDistance = 1e-3;
@@ -240,6 +294,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
+  fill_check_angles(plan, yaw0, active_lead_time_);
 
   const bool near_on_traj =
     std::hypot(
@@ -781,10 +836,8 @@ Plan Planner::plan(
   reset_selection();
   const Eigen::Vector3d safe_self_vel =
     self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
-  // 0. Check bullet speed (显式拦截 NaN/Inf)
-  if (!std::isfinite(bullet_speed) || bullet_speed < 10.0 || bullet_speed > 25.0) {
-    bullet_speed = 22.0;
-  }
+  // 0. 分兵种合法区间校验 + 变化触发一阶低通滤波
+  bullet_speed = filter_bullet_speed(bullet_speed);
 
   // 1. Predict fly_time（与普通 Target 统一：最多 10 轮不动点迭代闭合飞行时间与自车出膛速度叠加）
   constexpr double kMinPlanDistance = 1e-3;
@@ -905,6 +958,7 @@ Plan Planner::plan(
   plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
   plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
   plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
+  fill_check_angles(plan, yaw0, active_lead_time_);
 
   const bool near_on_traj =
     std::hypot(
@@ -1027,6 +1081,14 @@ Plan Planner::plan(
 
   // 延迟预判步同步扣除自车在 lead_time 内的位移（普通 Target 与 OutpostTarget 统一注入 self_vel）
   std::visit([&future, &safe_self_vel](auto & t) { t.predict(future, safe_self_vel); }, *target);
+
+  struct LeadScopeGuard
+  {
+    double & slot;
+    double prev;
+    ~LeadScopeGuard() { slot = prev; }
+  } lead_guard{active_lead_time_, active_lead_time_};
+  active_lead_time_ = lead_time;
 
   auto result = plan(*target, bullet_speed, safe_self_vel);
 

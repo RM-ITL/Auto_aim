@@ -33,6 +33,10 @@ struct Plan
   float pitch = 0.F;
   float pitch_vel = 0.F;
   float pitch_acc = 0.F;
+  // 与当前云台反馈同时钟域 (t = now) 的期望角，专供 Shooter::checkfire 比对，
+  // 消除 plan.yaw(t + delay_time) 与 gs.yaw(t) 的时间参考系错位。
+  float check_yaw = 0.F;
+  float check_pitch = 0.F;
   int aim_plate_index = -1;
   float aim_plate_dist = 0.F;     // 预测到达时刻被选装甲板水平距离 (m)，<=0 表示未提供
   float aim_plate_cos_inc = 1.F;  // 预测到达时刻被选装甲板法向入射余弦
@@ -71,6 +75,10 @@ public:
   {
     compensate_compute_time_ = enabled;
     if (!enabled) compute_lead_ = 0.0;
+  }
+  double last_effective_bullet_speed() const
+  {
+    return has_filtered_bullet_speed_ ? filtered_bullet_speed_ : bullet_speed_default_;
   }
 
 private:
@@ -115,9 +123,20 @@ private:
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;  // 系统延迟时间的补偿
   double shoot_delay_;  // 拨盘发弹延迟(通信+拨弹+摩擦轮出膛)，与ω无关的物理常量
   double air_drag_k_ = 0.0;  // 单位质量二次空气阻力系数 (1/m)，0 走真空闭式解
+  double bullet_speed_min_ = 10.0;
+  double bullet_speed_max_ = 28.0;
+  double bullet_speed_default_ = 22.0;
+  double bullet_speed_lpf_alpha_ = 0.3;
+  bool has_filtered_bullet_speed_ = false;
+  double filtered_bullet_speed_ = 22.0;
+  double last_raw_bullet_speed_ = 0.0;
+  double active_lead_time_ = 0.0;  // 本帧 plan(optional, ...) 注入的 lead_time，用于填充同时钟域 check_yaw/pitch
   bool compensate_compute_time_ = true;  // 是否叠加挂钟 MPC 求解耗时 EMA
   double compute_lead_ = 0.0;  // MPC求解耗时的EMA估计(s)，用上一帧补这一帧(now→下发的compute空档)
   utils::PerformanceMonitor perf_;  // 统计 mpc_compute 耗时，定期打印
+
+  double filter_bullet_speed(double raw_speed);
+  void fill_check_angles(Plan & plan, double yaw0, double lead_time) const;
 
   TinySolver * yaw_solver_;
   TinySolver * pitch_solver_;

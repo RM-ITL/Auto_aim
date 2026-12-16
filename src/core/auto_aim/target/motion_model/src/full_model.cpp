@@ -1,6 +1,7 @@
 #include "full_model.hpp"
 
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace motion_model
@@ -56,11 +57,26 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   Eigen::VectorXd x_prior = x;
 
   // pre-fit 新息：更新前用先验状态 x̂⁻ 与先验协方差 P⁻ 计算。
-  // 卡方检验(NIS)与卡尔曼增益复用同一套 (innovation, S)，二者口径一致，NIS 才服从 χ²(dim z)。
+  // 卡方检验(NIS)与卡尔曼增益复用同一套 (innovation, S_ldlt)，保证二者数值口径完全一致。
   Eigen::VectorXd innovation = z_subtract(z, h(x));  // 此刻 x 仍是先验 x̂⁻
   Eigen::MatrixXd S = H * P * H.transpose() + R;      // 此刻 P 仍是先验 P⁻
+  const Eigen::MatrixXd S_sym = 0.5 * (S + S.transpose());
+  Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_sym);
+  const bool s_ok =
+    S_sym.allFinite() && S_ldlt.info() == Eigen::Success &&
+    S_ldlt.isPositive() && S_ldlt.vectorD().minCoeff() > 1e-12;
 
-  Eigen::MatrixXd K = P * H.transpose() * S.inverse();
+  Eigen::MatrixXd K;
+  double nis = std::numeric_limits<double>::quiet_NaN();
+  if (s_ok) {
+    K = S_ldlt.solve(H * P).transpose();
+    nis = innovation.transpose() * S_ldlt.solve(innovation);
+  } else {
+    const Eigen::MatrixXd S_reg =
+      S_sym + 1e-9 * Eigen::MatrixXd::Identity(S_sym.rows(), S_sym.cols());
+    const Eigen::LDLT<Eigen::MatrixXd> S_reg_ldlt(S_reg);
+    K = S_reg_ldlt.solve(H * P).transpose();
+  }
 
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
@@ -69,9 +85,16 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   x = x_add(x, K * innovation);  // 复用 pre-fit 新息，滤波输出与原实现一致
 
   /// 卡方检验（pre-fit 口径）
-  double nis = innovation.transpose() * S.inverse() * innovation;
   // 注：这不是真 NEES(缺真值 x_true)，仅为更新步长的归一化量，参考用。
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
+  // 对含零方差冻结维（如基地目标 P0(9,9)=P0(10,10)=0）对称化加极小正则并走 LDLT，彻底避免 P.inverse() 产生 NaN/Inf。
+  const Eigen::VectorXd dx = x - x_prior;
+  const Eigen::MatrixXd P_reg = 0.5 * (P + P.transpose()) + 1e-12 * I;
+  const Eigen::LDLT<Eigen::MatrixXd> P_ldlt(P_reg);
+  const bool p_ok =
+    P_reg.allFinite() && P_ldlt.info() == Eigen::Success &&
+    P_ldlt.isPositive() && P_ldlt.vectorD().minCoeff() > 0.0;
+  double nees = p_ok ? static_cast<double>(dx.transpose() * P_ldlt.solve(dx))
+                     : std::numeric_limits<double>::quiet_NaN();
 
   // 卡方检验阈值按观测维数动态确定（95% 上分位）：
   // dim z = 4 → χ²(4) = 9.488；dim z = 8（联合四角 UV）→ χ²(8) = 15.507；
@@ -89,12 +112,16 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   const double nis_threshold = chi2_95(static_cast<int>(z.size()));
   constexpr double nees_threshold = 9.488;
 
-  if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
-  if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
+  const bool nis_failed = !(s_ok && std::isfinite(nis) && nis >= 0.0 && nis <= nis_threshold);
+  const bool nees_failed = !(p_ok && std::isfinite(nees) && nees >= 0.0 && nees <= nees_threshold);
+  if (nis_failed) nis_count_++;
+  if (nees_failed) nees_count_++;
+  data["nis_fail"] = nis_failed ? 1.0 : 0.0;
+  data["nees_fail"] = nees_failed ? 1.0 : 0.0;
   total_count_++;
   last_nis = nis;
 
-  recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
+  recent_nis_failures.push_back(nis_failed ? 1 : 0);
 
   if (recent_nis_failures.size() > window_size) {
     recent_nis_failures.pop_front();

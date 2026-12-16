@@ -228,6 +228,10 @@ Planner:
   # 拨盘发弹延迟：下发fire→弹丸出膛(通信+拨弹+摩擦轮)。高速摄影标定：弹着偏前调小、偏后调大。
   # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
   shoot_delay: 0.0 # s
+  # 英雄 42mm 大弹丸弹速区间与默认值（防测速为 0/异常时错回退到 17mm 的 22 m/s）
+  bullet_speed_min: 8.0
+  bullet_speed_max: 18.0
+  bullet_speed_default: 15.5
   armor_hysteresis: 0.9 # 装甲板选择滞后系数，新板距离必须好10%才切换（0.9）
 
   # ===== 高速旋转模式参数 =====

@@ -266,6 +266,80 @@ void test_adaptive_pair_failure_fallback_to_fixed_threshold(const app_config::Cl
   check(cv::norm(armor.points[1] - r_top) < 3.0, "回退固定阈值精修后右上角点应贴合真实灯条");
 }
 
+void test_pure_red_and_blue_channel_order_invariant(const app_config::ClassifierConfig & cls_cfg)
+{
+  // 未饱和纯红/纯蓝灯条在 RGB(220,30,20) 与 BGR(20,30,220) 两种通道序下均应被对称亮度挽救
+  // （旧 BGR2GRAY 在 RGB 纯红下亮度被压到 48 < 55 会导致自适应与固定阈值双双失效）
+  auto det_cfg = make_trad_cfg(false);
+  det_cfg.threshold = 150.0;
+  armor_auto_aim::Traditional_Detector det(det_cfg, cls_cfg, false);
+
+  const cv::Point2f l_top(260.0f, 200.0f), l_bot(264.0f, 260.0f);
+  const cv::Point2f r_top(380.0f, 200.0f), r_bot(384.0f, 260.0f);
+
+  for (const auto & col : {cv::Scalar(220, 30, 20), cv::Scalar(20, 30, 220)}) {
+    cv::Mat img(480, 640, CV_8UC3, cv::Scalar(10, 10, 10));
+    draw_lightbar(img, l_top, l_bot, 7.0f, col);
+    draw_lightbar(img, r_top, r_bot, 7.0f, col);
+    auto armor = make_yolo_armor(
+      l_top + cv::Point2f(-2.0f, 1.5f),
+      r_top + cv::Point2f(2.0f, -1.5f),
+      r_bot + cv::Point2f(2.0f, 1.5f),
+      l_bot + cv::Point2f(-2.0f, -1.5f));
+    check(det.detect(armor, img), "纯红/纯蓝灯条在 RGB 与 BGR 通道序下均必须精修成功");
+    check(cv::norm(armor.points[0] - l_top) < 3.5, "纯色灯条精修后左上角点应贴合真值");
+    check(cv::norm(armor.points[1] - r_top) < 3.5, "纯色灯条精修后右上角点应贴合真值");
+  }
+
+  // 1 通道 (CV_8UC1) 与 4 通道 (CV_8UC4) 安全无越界，非 8U (CV_16UC3) 安全返回 false
+  {
+    cv::Mat gray(480, 640, CV_8UC1, cv::Scalar(10));
+    draw_lightbar(gray, l_top, l_bot, 7.0f, cv::Scalar(220));
+    draw_lightbar(gray, r_top, r_bot, 7.0f, cv::Scalar(220));
+    auto a1 = make_yolo_armor(l_top, r_top, r_bot, l_bot);
+    check(det.detect(a1, gray), "CV_8UC1 单通道图应安全精修不崩溃");
+
+    cv::Mat bgra(480, 640, CV_8UC4, cv::Scalar(10, 10, 10, 255));
+    draw_lightbar(bgra, l_top, l_bot, 7.0f, cv::Scalar(220, 30, 20, 255));
+    draw_lightbar(bgra, r_top, r_bot, 7.0f, cv::Scalar(220, 30, 20, 255));
+    auto a4 = make_yolo_armor(l_top, r_top, r_bot, l_bot);
+    check(det.detect(a4, bgra), "CV_8UC4 四通道图应按 4 字节步进正确精修");
+
+    cv::Mat u16(480, 640, CV_16UC3, cv::Scalar(1000, 1000, 1000));
+    auto a16 = make_yolo_armor(l_top, r_top, r_bot, l_bot);
+    check(!det.detect(a16, u16), "非 CV_8U 图像必须安全返回 false");
+  }
+}
+
+void test_subpixel_atomic_rollback_on_single_side_failure(
+  const app_config::ClassifierConfig & cls_cfg)
+{
+  // 构造左灯条远离底边、右灯条紧贴图像底边 (81 px) 的非对称场景，
+  // 校验开启亚像素精修时必须双灯条全成原子提交（要么双侧更新、要么双侧均回退至 minAreaRect，零半精修）。
+  cv::Mat asym(82, 320, CV_8UC3, cv::Scalar(10, 10, 10));
+  draw_lightbar(asym, cv::Point2f(100.0f, 20.0f), cv::Point2f(100.0f, 68.0f), 6.0f);
+  draw_lightbar(asym, cv::Point2f(200.0f, 31.0f), cv::Point2f(200.0f, 80.0f), 6.0f);
+  cv::GaussianBlur(asym, asym, cv::Size(5, 5), 1.2);
+
+  auto a_base = make_yolo_armor(
+    cv::Point2f(100.0f, 20.0f), cv::Point2f(200.0f, 31.0f),
+    cv::Point2f(200.0f, 80.0f), cv::Point2f(100.0f, 68.0f));
+  auto a_sub = a_base;
+
+  armor_auto_aim::Traditional_Detector det_base(make_trad_cfg(false), cls_cfg, false);
+  armor_auto_aim::Traditional_Detector det_sub(make_trad_cfg(true), cls_cfg, false);
+  check(det_base.detect(a_base, asym), "基线 minAreaRect 应精修成功");
+  check(det_sub.detect(a_sub, asym), "开启亚像素时整体检测仍应成功");
+
+  const bool left_changed =
+    cv::norm(a_sub.points[0] - a_base.points[0]) > 1e-4 ||
+    cv::norm(a_sub.points[3] - a_base.points[3]) > 1e-4;
+  const bool right_changed =
+    cv::norm(a_sub.points[1] - a_base.points[1]) > 1e-4 ||
+    cv::norm(a_sub.points[2] - a_base.points[2]) > 1e-4;
+  check(left_changed == right_changed, "亚像素精修必须双灯条全成原子提交，禁止单侧半精修");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -288,6 +362,8 @@ int main(int argc, char ** argv)
     test_subpixel_moments_refinement_and_dark_safety(cls_cfg);
     test_low_light_adaptive_threshold(cls_cfg);
     test_adaptive_pair_failure_fallback_to_fixed_threshold(cls_cfg);
+    test_pure_red_and_blue_channel_order_invariant(cls_cfg);
+    test_subpixel_atomic_rollback_on_single_side_failure(cls_cfg);
     std::cout << "test_corner_refine: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

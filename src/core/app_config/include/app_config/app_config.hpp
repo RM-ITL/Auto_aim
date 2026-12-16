@@ -293,6 +293,11 @@ struct PlannerConfig
   double low_speed_delay_time{};        // required
   double shoot_delay{};                 // 拨盘发弹延迟(s)，缺省 0（缺 key 不报错）
   double air_drag_k = 0.0;              // 二次空气阻力系数 (1/m)，缺省 0.0 走真空闭式解（17 mm 典型值约 0.01903）
+  // 弹速合法区间与变化触发一阶低通（支持分兵种覆盖：如英雄 42mm 可配 [8, 18] 默认 15.5）
+  double bullet_speed_min = 10.0;       // m/s
+  double bullet_speed_max = 28.0;       // m/s（较旧硬编码 25.0 留出摩擦轮 25 m/s 上限抖动余量）
+  double bullet_speed_default = 22.0;   // m/s，首次缺失/非法弹速兜底值
+  double bullet_speed_lpf_alpha = 0.3;  // (0, 1] 变化触发一阶低通系数（1.0=直通）
   // setup_yaw_solver 段
   double max_yaw_acc{};                 // required
   std::vector<double> Q_yaw{};          // required

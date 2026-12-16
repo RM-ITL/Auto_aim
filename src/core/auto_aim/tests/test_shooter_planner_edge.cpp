@@ -9,6 +9,7 @@
 
 #include "app_config/app_config.hpp"
 #include "bridge_time_sync.hpp"
+#include "extended_kalman_filter.hpp"
 #include "imu_snapshot_buffer.hpp"
 #include "math_tools.hpp"
 #include "outpost_target.hpp"
@@ -729,6 +730,277 @@ void test_planner_high_spin_center_degraded()
         "CenterDegraded 下自车等速同向跟跑时相对侧移归零，target_yaw 应回到 0");
 }
 
+void test_checkfire_same_clock_with_nonzero_delay(const std::string & config_path)
+{
+  auto app_cfg = app_config::AppConfig::load(config_path);
+  for (const double delay_s : {0.05, 0.10}) {
+    app_cfg.planner.low_speed_delay_time = delay_s;
+    app_cfg.planner.high_speed_delay_time = delay_s;
+    app_cfg.planner.shoot_delay = 0.0;
+    app_cfg.planner.yaw_offset = 0.0;
+    app_cfg.planner.pitch_offset = 0.0;
+    app_cfg.planner.plate_switch_hold_time = 0.0;
+
+    plan::Planner planner(app_cfg.planner);
+    planner.set_compensate_compute_time(false);
+    shooter::Shooter shooter(app_cfg.shooter);
+
+    // 3 m 处以 v_y = 2.0 m/s 横移（ω_los ≈ 0.67 rad/s）：
+    // 云台以 delay_s 物理滞后完美跟随 → 时刻 t_now 的云台实测角精确等于 t_now 的瞄准角。
+    const auto t0 = Clock::now();
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = {3.0, 0.0, 0.05};
+    const auto ypd = utils::xyz2ypd(p.world_position);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = M_PI;
+    p.world_orientation.pitch = 15.0 * M_PI / 180.0;
+    p.world_orientation.roll = 0.0;
+    Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
+    predict::Target target(p, t0, 0.24, 4, P0);
+    target.dual_model_enabled = false;
+    // 注入稳态横向速度 v_y = 2.0 m/s
+    const_cast<motion_model::ExtendedKalmanFilter &>(target.ekf()).x[3] = 2.0;
+    target.predict(0.0);
+
+    // 同步算 t_now 的理想枪口角（与延迟 0 s 下的零误差跟踪角一致）
+    auto zero_cfg = app_cfg.planner;
+    zero_cfg.low_speed_delay_time = 0.0;
+    zero_cfg.high_speed_delay_time = 0.0;
+    plan::Planner zero_planner(zero_cfg);
+    zero_planner.set_compensate_compute_time(false);
+    const auto ideal_now = zero_planner.plan(
+      std::optional<plan::TargetVariant>(target), 22.0, t0);
+    check(ideal_now.control, "零延迟基准规划应成功");
+
+    // 跑 2 帧消除首帧 command_jump
+    const auto t1 = t0 + std::chrono::milliseconds(10);
+    (void)planner.plan(std::optional<plan::TargetVariant>(target), 22.0, t0);
+    const auto delayed_plan = planner.plan(std::optional<plan::TargetVariant>(target), 22.0, t1);
+    const auto ideal_t1 = zero_planner.plan(std::optional<plan::TargetVariant>(target), 22.0, t1);
+    check(delayed_plan.control && delayed_plan.fire, "非零 delay_time 下 MPC 轨迹应允许开火");
+
+    io::GimbalState gs{};
+    gs.yaw = ideal_t1.yaw;
+    gs.pitch = ideal_t1.pitch;
+    gs.bullet_speed = 22.0f;
+
+    // 验证旧错位写法（拿未来 plan.yaw 比当前 gs.yaw）在新物理弦宽下确实会被误拒
+    check(
+      !shooter.checkfire(
+        delayed_plan.yaw, delayed_plan.pitch, gs, plan::TargetVariant(target),
+        delayed_plan.aim_plate_dist, delayed_plan.aim_plate_cos_inc),
+      "旧错位口径 plan.yaw(t+delay) vs gs.yaw(t) 在 3m 2m/s 下应触发误拒");
+
+    // 验证修复后的同时钟域 check_yaw / check_pitch 正常放行
+    check(
+      shooter.checkfire(
+        delayed_plan.check_yaw, delayed_plan.check_pitch, gs, plan::TargetVariant(target),
+        delayed_plan.aim_plate_dist, delayed_plan.aim_plate_cos_inc),
+      "同时钟域 plan.check_yaw(t) vs gs.yaw(t) 在完美跟踪下必须放行");
+
+    // 验证云台真落后 2.0° 时安全门依然有效拦截
+    io::GimbalState lagging_gs = gs;
+    lagging_gs.yaw = static_cast<float>(gs.yaw - 2.0 * M_PI / 180.0);
+    check(
+      !shooter.checkfire(
+        delayed_plan.check_yaw, delayed_plan.check_pitch, lagging_gs, plan::TargetVariant(target),
+        delayed_plan.aim_plate_dist, delayed_plan.aim_plate_cos_inc),
+      "云台实际偏离 2.0 deg 时 checkfire 仍必须安全拦截");
+  }
+
+  // 2) 直接调用 plan(Target, bullet_speed) 无延迟重载时 check_yaw/pitch 严格等于 yaw/pitch
+  {
+    auto direct_cfg = app_cfg.planner;
+    direct_cfg.low_speed_delay_time = 0.08;
+    plan::Planner p_direct(direct_cfg);
+    p_direct.set_compensate_compute_time(false);
+    const auto t_static = make_static_target(3.0);
+    const auto res = p_direct.plan(t_static, 22.0);
+    check(res.control && res.check_yaw == res.yaw && res.check_pitch == res.pitch,
+          "直接调用 plan(Target, v) 时 check_yaw/pitch 必须等于 yaw/pitch");
+  }
+
+  // 3) 跨 ±π 插值 + 超 horizon (lead_time=0.60s > 0.50s) 一阶外推回退 + OutpostTarget 非零延迟
+  {
+    const auto t0 = Clock::now();
+    // 目标在 -x 方向（方位角 ±π 附近）以 v_y = 2.0 m/s 穿越 ±π 缝隙
+    solver::Armor_pose p_pi;
+    p_pi.id = armor_auto_aim::three;
+    p_pi.type = armor_auto_aim::small;
+    p_pi.world_position = {-3.0, 0.02, 0.05};
+    const auto ypd = utils::xyz2ypd(p_pi.world_position);
+    p_pi.world_spherical.yaw = ypd[0];
+    p_pi.world_spherical.pitch = ypd[1];
+    p_pi.world_spherical.distance = ypd[2];
+    p_pi.world_orientation.yaw = 0.0;
+    p_pi.world_orientation.pitch = 15.0 * M_PI / 180.0;
+    Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
+    predict::Target t_pi(p_pi, t0, 0.24, 4, P0);
+    t_pi.dual_model_enabled = false;
+    const_cast<motion_model::ExtendedKalmanFilter &>(t_pi.ekf()).x[3] = -2.0;
+    t_pi.predict(0.0);
+
+    auto pi_cfg = app_cfg.planner;
+    pi_cfg.yaw_offset = 0.0;
+    pi_cfg.pitch_offset = 0.0;
+    pi_cfg.plate_switch_hold_time = 0.0;
+    for (const double d_s : {0.08, 0.60}) {
+      pi_cfg.low_speed_delay_time = d_s;
+      pi_cfg.high_speed_delay_time = d_s;
+      plan::Planner pl(pi_cfg);
+      pl.set_compensate_compute_time(false);
+      auto z_cfg = pi_cfg;
+      z_cfg.low_speed_delay_time = 0.0;
+      z_cfg.high_speed_delay_time = 0.0;
+      plan::Planner z_pl(z_cfg);
+      z_pl.set_compensate_compute_time(false);
+
+      const auto res = pl.plan(std::optional<plan::TargetVariant>(t_pi), 22.0, t0);
+      const auto z_res = z_pl.plan(std::optional<plan::TargetVariant>(t_pi), 22.0, t0);
+      check(res.control && z_res.control, "跨 ±π 场景与超 horizon 延迟均应规划成功");
+      const double diff = std::abs(utils::limit_rad(res.check_yaw - z_res.yaw));
+      const double raw_diff = std::abs(utils::limit_rad(res.yaw - z_res.yaw));
+      const double tol = (d_s <= 0.50) ? 0.01 : 0.06;  // 超 horizon 一阶反推含 atan2 曲率二阶项 (~0.04 rad)
+      check(diff < tol && diff < raw_diff * 0.25,
+            "跨 ±π 插值及超 horizon 回退的 check_yaw 必须与 t_now 理想角对齐");
+    }
+
+    // OutpostTarget 非零延迟同样应正确回溯 check_yaw
+    auto op = make_static_outpost(4.0);
+    pi_cfg.low_speed_delay_time = 0.08;
+    pi_cfg.high_speed_delay_time = 0.08;
+    plan::Planner op_pl(pi_cfg);
+    op_pl.set_compensate_compute_time(false);
+    const auto op_res = op_pl.plan(std::optional<plan::TargetVariant>(op), 22.0, t0);
+    check(op_res.control && std::isfinite(op_res.check_yaw) && std::isfinite(op_res.check_pitch),
+          "OutpostTarget 非零延迟下 check_yaw/check_pitch 必须有限且有效");
+  }
+}
+
+void test_bullet_speed_range_and_change_triggered_lpf(const std::string & config_path)
+{
+  auto app_cfg = app_config::AppConfig::load(config_path);
+  const auto target = make_static_target(3.0);
+
+  // 1) 英雄 42mm 分兵种区间 [8, 18] default=15.5 + 变化触发一阶低通
+  auto hero_cfg = app_cfg.planner;
+  hero_cfg.bullet_speed_min = 8.0;
+  hero_cfg.bullet_speed_max = 18.0;
+  hero_cfg.bullet_speed_default = 15.5;
+  hero_cfg.bullet_speed_lpf_alpha = 0.3;
+  plan::Planner hero_planner(hero_cfg);
+
+  (void)hero_planner.plan(target, 0.0);
+  check(
+    std::abs(hero_planner.last_effective_bullet_speed() - 15.5) < 1e-6,
+    "英雄初始弹速为 0 时必须回退 15.5 m/s 而非 22 m/s");
+  (void)hero_planner.plan(target, 15.2);
+  check(
+    std::abs(hero_planner.last_effective_bullet_speed() - 15.2) < 1e-6,
+    "首帧有效弹速应立即采纳无冷启动滞后");
+  // 连续重复相同弹速不应重复拉动滤波
+  for (int i = 0; i < 5; ++i) (void)hero_planner.plan(target, 15.2);
+  check(
+    std::abs(hero_planner.last_effective_bullet_speed() - 15.2) < 1e-6,
+    "相同弹速重发不应改变滤波值");
+  // 下一发变化到 16.0：15.2 + 0.3*(16.0 - 15.2) = 15.44
+  (void)hero_planner.plan(target, 16.0);
+  check(
+    std::abs(hero_planner.last_effective_bullet_speed() - 15.44) < 1e-6,
+    "新弹速到来时变化触发一阶低通应等于 15.44 m/s");
+  // 偶发 0.0 / NaN 保持上一有效滤波值而非阶跃回默认
+  (void)hero_planner.plan(target, 0.0);
+  (void)hero_planner.plan(target, std::numeric_limits<double>::quiet_NaN());
+  check(
+    std::abs(hero_planner.last_effective_bullet_speed() - 15.44) < 1e-6,
+    "稳态偶发非法弹速应保持上一有效滤波值");
+
+  // 2) 17mm 默认上限放宽至 28.0 m/s，25.5 m/s 不再被错误截断回 22 m/s
+  plan::Planner inf_planner(app_cfg.planner);
+  (void)inf_planner.plan(target, 25.5);
+  check(
+    std::abs(inf_planner.last_effective_bullet_speed() - 25.5) < 1e-6,
+    "17mm 摩擦轮 25.5 m/s 应被正常采纳而非阶跃截断到 22 m/s");
+}
+
+void test_base_singular_P_nees_and_utils_ekf_prefit()
+{
+  // 1) 基地目标 P0(9,9)=P0(10,10)=0 奇异协方差更新不得产生 NaN/Inf NEES，且 nis_fail 正常清零
+  const auto t0 = Clock::now();
+  solver::Armor_pose p;
+  p.id = armor_auto_aim::base;
+  p.type = armor_auto_aim::big;
+  p.world_position = {4.0, 0.0, 0.2};
+  const auto ypd = utils::xyz2ypd(p.world_position);
+  p.world_spherical.yaw = ypd[0];
+  p.world_spherical.pitch = ypd[1];
+  p.world_spherical.distance = ypd[2];
+  p.world_orientation.yaw = M_PI;
+  p.world_orientation.pitch = 15.0 * M_PI / 180.0;
+  Eigen::VectorXd P0_base(11);
+  P0_base << 1, 64, 1, 64, 1, 64, 0.4, 100, 1e-4, 0, 0;
+  predict::Target base_t(p, t0, 0.3205, 3, P0_base);
+  base_t.predict(t0 + std::chrono::milliseconds(10));
+  base_t.update(p);
+  const auto & data = base_t.ekf().data;
+  check(std::isfinite(data.at("nees")), "基地奇异 P0 更新后 NEES 必须有限（无 NaN/Inf）");
+  check(std::isfinite(data.at("nis")), "基地奇异 P0 更新后 NIS 必须有限");
+  check(data.at("nis_fail") == 0.0, "正常观测下 nis_fail 必须清零为 0");
+
+  // 2) utils::ExtendedKalmanFilter 同步 pre-fit + 95% χ²(4)=9.488（不再误用 0.711 下尾）
+  Eigen::VectorXd x0 = Eigen::VectorXd::Zero(4);
+  Eigen::MatrixXd P0 = Eigen::MatrixXd::Identity(4, 4) * 1.0;
+  utils::ExtendedKalmanFilter uekf(x0, P0);
+  Eigen::MatrixXd H = Eigen::MatrixXd::Identity(4, 4);
+  Eigen::MatrixXd R = Eigen::MatrixXd::Identity(4, 4) * 1.0;
+  // pre-fit innovation=[1,1,0,0], S=2*I -> NIS = (1+1)/2 = 1.0 (旧 0.711 会误判失败，新 9.488 应通过)
+  Eigen::VectorXd z(4);
+  z << 1.0, 1.0, 0.0, 0.0;
+  uekf.update(z, H, R);
+  check(std::abs(uekf.data.at("nis") - 1.0) < 1e-6, "utils EKF pre-fit NIS 应精确等于 1.0");
+  check(uekf.data.at("nis_fail") == 0.0, "NIS=1.0 < χ²_0.95(4)=9.488 不应误报 nis_fail");
+  check(std::isfinite(uekf.data.at("nees")), "utils EKF NEES 必须有限");
+}
+
+void test_ypda_association_outlier_gate()
+{
+  const auto t0 = Clock::now();
+  solver::Armor_pose p;
+  p.id = armor_auto_aim::three;
+  p.type = armor_auto_aim::small;
+  p.world_position = {3.0, 0.0, 0.05};
+  const auto ypd = utils::xyz2ypd(p.world_position);
+  p.world_spherical.yaw = ypd[0];
+  p.world_spherical.pitch = ypd[1];
+  p.world_spherical.distance = ypd[2];
+  p.world_orientation.yaw = M_PI;
+  p.world_orientation.pitch = 15.0 * M_PI / 180.0;
+  Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 0.1;
+  predict::Target t(p, t0, 0.24, 4, P0);
+  for (int i = 1; i <= 6; ++i) {
+    t.predict(t0 + std::chrono::milliseconds(10 * i));
+    t.update(p);
+  }
+  const int count_before = t.update_count();
+  const Eigen::VectorXd x_before = t.ekf_x();
+
+  // 注入一个远在 2.5 m 外的同号野点观测：YPDA 拒配门应直接拒绝，不污染状态
+  solver::Armor_pose outlier = p;
+  outlier.world_position = {3.0, 2.5, 0.05};
+  const auto o_ypd = utils::xyz2ypd(outlier.world_position);
+  outlier.world_spherical.yaw = o_ypd[0];
+  outlier.world_spherical.pitch = o_ypd[1];
+  outlier.world_spherical.distance = o_ypd[2];
+  t.predict(t0 + std::chrono::milliseconds(70));
+  t.update(outlier);
+  check(t.update_count() == count_before, "YPDA 收敛后 2.5 m 远距同号野点必须被拒配门拦截");
+  check((t.ekf_x().head<3>() - x_before.head<3>()).norm() < 0.05, "被拦截野点不得污染滤波位置");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -747,6 +1019,10 @@ int main(int argc, char ** argv)
     test_planner_nonfinite_bullet_speed(argv[1]);
     test_trajectory_quadratic_drag_rk4(argv[1]);
     test_shoot_delay_decoupled_and_dual_time_fire(argv[1]);
+    test_checkfire_same_clock_with_nonzero_delay(argv[1]);
+    test_bullet_speed_range_and_change_triggered_lpf(argv[1]);
+    test_base_singular_P_nees_and_utils_ekf_prefit();
+    test_ypda_association_outlier_gate();
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
     test_resolve_bridge_sample_time();
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";

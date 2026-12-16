@@ -264,9 +264,35 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   if (armor_roi.empty()) {
     return false;
   }
+  const int ch = armor_roi.channels();
+  if (armor_roi.depth() != CV_8U || (ch != 1 && ch != 3 && ch != 4)) {
+    return false;
+  }
 
-  cv::Mat gray_img;
-  cv::cvtColor(armor_roi, gray_img, cv::COLOR_BGR2GRAY);
+  // 通道序无关对称亮度（Rec.601 权重施加到 max/min(ch0, ch2)）：
+  // - 中性灰 (v,v,v) 严格等于 v（与已有阈值标定完全兼容）；
+  // - 纯红/纯蓝灯条在 RGB（实机/replay）与 BGR（sim_node/单测）下均获得 0.299 权重，
+  //   消除 BGR2GRAY 对 RGB 红灯条的 2.6x 压暗衰减；按字节步进兼容 CV_8UC3 与 CV_8UC4。
+  cv::Mat gray_img(armor_roi.rows, armor_roi.cols, CV_8UC1);
+  if (ch == 1) {
+    armor_roi.copyTo(gray_img);
+  } else {
+    for (int r = 0; r < armor_roi.rows; ++r) {
+      const auto * src_row = armor_roi.ptr<unsigned char>(r);
+      auto * dst_row = gray_img.ptr<unsigned char>(r);
+      for (int c = 0; c < armor_roi.cols; ++c) {
+        const int base = c * ch;
+        const unsigned char c0 = src_row[base];
+        const unsigned char c1 = src_row[base + 1];
+        const unsigned char c2 = src_row[base + 2];
+        const unsigned char hi = std::max(c0, c2);
+        const unsigned char lo = std::min(c0, c2);
+        const int val = (306 * static_cast<int>(hi) + 601 * static_cast<int>(c1) +
+                         117 * static_cast<int>(lo) + 512) >> 10;
+        dst_row[c] = static_cast<unsigned char>(std::min(255, val));
+      }
+    }
+  }
 
   // 网络灯条线段引导局部自适应二值化阈值（借鉴 awakening cal_light_threshold）：
   // 沿 YOLO 预测左右灯条各采样 5 点亮度；画面偏暗时自动降阈挽救暗灯条，过曝时适度抬阈防膨胀粘连。
@@ -295,7 +321,7 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
 
       // 修正：contour 位于 armor_roi 局部坐标系，必须索引 armor_roi 而非整图 bgr_img。
       // 注：上游实机节点传入的是 RGB 通道，此处仅保持字段合法，不以 lightbar.color 做过滤。
-      lightbar.color = get_color(armor_roi, contour);
+      lightbar.color = (ch >= 3) ? get_color(armor_roi, contour) : Color::unknown;
       bars.emplace_back(lightbar);
       lightbar_id += 1;
     }
@@ -393,14 +419,14 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   }
   if (!matched) return false;
   if (enable_pca_subpixel_) {
-    auto refine_with_guard = [&](Lightbar & lb) {
+    auto refine_with_guard = [&](Lightbar & lb) -> bool {
       const cv::Point2f orig_top = lb.top;
       const cv::Point2f orig_bot = lb.bottom;
       const float max_shift = std::max(4.0f, static_cast<float>(0.25 * lb.length));
       if (!lightbar_points_corrector(lb, gray_img)) {
         lb.top = orig_top;
         lb.bottom = orig_bot;
-        return;
+        return false;
       }
       const bool in_roi =
         lb.top.x >= 0.0f && lb.top.y >= 0.0f &&
@@ -415,10 +441,17 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
       if (!in_roi || !shift_ok) {
         lb.top = orig_top;
         lb.bottom = orig_bot;
+        return false;
       }
+      return true;
     };
-    refine_with_guard(left_final);
-    refine_with_guard(right_final);
+    // 双灯条全成原子提交（借鉴 JLU 原则）：禁止单侧亚像素+单侧 minAreaRect 混拼导致 PnP yaw 偏斜
+    Lightbar left_cand = left_final;
+    Lightbar right_cand = right_final;
+    if (refine_with_guard(left_cand) && refine_with_guard(right_cand)) {
+      left_final = left_cand;
+      right_final = right_cand;
+    }
   }
 
   const std::vector<cv::Point2f> refined_points = {
@@ -486,11 +519,20 @@ bool Traditional_Detector::check_type(const Armor & armor) const
 
 Color Traditional_Detector::get_color(const cv::Mat & bgr_img, const std::vector<cv::Point> & contour) const
 {
+  const int ch = bgr_img.channels();
+  if (bgr_img.empty() || bgr_img.depth() != CV_8U || ch < 3) {
+    return Color::unknown;
+  }
   int red_sum = 0, blue_sum = 0;
 
   for (const auto & point : contour) {
-    red_sum += bgr_img.at<cv::Vec3b>(point)[2];
-    blue_sum += bgr_img.at<cv::Vec3b>(point)[0];
+    if (point.x < 0 || point.y < 0 || point.x >= bgr_img.cols || point.y >= bgr_img.rows) {
+      continue;
+    }
+    const auto * row = bgr_img.ptr<unsigned char>(point.y);
+    const int base = point.x * ch;
+    red_sum += row[base + 2];
+    blue_sum += row[base];
   }
 
   return blue_sum > red_sum ? Color::blue : Color::red;

@@ -412,7 +412,7 @@ SimMetrics run_moving_closed_loop(
     bool do_fire = false;
     if (plan.control && opt_t.has_value()) {
       do_fire = plan.fire && shooter.checkfire(
-        plan.yaw, plan.pitch, gs, *opt_t, plan.aim_plate_dist, plan.aim_plate_cos_inc);
+        plan.check_yaw, plan.check_pitch, gs, *opt_t, plan.aim_plate_dist, plan.aim_plate_cos_inc);
     }
 
     // 5. 推进云台二阶动力学

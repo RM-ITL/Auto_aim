@@ -343,6 +343,10 @@ void load_planner(PlannerConfig & out, const YAML::Node & root)
   out.low_speed_delay_time = utils::read<double>(pl, "low_speed_delay_time");
   out.shoot_delay = utils::read<double>(pl, "shoot_delay", 0.0);
   out.air_drag_k = pl["air_drag_k"].as<double>(out.air_drag_k);
+  out.bullet_speed_min = pl["bullet_speed_min"].as<double>(out.bullet_speed_min);
+  out.bullet_speed_max = pl["bullet_speed_max"].as<double>(out.bullet_speed_max);
+  out.bullet_speed_default = pl["bullet_speed_default"].as<double>(out.bullet_speed_default);
+  out.bullet_speed_lpf_alpha = pl["bullet_speed_lpf_alpha"].as<double>(out.bullet_speed_lpf_alpha);
   out.plate_switch_margin = pl["plate_switch_margin"].as<double>(out.plate_switch_margin);
   out.plate_switch_hold_time = pl["plate_switch_hold_time"].as<double>(out.plate_switch_hold_time);
   out.max_fire_aim_jump = pl["max_fire_aim_jump"].as<double>(out.max_fire_aim_jump);

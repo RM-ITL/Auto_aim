@@ -7,6 +7,7 @@
 // ===================================================================================
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -778,6 +779,41 @@ int main()
     return ret;
   }
   if (const int ret = assert_enemy_color_consistency_rules(standard3)) {
+    return ret;
+  }
+
+  // Planner 分兵种弹速合法窗与变化触发低通校验（含 NaN / +Inf / 越界拦截）
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_min", [](auto & cfg) {
+        cfg.planner.bullet_speed_min = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_max", [](auto & cfg) {
+        cfg.planner.bullet_speed_max = std::numeric_limits<double>::infinity();
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_max", [](auto & cfg) {
+        cfg.planner.bullet_speed_min = 20.0;
+        cfg.planner.bullet_speed_max = 18.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_default", [](auto & cfg) {
+        cfg.planner.bullet_speed_min = 10.0;
+        cfg.planner.bullet_speed_max = 18.0;
+        cfg.planner.bullet_speed_default = 22.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_lpf_alpha", [](auto & cfg) {
+        cfg.planner.bullet_speed_lpf_alpha = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.bullet_speed_lpf_alpha", [](auto & cfg) {
+        cfg.planner.bullet_speed_lpf_alpha = 1.5;
+      })) {
     return ret;
   }
 

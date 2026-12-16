@@ -675,10 +675,13 @@ bool Tracker::update_target(
         fallback_poses.push_back(std::move(pose));
       }
       if (!fallback_poses.empty()) {
-        ++slot.mislabel_fallback_count;
         inject_uv_context(slot);
         normal->update(fallback_poses);
-        return true;
+        const bool accepted = normal->diag().valid_slot_count > 0;
+        if (accepted) {
+          ++slot.mislabel_fallback_count;
+        }
+        return accepted;
       }
     }
     if (normal) {
@@ -717,7 +720,8 @@ bool Tracker::update_target(
     slot.mislabel_fallback_count = 0;
     inject_uv_context(slot);  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
-    return true;
+    // 门控全拒帧不计作有效更新，防止 temp_lost 归队/跳变后无限卡死在僵尸 tracking 状态
+    return normal->diag().valid_slot_count > 0;
   }
 
   // OutpostTarget：沿用原「最左一块」单板路径。

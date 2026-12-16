@@ -411,8 +411,10 @@ std::vector<Armor> YOLOV5Detector::parse(
       continue;
     }
 
-    // 使用传统方法二次矫正角点
-    if (use_traditional_) detector_.detect(*it, bgr_img);
+    // 使用传统方法二次矫正角点并记录来源标签
+    if (use_traditional_) {
+      it->corner_refined = detector_.detect(*it, bgr_img);
+    }
 
     it->center_norm = get_center_norm(bgr_img, it->center);
     ++it;

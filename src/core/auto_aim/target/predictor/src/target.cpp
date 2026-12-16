@@ -417,13 +417,23 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
   assocs.reserve(armor_poses.size());
   const std::vector<Eigen::Vector4d> xyza_list = vehicle_armor_xyza_list();
 
+  const bool converged_gate = vehicle_ekf_.update_count() >= 5;
+  constexpr double kYpdaGateMaxPosM = 0.85;
+  constexpr double kYpdaGateMaxOriRad = 1.35;
+
   for (const auto & pose : armor_poses) {
     int id = match_armor_id(pose);
+    if (id < 0 || id >= static_cast<int>(xyza_list.size())) continue;
     // 记录该观测对其候选槽位的匹配误差（用于冲突时优先级排序 / primary 选择）。
     const auto & xyza = xyza_list[id];
+    const double pos_err = (pose.world_position - xyza.head<3>()).norm();
+    const double ori_err = std::abs(utils::limit_rad(pose.world_orientation.yaw - xyza[3]));
+    if (converged_gate && (!std::isfinite(pos_err) || !std::isfinite(ori_err) ||
+        pos_err > kYpdaGateMaxPosM || ori_err > kYpdaGateMaxOriRad)) {
+      continue;
+    }
     Eigen::Vector3d ypd = utils::xyz2ypd(xyza.head(3));
-    double error = std::abs(utils::limit_rad(pose.world_orientation.yaw - xyza[3])) +
-                   std::abs(utils::limit_rad(pose.world_spherical.yaw - ypd[0]));
+    double error = ori_err + std::abs(utils::limit_rad(pose.world_spherical.yaw - ypd[0]));
     assocs.push_back({&pose, id, error});
   }
 

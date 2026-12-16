@@ -132,6 +132,7 @@ struct Armor
     
     bool is_valid;
     bool duplicated;
+    bool corner_refined{false};  // 是否经传统灯条精修（区分 TRADITIONAL vs 原始 NN 角点）
     
     // 辅助函数：根据ArmorName获取对应的rank值
     static int32_t getRankFromName(ArmorName armor_name) {

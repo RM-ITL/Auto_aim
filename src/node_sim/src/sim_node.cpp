@@ -202,7 +202,7 @@ int main(int argc, char ** argv)
       bool fire = false;
       if (allow_fire && target_opt.has_value())
         fire = plan.fire && shooter->checkfire(
-          plan.yaw, plan.pitch, gs, target_opt.value(),
+          plan.check_yaw, plan.check_pitch, gs, target_opt.value(),
           plan.aim_plate_dist, plan.aim_plate_cos_inc);
 
       const bool safe = plan.control && std::isfinite(plan.yaw) && std::isfinite(plan.pitch);

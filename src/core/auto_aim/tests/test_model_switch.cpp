@@ -1126,6 +1126,82 @@ void uv_cold_start_smooth_and_convergent(const app_config::AppConfig & cfg)
   }
 }
 
+void tracker_ypda_gate_rejection_recovers_without_zombie_lock(const app_config::AppConfig & base_cfg)
+{
+  // 验证 YPDA 路径下持续超拒配门的观测（例如短时遮挡后目标瞬移/同号换靶）：
+  // Tracker 绝不可卡死在僵尸 tracking 状态，必须正常进入 temp_lost -> lost 并在新位置干净重捕获。
+  auto cfg = base_cfg;
+  cfg.tracker.use_uv_observation = false;
+  cfg.tracker.dual_model_enabled = false;
+  cfg.tracker.min_detect_count = 3;
+  cfg.tracker.max_temp_lost_count = 5;
+  cfg.tracker.enemy_color = "red";
+
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  tracker::Tracker tr(cfg.tracker, solver);
+
+  auto make_det = [&](const Eigen::Vector3d & world_pos) -> armor_auto_aim::Armor {
+    // 构造合法正对相机的小装甲板投影角点，供 Solver::processArmor 解出期望 3D 位姿
+    const double half_w = 0.0675;
+    const double half_h = 0.0275;
+    const Eigen::Vector3d c_pts[4] = {
+      {world_pos.x(), world_pos.y() + half_w, world_pos.z() + half_h},  // tl
+      {world_pos.x(), world_pos.y() - half_w, world_pos.z() + half_h},  // tr
+      {world_pos.x(), world_pos.y() - half_w, world_pos.z() - half_h},  // br
+      {world_pos.x(), world_pos.y() + half_w, world_pos.z() - half_h},  // bl
+    };
+    const auto & intr = cfg.solver.camera_intri;
+    const double fx = intr.focal_length[0], fy = intr.focal_length[1];
+    const double cx = intr.principal_point[0], cy = intr.principal_point[1];
+    std::vector<cv::Point2f> pts;
+    for (int k = 0; k < 4; ++k) {
+      // 相机系：z=x_w, x=-y_w, y=-z_w（与 sentry/standard3 标准 R_c2g=[0,0,1;-1,0,0;0,-1,0] 对齐）
+      const double Xc = -c_pts[k].y();
+      const double Yc = -c_pts[k].z();
+      const double Zc = c_pts[k].x();
+      pts.emplace_back(
+        static_cast<float>(fx * Xc / Zc + cx),
+        static_cast<float>(fy * Yc / Zc + cy));
+    }
+    armor_auto_aim::Armor a(0, 3, 0.95f, cv::Rect(0, 0, 100, 100), pts);
+    a.color = armor_auto_aim::Color::red;
+    a.name = armor_auto_aim::ArmorName::three;
+    a.type = armor_auto_aim::ArmorType::small;
+    a.center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+    a.center_norm = cv::Point2f(0.5f, 0.5f);
+    return a;
+  };
+
+  const auto t0 = Clock::now();
+  // 1) 在 (3.0, 0.0, 0.0) 稳定跟踪 10 帧（update_count >= 5，激活 YPDA 拒配门）
+  for (int i = 0; i < 10; ++i) {
+    const auto ti = t0 + std::chrono::milliseconds(10 * i);
+    std::list<armor_auto_aim::Armor> dets{make_det({3.0, 0.0, 0.0})};
+    (void)tr.track(dets, ti, true);
+  }
+  check(tr.state() == "tracking", "YPDA 正常跟踪 10 帧后应处于 tracking 状态");
+
+  // 2) 目标瞬移至 1.8 m 外的 (3.0, 1.8, 0.0) 并持续出现：
+  //    旧实现 update_target() 恒返回 true 会永久卡死在僵尸 tracking；修复后必须走出 temp_lost -> lost 并在新位置重捕。
+  bool saw_temp_lost_or_reacquired = false;
+  for (int i = 10; i < 28; ++i) {
+    const auto ti = t0 + std::chrono::milliseconds(10 * i);
+    std::list<armor_auto_aim::Armor> dets{make_det({3.0, 1.8, 0.0})};
+    auto res = tr.track(dets, ti, true);
+    if (tr.state() == "temp_lost" || tr.state() == "lost" || tr.state() == "detecting") {
+      saw_temp_lost_or_reacquired = true;
+    }
+    if (saw_temp_lost_or_reacquired && tr.state() == "tracking" && !res.empty()) {
+      const auto & x = std::visit([](const auto & t) { return t.ekf_x(); }, res.front());
+      if (std::abs(x[2] - 1.8) < 0.35) {
+        return;  // 成功退出僵尸状态并在新位置干净重捕！
+      }
+    }
+  }
+  check(false, "YPDA 拒配门持续拒收后 Tracker 必须在 max_temp_lost 内脱锁并在新位置重捕获，禁止僵尸卡死");
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -1145,6 +1221,7 @@ int main(int argc, char ** argv)
     roi_hint_negative_k3_foldback_guard(cfg);
     single_armor_brisk_reversal_and_no_false_uv_promotion(cfg);
     uv_cold_start_smooth_and_convergent(cfg);
+    tracker_ypda_gate_rejection_recovers_without_zombie_lock(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {

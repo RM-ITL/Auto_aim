@@ -1,5 +1,7 @@
 #include "extended_kalman_filter.hpp"
 
+#include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace utils
@@ -47,31 +49,66 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
 {
   Eigen::VectorXd x_prior = x;
-  Eigen::MatrixXd K = P * H.transpose() * (H * P * H.transpose() + R).inverse();
+
+  // pre-fit 新息与先验 S（与 auto_aim/full_model.cpp 保持一致，复用同一 LDLT 分解消除 S.inverse() 隐患）
+  Eigen::VectorXd innovation = z_subtract(z, h(x));
+  Eigen::MatrixXd S = H * P * H.transpose() + R;
+  const Eigen::MatrixXd S_sym = 0.5 * (S + S.transpose());
+  const Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_sym);
+  const bool s_ok =
+    S_sym.allFinite() && S_ldlt.info() == Eigen::Success &&
+    S_ldlt.isPositive() && S_ldlt.vectorD().minCoeff() > 1e-12;
+
+  Eigen::MatrixXd K;
+  double nis = std::numeric_limits<double>::quiet_NaN();
+  if (s_ok) {
+    K = S_ldlt.solve(H * P).transpose();
+    nis = innovation.transpose() * S_ldlt.solve(innovation);
+  } else {
+    const Eigen::MatrixXd S_reg =
+      S_sym + 1e-9 * Eigen::MatrixXd::Identity(S_sym.rows(), S_sym.cols());
+    const Eigen::LDLT<Eigen::MatrixXd> S_reg_ldlt(S_reg);
+    K = S_reg_ldlt.solve(H * P).transpose();
+  }
 
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
 
-  x = x_add(x, K * z_subtract(z, h(x)));
+  x = x_add(x, K * innovation);
 
-  /// 卡方检验
-  Eigen::VectorXd residual = z_subtract(z, h(x));
-  // 新增检验
-  Eigen::MatrixXd S = H * P * H.transpose() + R;
-  double nis = residual.transpose() * S.inverse() * residual;
-  double nees = (x - x_prior).transpose() * P.inverse() * (x - x_prior);
+  /// 卡方检验（pre-fit 口径 + 动态维数 95% 上分位 + 奇异 P 保护）
+  const Eigen::VectorXd dx = x - x_prior;
+  const Eigen::MatrixXd P_reg = 0.5 * (P + P.transpose()) + 1e-12 * I;
+  const Eigen::LDLT<Eigen::MatrixXd> P_ldlt(P_reg);
+  const bool p_ok =
+    P_reg.allFinite() && P_ldlt.info() == Eigen::Success &&
+    P_ldlt.isPositive() && P_ldlt.vectorD().minCoeff() > 0.0;
+  double nees = p_ok ? static_cast<double>(dx.transpose() * P_ldlt.solve(dx))
+                     : std::numeric_limits<double>::quiet_NaN();
 
-  // 卡方检验阈值（自由度=4，取置信水平95%）
-  constexpr double nis_threshold = 0.711;
-  constexpr double nees_threshold = 0.711;
+  auto chi2_95 = [](int dof) -> double {
+    if (dof == 4) return 9.488;
+    if (dof == 8) return 15.507;
+    if (dof == 9) return 16.919;
+    if (dof <= 0) return 9.488;
+    const double d = static_cast<double>(dof);
+    const double term = 1.0 - 2.0 / (9.0 * d) + 1.6448536 * std::sqrt(2.0 / (9.0 * d));
+    return d * term * term * term;
+  };
+  const double nis_threshold = chi2_95(static_cast<int>(z.size()));
+  constexpr double nees_threshold = 9.488;
 
-  if (nis > nis_threshold) nis_count_++, data["nis_fail"] = 1;
-  if (nees > nees_threshold) nees_count_++, data["nees_fail"] = 1;
+  const bool nis_failed = !(s_ok && std::isfinite(nis) && nis >= 0.0 && nis <= nis_threshold);
+  const bool nees_failed = !(p_ok && std::isfinite(nees) && nees >= 0.0 && nees <= nees_threshold);
+  if (nis_failed) nis_count_++;
+  if (nees_failed) nees_count_++;
+  data["nis_fail"] = nis_failed ? 1.0 : 0.0;
+  data["nees_fail"] = nees_failed ? 1.0 : 0.0;
   total_count_++;
   last_nis = nis;
 
-  recent_nis_failures.push_back(nis > nis_threshold ? 1 : 0);
+  recent_nis_failures.push_back(nis_failed ? 1 : 0);
 
   if (recent_nis_failures.size() > window_size) {
     recent_nis_failures.pop_front();
@@ -80,10 +117,12 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
   double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
 
-  data["residual_cx"] = residual[0];
-  data["residual_cy"] = residual[1];
-  data["residual_w"] = residual[2];
-  data["residual_h"] = residual[3];
+  if (innovation.size() >= 4) {
+    data["residual_cx"] = innovation[0];
+    data["residual_cy"] = innovation[1];
+    data["residual_w"] = innovation[2];
+    data["residual_h"] = innovation[3];
+  }
   data["nis"] = nis;
   data["nees"] = nees;
   data["recent_nis_failures"] = recent_rate;
