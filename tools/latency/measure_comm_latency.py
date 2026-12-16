@@ -116,6 +116,13 @@ class SampleBuffer:
     target_valid: List[bool] = field(default_factory=list)
     raw_armor_yaw: List[float] = field(default_factory=list)
     raw_armor_valid: List[bool] = field(default_factory=list)
+    # 诊断扩展字段（均来自 /debug，用于滤波器收敛防误导与电控/Pitch 体检）
+    cmd_yaw_vel: List[float] = field(default_factory=list)
+    cmd_yaw_acc: List[float] = field(default_factory=list)
+    fb_yaw_vel: List[float] = field(default_factory=list)
+    fb_pitch_vel: List[float] = field(default_factory=list)
+    raw_gimbal_yaw: List[float] = field(default_factory=list)
+    single_plate: List[bool] = field(default_factory=list)
     # 可选 /target 距离流，用于逐帧计算 t_fly(t) = dist_plate(t) / bullet_speed(t)
     target_t: List[float] = field(default_factory=list)
     target_dist: List[float] = field(default_factory=list)
@@ -135,6 +142,12 @@ class SampleBuffer:
         self.target_valid.append(bool(m.target_valid))
         self.raw_armor_yaw.append(float(m.raw_armor_yaw))
         self.raw_armor_valid.append(bool(m.raw_armor_valid))
+        self.cmd_yaw_vel.append(float(getattr(m, "yaw_vel", float("nan"))))
+        self.cmd_yaw_acc.append(float(getattr(m, "yaw_acc", float("nan"))))
+        self.fb_yaw_vel.append(float(getattr(m, "yaw_vel_gimbal", float("nan"))))
+        self.fb_pitch_vel.append(float(getattr(m, "pitch_vel_gimbal", float("nan"))))
+        self.raw_gimbal_yaw.append(float(getattr(m, "raw_gimbal_yaw", float("nan"))))
+        self.single_plate.append(bool(getattr(m, "single_plate", False)))
 
     def append_target(self, ts_s: float, m: Target):
         d = float(np.sqrt(m.x * m.x + m.y * m.y + m.z * m.z))
@@ -145,13 +158,17 @@ class SampleBuffer:
     def sort_by_time(self):
         if len(self.t) > 1 and any(self.t[i] > self.t[i + 1] for i in range(len(self.t) - 1)):
             idx = np.argsort(np.asarray(self.t, dtype=float), kind="mergesort")
+            n_t = len(idx)
             for attr in (
                 "t", "cmd_yaw", "fb_yaw", "cmd_pitch", "fb_pitch", "fire", "bullet_speed",
                 "tgt_yaw", "omega", "radius", "enable_control", "target_valid",
                 "raw_armor_yaw", "raw_armor_valid",
+                "cmd_yaw_vel", "cmd_yaw_acc", "fb_yaw_vel", "fb_pitch_vel",
+                "raw_gimbal_yaw", "single_plate",
             ):
                 seq = getattr(self, attr)
-                setattr(self, attr, [seq[i] for i in idx])
+                if len(seq) == n_t:
+                    setattr(self, attr, [seq[i] for i in idx])
         if len(self.target_t) > 1 and any(
             self.target_t[i] > self.target_t[i + 1] for i in range(len(self.target_t) - 1)
         ):
@@ -508,6 +525,24 @@ def _ballistic_net_lag(
     move_mask = cont_ok & (np.abs(v_deg_s) >= MIN_VEL_DEG_S)
     steady_mask = move_mask & (np.abs(a_deg_s2) <= STEADY_ACC_DEG_S2)
 
+    # 可选指令角速度与单板模式标记（用于检测滤波器速度是否收敛，防止高频手甩误导调整 delay_time）
+    cmd_yv_g = None
+    cmd_yv_ok_g = None
+    if len(buf.cmd_yaw_vel) == len(t):
+        cyv = np.asarray(buf.cmd_yaw_vel, dtype=float)
+        ok_cyv = np.isfinite(cyv) & np.isfinite(t)
+        # 仅当速度字段实际填充了非零数据时才启用（排除 test_node_aimer 等未赋值全 0.0f 的话题）
+        if ok_cyv.sum() >= 20 and np.any(np.abs(cyv[ok_cyv]) > 1e-6):
+            cmd_yv_g = np.interp(grid, t[ok_cyv], cyv[ok_cyv])
+            cmd_yv_ok_g = (
+                (grid >= t[ok_cyv][0])
+                & (grid <= t[ok_cyv][-1])
+                & (np.interp(grid, t, ok_cyv.astype(float)) > 0.9)
+            )
+    sp_g = None
+    if len(buf.single_plate) == len(t):
+        sp_g = np.interp(grid, t, np.asarray(buf.single_plate, dtype=float)) > 0.5
+
     def _eval_subset(mask):
         cnt = int(mask.sum())
         if cnt < 20:
@@ -532,6 +567,12 @@ def _ballistic_net_lag(
             "now_rms_deg": now_rms_deg,
             "now_lead_ms": now_lead_ms,
         }
+        if cmd_yv_g is not None and cmd_yv_ok_g is not None:
+            m_v = mask & cmd_yv_ok_g
+            if int(m_v.sum()) >= 20:
+                out["vel_ratio"] = float(
+                    np.median((np.sign(v_raw[m_v]) * cmd_yv_g[m_v]) / np.abs(v_raw[m_v]))
+                )
         if t_fly_g is not None:
             t_fut = grid[mask] + t_fly_g[mask]
             raw_fut = np.interp(t_fut, grid, raw_u)
@@ -552,7 +593,252 @@ def _ballistic_net_lag(
         "t_fly_med_ms": float(np.median(t_fly_g[target_cov_g]) * 1e3) if (t_fly_g is not None and target_cov_g.any()) else None,
         "all_move": _eval_subset(move_mask),
         "steady": _eval_subset(steady_mask),
+        "steady_vehicle": _eval_subset(steady_mask & (~sp_g)) if sp_g is not None else None,
+        "steady_single": _eval_subset(steady_mask & sp_g) if sp_g is not None else None,
     }
+
+
+def _boxcar_smooth(x: np.ndarray, k: int) -> np.ndarray:
+    if k <= 0 or len(x) == 0:
+        return x.copy()
+    w = 2 * k + 1
+    pad = np.pad(x, (k, k), mode="edge")
+    cs = np.concatenate(([0.0], np.cumsum(pad)))
+    return (cs[w:] - cs[:-w]) / w
+
+
+def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
+    """输出与硬件/电控/调参强相关的体检摘要，单人离线即可识别常见异常。"""
+    n = len(t)
+    out = {
+        "tau_vis_ms": None,
+        "fb_yaw_acc_p95": None,
+        "cmd_yaw_acc_p95": None,
+        "vel_dup_ratio": None,
+        "vel_dup_n": 0,
+        "pitch_static_err_deg": None,
+        "pitch_static_n": 0,
+        "pitch_p99_err_deg": None,
+        "pitch_runaway": False,
+        "pitch_dead": False,
+        "pitch_cmd_span_deg": None,
+        "pitch_fb_span_deg": None,
+    }
+    if n < 2 or not (np.isfinite(t[0]) and np.isfinite(t[-1])) or t[-1] <= t[0]:
+        return out
+
+    ctrl = np.asarray(buf.enable_control, dtype=bool)
+    fb_y_arr = np.asarray(buf.fb_yaw, dtype=float)
+    ok_fb_y = np.isfinite(fb_y_arr) & np.isfinite(t)
+
+    # 1) 视觉管线总延迟 τ_vis（脉冲安全法）：直接在 raw_armor_valid=True 的新视觉帧时刻
+    #    将 raw_gimbal_yaw(t_v) 与连续解包的 fb_yaw(t_v - tau) 对齐，兼容 50~100Hz 异步视觉脉冲
+    if (
+        len(buf.raw_gimbal_yaw) == n
+        and len(buf.raw_armor_valid) == n
+        and ok_fb_y.sum() >= 30
+    ):
+        rgy = np.asarray(buf.raw_gimbal_yaw, dtype=float)
+        rv = np.asarray(buf.raw_armor_valid, dtype=bool)
+        v_idx = np.where(rv & np.isfinite(rgy) & np.isfinite(t))[0]
+        if len(v_idx) >= 30:
+            t_fb = t[ok_fb_y]
+            fb_u_raw = _unwrap(fb_y_arr[ok_fb_y])
+            t_v = t[v_idx]
+            rgy_v = rgy[v_idx]
+            # 仅在云台明显运动的视觉帧上评估 τ_vis（滑窗 std > MOVE_STD_DEG，避免静止段拉平目标函数）
+            fb_at_v = np.interp(t_v, t_fb, fb_u_raw)
+            win_v = max(5, int(round(0.25 / max(float(np.median(np.diff(t_v))), 0.005))))
+            move_v = np.zeros(len(t_v), dtype=bool)
+            for i in range(0, len(t_v), max(1, win_v // 2)):
+                j = min(len(t_v), i + win_v)
+                if j - i >= 5 and np.rad2deg(np.std(fb_at_v[i:j])) > MOVE_STD_DEG:
+                    move_v[i:j] = True
+            if move_v.sum() >= 25:
+                step = min(dt, 0.002)
+                lags = np.arange(0.0, MAX_LAG_S + 1e-9, step)
+                best_err = float("inf")
+                best_tau = None
+                for tau in lags:
+                    ts_q = t_v - tau
+                    in_r = move_v & (ts_q >= t_fb[0]) & (ts_q <= t_fb[-1])
+                    if in_r.sum() < 25:
+                        continue
+                    fb_q = np.interp(ts_q[in_r], t_fb, fb_u_raw)
+                    e2 = float(np.mean(_wrap(rgy_v[in_r] - fb_q) ** 2))
+                    if e2 < best_err:
+                        best_err = e2
+                        best_tau = float(tau)
+                if best_tau is not None:
+                    out["tau_vis_ms"] = best_tau * 1e3
+
+    # 2) 云台 Yaw 动态角加速度能力 P95（滑窗运动掩码保留折返与起步峰值 + 屏蔽 NaN 空窗）
+    grid = np.arange(t[0], t[-1], dt)
+    ng = len(grid)
+    if ng >= 30:
+        fb_u = _interp_finite_angle(grid, t, buf.fb_yaw)
+        ctrl_g = np.interp(grid, t, ctrl.astype(float)) > 0.5
+        fb_ok_g = np.interp(grid, t, ok_fb_y.astype(float)) > 0.9
+        if fb_u is not None:
+            k_acc = max(1, int(round(0.03 / dt)))
+            fb_s = _boxcar_smooth(fb_u, k_acc)
+            v_fb = np.gradient(fb_s, dt)
+            a_fb = np.gradient(v_fb, dt)
+
+            # 与 _best_lag 一致的滑窗运动掩码（保留折返/起步 v≈0 处的真实最大角加速度）
+            win = max(5, int(round(0.25 / dt)))
+            move_g = np.zeros(ng, dtype=bool)
+            for i in range(0, ng, max(1, win // 2)):
+                j = min(ng, i + win)
+                if j - i >= 5 and np.rad2deg(np.std(fb_u[i:j])) > MOVE_STD_DEG:
+                    move_g[i:j] = True
+
+            # 对 fb_yaw 非有限段邻域 ±(k_acc+2) 腐蚀，避免线性桥接拐点产生虚假二阶差分尖峰
+            pad_a = k_acc + 2
+            fb_bad_near = np.zeros(ng, dtype=bool)
+            for bi in np.where(~fb_ok_g)[0]:
+                fb_bad_near[max(0, bi - pad_a): min(ng, bi + pad_a + 1)] = True
+
+            m_acc = ctrl_g & move_g & (~fb_bad_near)
+            m_acc[:pad_a] = False
+            m_acc[-pad_a:] = False
+            if m_acc.sum() >= 25:
+                out["fb_yaw_acc_p95"] = float(np.percentile(np.abs(a_fb[m_acc]), 95))
+                if len(buf.cmd_yaw_acc) == n:
+                    cya = np.asarray(buf.cmd_yaw_acc, dtype=float)
+                    ok_cya = np.isfinite(cya) & np.isfinite(t)
+                    if ok_cya.sum() >= 25:
+                        cya_g = np.interp(grid, t[ok_cya], cya[ok_cya])
+                        cya_ok_g = (
+                            (grid >= t[ok_cya][0])
+                            & (grid <= t[ok_cya][-1])
+                            & (np.interp(grid, t, ok_cya.astype(float)) > 0.9)
+                        )
+                        m_cya = m_acc & cya_ok_g
+                        if m_cya.sum() >= 25:
+                            out["cmd_yaw_acc_p95"] = float(np.percentile(np.abs(cya_g[m_cya]), 95))
+
+        # 3) Pitch 静态静差与持续失控/掉线体检（50ms 平滑 + 有限值掩码 + _wrap + 剔除使能切入瞬态）
+        cp_arr = np.asarray(buf.cmd_pitch, dtype=float)
+        fp_arr = np.asarray(buf.fb_pitch, dtype=float)
+        ok_cp = np.isfinite(cp_arr) & np.isfinite(t)
+        ok_fp = np.isfinite(fp_arr) & np.isfinite(t)
+        cmd_p_g = _interp_finite_angle(grid, t, buf.cmd_pitch)
+        fb_p_g = _interp_finite_angle(grid, t, buf.fb_pitch)
+        if cmd_p_g is not None and fb_p_g is not None and fb_u is not None:
+            cp_ok_g = (grid >= t[ok_cp][0]) & (grid <= t[ok_cp][-1]) & (np.interp(grid, t, ok_cp.astype(float)) > 0.9)
+            fp_ok_g = (grid >= t[ok_fp][0]) & (grid <= t[ok_fp][-1]) & (np.interp(grid, t, ok_fp.astype(float)) > 0.9)
+            k_st = max(2, int(round(0.05 / dt)))
+            dcp = np.abs(np.rad2deg(np.gradient(_boxcar_smooth(cmd_p_g, k_st), dt)))
+            dfp = np.abs(np.rad2deg(np.gradient(_boxcar_smooth(fb_p_g, k_st), dt)))
+            dfy = np.abs(np.rad2deg(np.gradient(_boxcar_smooth(fb_u, k_st), dt)))
+            st_p = ctrl_g & cp_ok_g & fp_ok_g & fb_ok_g & (dcp < 2.5) & (dfp < 2.5) & (dfy < 3.0)
+            st_p[:k_st] = False
+            st_p[-k_st:] = False
+            if st_p.sum() >= 30:
+                out["pitch_static_err_deg"] = float(
+                    np.rad2deg(np.median(_wrap(cmd_p_g[st_p] - fb_p_g[st_p])))
+                )
+                out["pitch_static_n"] = int(st_p.sum())
+
+            # 剔除 enable_control 由 False->True 切入后的 150ms 正常阶跃瞬态，防健康云台切目标误报脱跟
+            edge_pad = max(1, int(round(0.15 / dt)))
+            ctrl_steady = ctrl_g.copy()
+            edges = np.where(ctrl_g[1:] & (~ctrl_g[:-1]))[0] + 1
+            for ei in edges:
+                ctrl_steady[ei: min(ng, ei + edge_pad)] = False
+            p_eval = ctrl_steady & cp_ok_g & fp_ok_g
+            if p_eval.sum() >= 30:
+                err_p_deg = np.abs(np.rad2deg(_wrap(cmd_p_g[p_eval] - fb_p_g[p_eval])))
+                out["pitch_p99_err_deg"] = float(np.percentile(err_p_deg, 99))
+                # 要求持续超限（>=10 连续帧 > 10°）或 P98 > 10°，免疫单帧 PnP 尖峰
+                over = err_p_deg > 10.0
+                max_run = 0
+                cur_run = 0
+                for v_over in over:
+                    if v_over:
+                        cur_run += 1
+                        if cur_run > max_run:
+                            max_run = cur_run
+                    else:
+                        cur_run = 0
+                if max_run >= 10 or float(np.percentile(err_p_deg, 98)) > 10.0:
+                    out["pitch_runaway"] = True
+
+                # 稳健跨度 P99 - P1 判定 Pitch 掉线，免疫单帧毛刺
+                cp_deg = np.rad2deg(cmd_p_g[p_eval])
+                fp_deg = np.rad2deg(fb_p_g[p_eval])
+                c_span = float(np.percentile(cp_deg, 99) - np.percentile(cp_deg, 1))
+                f_span = float(np.percentile(fp_deg, 99) - np.percentile(fp_deg, 1))
+                out["pitch_cmd_span_deg"] = c_span
+                out["pitch_fb_span_deg"] = f_span
+                if c_span >= 10.0 and f_span <= 2.0:
+                    out["pitch_dead"] = True
+
+    # 4) 下位机字段误复用检测：pitch_vel_gimbal == yaw_vel_gimbal
+    if len(buf.fb_yaw_vel) == n and len(buf.fb_pitch_vel) == n:
+        yv = np.asarray(buf.fb_yaw_vel, dtype=float)
+        pv = np.asarray(buf.fb_pitch_vel, dtype=float)
+        nz = np.isfinite(yv) & np.isfinite(pv) & ((np.abs(yv) > 1e-4) | (np.abs(pv) > 1e-4))
+        out["vel_dup_n"] = int(nz.sum())
+        if out["vel_dup_n"] >= 50:
+            out["vel_dup_ratio"] = float(np.mean(yv[nz] == pv[nz]))
+
+    return out
+
+
+def _report_health(h):
+    if h is None:
+        return
+    parts = []
+    if h["tau_vis_ms"] is not None:
+        parts.append(f"视觉管线延迟 τ_vis ≈ {h['tau_vis_ms']:.1f} ms")
+    if h["fb_yaw_acc_p95"] is not None:
+        acc_s = f"云台 |a_yaw| P95 ≈ {h['fb_yaw_acc_p95']:.1f} rad/s²"
+        if h["cmd_yaw_acc_p95"] is not None:
+            acc_s += f" (原始指令 P95={h['cmd_yaw_acc_p95']:.1f})"
+        parts.append(acc_s)
+    if parts:
+        print("[HEALTH] " + " | ".join(parts))
+    else:
+        print("[HEALTH] 运动样本不足（跳过 τ_vis 与 |a_yaw| P95）")
+
+    flags = []
+    if h["vel_dup_ratio"] is not None and h["vel_dup_ratio"] >= 0.95:
+        flags.append(
+            f"[WARN] pitch_vel_gimbal 与 yaw_vel_gimbal 相等占比 {h['vel_dup_ratio'] * 100:.1f}% "
+            f"(n={h['vel_dup_n']})，下位机串口打包疑似将 yaw_vel 误写入 pitch_vel"
+        )
+    if h["pitch_dead"]:
+        flags.append(
+            f"[WARN] Pitch 轴疑似掉线/失能：指令稳健跨度 {h['pitch_cmd_span_deg']:.1f}° 但反馈仅动 "
+            f"{h['pitch_fb_span_deg']:.2f}°（P99误差 {h['pitch_p99_err_deg']:.1f}°）"
+        )
+    else:
+        if h["pitch_static_err_deg"] is not None and abs(h["pitch_static_err_deg"]) > 5.0:
+            flags.append(
+                f"[WARN] 静态段 Pitch 误差异常巨大(cmd-fb = {h['pitch_static_err_deg']:+.2f}°, n={h['pitch_static_n']})，"
+                "疑似 Pitch 电机中途掉线/失能或卡死在限位"
+            )
+        elif h["pitch_static_err_deg"] is not None and abs(h["pitch_static_err_deg"]) > 0.8:
+            flags.append(
+                f"[WARN] Pitch 静态静差(cmd-fb) = {h['pitch_static_err_deg']:+.2f}° "
+                f"(n={h['pitch_static_n']})，建议先由电控查重力前馈/积分，勿直接用 pitch_offset 硬补"
+            )
+        if h["pitch_runaway"] and h["pitch_p99_err_deg"] is not None:
+            flags.append(
+                f"[WARN] 控制段出现持续 Pitch 脱跟/甩振（P99|cmd-fb| = {h['pitch_p99_err_deg']:.1f}°），"
+                "建议排查电控 Pitch 串级 PID 稳定性及 pitch_vel/pitch_acc 前馈符号"
+            )
+    if flags:
+        for f in flags:
+            print(f"         {f}")
+    else:
+        if h["pitch_static_err_deg"] is not None:
+            extra = f"（Pitch 静态静差 {h['pitch_static_err_deg']:+.2f}°）"
+        else:
+            extra = "（缺少静态 Pitch 样本）"
+        print(f"         [OK] 未检出下位机速度字段复用或 Pitch 严重异常{extra}")
 
 
 def _report_offset(r, decision_speed: float):
@@ -588,6 +874,7 @@ def _report_ballistic(b):
         if sub is None:
             print(f"          {label}: 有效样本不足")
             continue
+        vr_str = f" | cmd_vel/v_raw={sub['vel_ratio']:.2f}" if "vel_ratio" in sub else ""
         line = (
             f"          {label} (n={sub['n']:4d}): "
             f"cmd超前={sub['cmd_lead_ms']:+5.1f}ms | "
@@ -598,12 +885,26 @@ def _report_ballistic(b):
                 f" | 枪口vs未来(t+t_fly): 中位={sub['hit_err_med_deg']:+5.2f}° "
                 f"RMS={sub['hit_rms_deg']:4.2f}° (净余量={sub['net_lead_ms']:+5.1f}ms)"
             )
-        print(line)
+        print(line + vr_str)
+
+    sv, ss = b.get("steady_vehicle"), b.get("steady_single")
+    if sv is not None and ss is not None and "net_lead_ms" in sv and "net_lead_ms" in ss:
+        print(
+            f"          模型拆解(STEADY): Vehicle11D(n={sv['n']}) 净余量={sv['net_lead_ms']:+5.1f}ms"
+            f" vs SingleArmor(n={ss['n']}) 净余量={ss['net_lead_ms']:+5.1f}ms"
+        )
 
     ref = b["steady"] or b["all_move"]
     if ref and "net_lead_ms" in ref:
         net_ms = ref["net_lead_ms"]
-        if abs(net_ms) < 8.0:
+        vr = ref.get("vel_ratio")
+        if vr is not None and np.isfinite(vr) and vr < 0.85:
+            verdict = (
+                f"[WARN] 滤波器速度未充分收敛 (cmd_vel/v_raw={vr:.2f} < 0.85，多为短周期高频往复甩臂导致 CV 滤波器相位滞后)，"
+                f"当前净余量 {net_ms:+.1f} ms 不能直接等价为 delay_time 缺口，勿据此盲目调整 delay_time；"
+                "请改用单向匀速横移(>=0.8s)或匀速小陀螺复测"
+            )
+        elif abs(net_ms) < 8.0:
             verdict = "补偿基本精准（|净余量| < 8 ms）"
         elif net_ms < 0:
             verdict = f"枪口落后未来落点 {-net_ms:.1f} ms（建议将对应 delay_time 调大 ~{-net_ms * 1e-3:.3f} s）"
@@ -667,9 +968,11 @@ def analyze(
     )
     print(f"开火占比 fire_rate = {np.mean(buf.fire) * 100:.0f}%")
     print("--------------------------------------------------------------")
+    _report_health(_health_diagnostics(buf, t, dt))
+    print("--------------------------------------------------------------")
     print("说明: 1) 先用 [YAW] comm_latency (+~2ms send_latency) 设 Planner delay_time 初值;")
-    print("      2) 再用 [NET_LAG] STEADY 枪口vs未来(t+t_fly) 净余量趋近 0ms 验收调参净收益")
-    print("         (注: raw_armor_yaw 滞后曝光 τ_vis，反馈滞后 τ_fb，净余量含约 τ_vis-τ_fb ~ 8-15ms 参考偏置)。")
+    print("      2) 验收 [NET_LAG] 须用长行程单向匀速(>=0.8s)或匀速小陀螺（保证 cmd_vel/v_raw >= 0.85）;")
+    print("      3) 若 [HEALTH] 报电控/Pitch 异常，先修硬件或电控再调算法偏移与延迟。")
     print("==============================================================")
 
 
