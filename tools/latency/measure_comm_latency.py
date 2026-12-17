@@ -607,6 +607,276 @@ def _boxcar_smooth(x: np.ndarray, k: int) -> np.ndarray:
     return (cs[w:] - cs[:-w]) / w
 
 
+def _detect_yaw_step_overshoot(
+    grid: np.ndarray,
+    cmd_y_g: np.ndarray,
+    fb_y_g: np.ndarray,
+    ctrl_g: np.ndarray,
+    cmd_ok_g: np.ndarray,
+    fb_ok_g: np.ndarray,
+    dt: float,
+):
+    """检测控制段内干净 Yaw 阶跃的欠阻尼超调与回弹（免疫开环、慢速正弦与手摇干扰）。"""
+    ng = len(grid)
+    min_seg = max(10, int(round(0.35 / dt)))
+    if ng < min_seg:
+        return None
+
+    valid_g = ctrl_g & cmd_ok_g & fb_ok_g
+    # 候选阶跃起点：1) enable_control 上升沿（含首帧）；2) 连续控制中指令 30ms 内突跳 >= 5°
+    cand = []
+    if valid_g[0]:
+        cand.append(0)
+    rising = np.where(valid_g[1:] & (~valid_g[:-1]))[0] + 1
+    cand.extend(int(i) for i in rising)
+    step3 = max(1, int(round(0.03 / dt)))
+    if ng > step3:
+        cmd_jmp = np.abs(np.rad2deg(_wrap(cmd_y_g[step3:] - cmd_y_g[:-step3])))
+        err_now = np.abs(np.rad2deg(_wrap(cmd_y_g[step3:] - fb_y_g[step3:])))
+        mid_steps = np.where(valid_g[step3:] & valid_g[:-step3] & (cmd_jmp >= 5.0) & (err_now >= 4.0))[0] + step3
+        cand.extend(int(i) for i in mid_steps)
+    cand = sorted(set(cand))
+
+    debounce = max(1, int(round(0.40 / dt)))
+    cross_win = max(5, int(round(0.45 / dt)))
+    pk_win = max(5, int(round(0.25 / dt)))
+    post_win = max(5, int(round(0.35 / dt)))
+    pre_step = max(1, int(round(0.03 / dt)))
+
+    events = []
+    last_accepted = -debounce * 2
+    for e in cand:
+        if e - last_accepted < debounce:
+            continue
+        # 要求起点前云台相对平稳（排除切入前已在高速手摇的段）
+        if e >= pre_step and fb_ok_g[e - pre_step]:
+            pre_vel = abs(float(np.rad2deg(_wrap(fb_y_g[e] - fb_y_g[e - pre_step])))) / (pre_step * dt)
+            if pre_vel > 50.0:
+                continue
+        # 找连续有效控制段末端（最多看 0.85 s）
+        max_end = min(ng, e + max(min_seg, int(round(0.85 / dt))))
+        end = e
+        while end < max_end and valid_g[end]:
+            end += 1
+        if end - e < min_seg:
+            continue
+
+        fb0 = fb_y_g[e]
+        jump0 = float(np.rad2deg(_wrap(cmd_y_g[e] - fb0)))
+        jump2 = float(np.rad2deg(_wrap(cmd_y_g[min(end - 1, e + 2)] - fb0)))
+        if abs(jump0) < 3.5 or (jump0 * jump2 <= 0.0):
+            continue
+        sgn = 1.0 if jump0 > 0.0 else -1.0
+        fb_rel = sgn * np.rad2deg(fb_y_g[e:end] - fb0)
+        cmd_rel = sgn * np.rad2deg(cmd_y_g[e:end] - fb0)
+        wlen = len(fb_rel)
+
+        # 确认闭环确实响应（至少在 0.45s 内向指令方向追出 >= 80% 阶跃幅值且 >= 3°）
+        c_end = min(wlen, cross_win)
+        if float(np.max(fb_rel[:c_end])) < max(3.0, 0.80 * min(abs(jump0), float(np.median(cmd_rel[:min(wlen, 10)])))):
+            continue
+
+        cross_idx = np.where((fb_rel[:c_end] >= cmd_rel[:c_end]) & (cmd_rel[:c_end] >= 3.0) & (fb_rel[:c_end] >= 3.0))[0]
+        if len(cross_idx) == 0:
+            # 有效响应但无超调（过阻尼/临界阻尼健康阶跃）
+            events.append({
+                "t_s": float(grid[e] - grid[0]),
+                "jump_deg": jump0,
+                "os_deg": 0.0,
+                "os_pct": 0.0,
+                "rebound_deg": 0.0,
+                "flagged": False,
+            })
+            last_accepted = e
+            continue
+
+        k_cross = int(cross_idx[0])
+        k_pk_end = min(wlen, k_cross + pk_win)
+        k_pk = k_cross + int(np.argmax(fb_rel[k_cross:k_pk_end]))
+        fb_pk = float(fb_rel[k_pk])
+        cmd_at_pk = float(cmd_rel[k_pk])
+        cmd_max_rise = float(np.max(cmd_rel[:k_pk + 1]))
+
+        # 存在明显超调时，必须确认过峰后存在回拉（排除持续朝同一方向逃逸/手摇）
+        p_end = min(wlen, k_pk + post_win)
+        os_cmd_deg = fb_pk - cmd_at_pk
+        pullback = (fb_pk - float(np.min(fb_rel[k_pk:p_end]))) if p_end > k_pk + 3 else 0.0
+        has_pullback = (p_end > k_pk + 3) and (pullback >= max(0.5, 0.30 * max(0.0, os_cmd_deg)))
+
+        # 严格超调量：反馈超过整个上升期最高指令 cmd_max_rise 的净值，免疫指令提前回撤假阳性
+        os_strict_deg = max(0.0, fb_pk - cmd_max_rise)
+        os_strict_pct = 100.0 * os_strict_deg / max(cmd_max_rise, 1e-3)
+        os_cmd_pct = 100.0 * max(0.0, os_cmd_deg) / max(max(abs(jump0), cmd_at_pk), 1e-3)
+        rebound_deg = float(np.min(fb_rel[k_pk:p_end] - cmd_rel[k_pk:p_end])) if p_end > k_pk + 3 else 0.0
+
+        strict_warn = has_pullback and (os_strict_deg >= 1.5 and os_strict_pct >= 18.0)
+        rebound_warn = has_pullback and (os_cmd_deg >= 4.0 and os_cmd_pct >= 25.0 and rebound_deg <= -1.5)
+        if strict_warn:
+            rep_deg, rep_pct = os_strict_deg, os_strict_pct
+        elif rebound_warn:
+            rep_deg, rep_pct = os_cmd_deg, os_cmd_pct
+        else:
+            rep_deg, rep_pct = os_strict_deg, os_strict_pct
+
+        events.append({
+            "t_s": float(grid[e + k_pk] - grid[0]),
+            "jump_deg": jump0,
+            "os_deg": rep_deg,
+            "os_pct": rep_pct,
+            "rebound_deg": rebound_deg,
+            "flagged": bool(strict_warn or rebound_warn),
+        })
+        last_accepted = e
+
+    if not events:
+        return None
+    flagged = [ev for ev in events if ev["flagged"]]
+    worst = max(flagged, key=lambda x: x["os_pct"]) if flagged else max(events, key=lambda x: x["os_pct"])
+    return {
+        "n_steps": len(events),
+        "n_flagged": len(flagged),
+        "max_os_deg": worst["os_deg"],
+        "max_os_pct": worst["os_pct"],
+        "worst_t_s": worst["t_s"],
+        "worst_jump_deg": worst["jump_deg"],
+        "worst_rebound_deg": worst["rebound_deg"],
+    }
+
+
+def _detect_pitch_oscillation(
+    grid: np.ndarray,
+    cmd_p_g: np.ndarray,
+    fb_p_g: np.ndarray,
+    ctrl_g: np.ndarray,
+    cp_ok_g: np.ndarray,
+    fp_ok_g: np.ndarray,
+    dt: float,
+):
+    """检测控制段内 Pitch 2.3~14 Hz 欠阻尼/自激震荡（即使未撞限位锁死也能检出，免疫慢速手摆靶）。"""
+    ng = len(grid)
+    min_seg = max(10, int(round(0.30 / dt)))
+    if ng < min_seg:
+        return None
+
+    valid_g = ctrl_g & cp_ok_g & fp_ok_g
+    # 拆分为连续控制段
+    segs = []
+    i = 0
+    while i < ng:
+        if not valid_g[i]:
+            i += 1
+            continue
+        j = i
+        while j < ng and valid_g[j]:
+            j += 1
+        if j - i >= min_seg:
+            segs.append((i, j))
+        i = j
+
+    prom_deg = 2.0        # Zig-zag 滞回门限，滤除 <2° 微小毛刺
+    min_half_s = 0.035    # 对应 <= 14.3 Hz
+    max_half_s = 0.220    # 对应 >= 2.27 Hz（免疫 ~1 Hz 正常上下摆靶）
+    k_hp = max(3, int(round(0.18 / dt)))
+
+    best = None
+    for s0, s1 in segs:
+        err = np.rad2deg(_wrap(fb_p_g[s0:s1] - cmd_p_g[s0:s1]))
+        ts = grid[s0:s1]
+        # 滞回 Zig-zag 提取交替局部极值点 [(idx, val), ...]
+        ext = []
+        mode = 0  # 0=未定, +1=寻极大值, -1=寻极小值
+        hi_i, hi_v = 0, float(err[0])
+        lo_i, lo_v = 0, float(err[0])
+        for k in range(1, len(err)):
+            v = float(err[k])
+            if mode == 0:
+                if v > hi_v:
+                    hi_i, hi_v = k, v
+                if v < lo_v:
+                    lo_i, lo_v = k, v
+                if hi_v - v >= prom_deg:
+                    ext.append((hi_i, hi_v))
+                    mode = -1
+                    lo_i, lo_v = k, v
+                elif v - lo_v >= prom_deg:
+                    ext.append((lo_i, lo_v))
+                    mode = 1
+                    hi_i, hi_v = k, v
+            elif mode == 1:
+                if v > hi_v:
+                    hi_i, hi_v = k, v
+                elif hi_v - v >= prom_deg:
+                    ext.append((hi_i, hi_v))
+                    mode = -1
+                    lo_i, lo_v = k, v
+            else:
+                if v < lo_v:
+                    lo_i, lo_v = k, v
+                elif v - lo_v >= prom_deg:
+                    ext.append((lo_i, lo_v))
+                    mode = 1
+                    hi_i, hi_v = k, v
+        # 补上尾段未闭合但已超过门限的末极值
+        if mode == 1 and ext and (hi_v - ext[-1][1] >= prom_deg):
+            ext.append((hi_i, hi_v))
+        elif mode == -1 and ext and (ext[-1][1] - lo_v >= prom_deg):
+            ext.append((lo_i, lo_v))
+
+        if len(ext) < 4:
+            continue
+
+        # 扫描连续落入 [min_half_s, max_half_s] 的交替半周期串
+        n_hc = len(ext) - 1
+        r_start = 0
+        while r_start < n_hc:
+            dt_h = float(ts[ext[r_start + 1][0]] - ts[ext[r_start][0]])
+            amp_h = abs(ext[r_start + 1][1] - ext[r_start][1])
+            if not (min_half_s <= dt_h <= max_half_s and amp_h >= prom_deg):
+                r_start += 1
+                continue
+            r_end = r_start + 1
+            while r_end < n_hc:
+                dt_n = float(ts[ext[r_end + 1][0]] - ts[ext[r_end][0]])
+                amp_n = abs(ext[r_end + 1][1] - ext[r_end][1])
+                if min_half_s <= dt_n <= max_half_s and amp_n >= prom_deg:
+                    r_end += 1
+                else:
+                    break
+            cnt_hc = r_end - r_start
+            if cnt_hc >= 3:
+                amps = [abs(ext[m + 1][1] - ext[m][1]) for m in range(r_start, r_end)]
+                dts_h = [float(ts[ext[m + 1][0]] - ts[ext[m][0]]) for m in range(r_start, r_end)]
+                med_amp = float(np.median(amps))
+                max_pp = float(np.max(amps))
+                if med_amp >= 3.0 and max_pp >= 4.5:
+                    # 排除“视觉指令本身在高频狂抖”：要求反馈高频分量明显大于指令高频分量
+                    i_lo = s0 + ext[r_start][0]
+                    i_hi = s0 + ext[r_end][0] + 1
+                    fb_win = np.rad2deg(fb_p_g[i_lo:i_hi])
+                    cmd_win = np.rad2deg(cmd_p_g[i_lo:i_hi])
+                    k_loc = min(k_hp, max(1, (len(fb_win) - 1) // 3))
+                    hp_fb = fb_win - _boxcar_smooth(fb_win, k_loc)
+                    hp_cmd = cmd_win - _boxcar_smooth(cmd_win, k_loc)
+                    std_fb = float(np.std(hp_fb))
+                    std_cmd = float(np.std(hp_cmd))
+                    if std_fb >= 1.5 and std_fb >= 1.6 * std_cmd:
+                        hz = 1.0 / (2.0 * float(np.median(dts_h)))
+                        cand_osc = {
+                            "hz": hz,
+                            "max_pp_deg": max_pp,
+                            "cycles": cnt_hc / 2.0,
+                            "t_start_s": float(grid[i_lo] - grid[0]),
+                            "t_end_s": float(grid[min(ng - 1, i_hi - 1)] - grid[0]),
+                        }
+                        if best is None or (cand_osc["max_pp_deg"], cand_osc["cycles"]) > (
+                            best["max_pp_deg"], best["cycles"]
+                        ):
+                            best = cand_osc
+            r_start = r_end
+
+    return best
+
+
 def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
     """输出与硬件/电控/调参强相关的体检摘要，单人离线即可识别常见异常。"""
     n = len(t)
@@ -623,6 +893,9 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
         "pitch_dead": False,
         "pitch_cmd_span_deg": None,
         "pitch_fb_span_deg": None,
+        "pitch_osc": None,
+        "yaw_step": None,
+        "bullet_zero_on_fire": False,
     }
     if n < 2 or not (np.isfinite(t[0]) and np.isfinite(t[-1])) or t[-1] <= t[0]:
         return out
@@ -775,6 +1048,25 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
                 if c_span >= 10.0 and f_span <= 2.0:
                     out["pitch_dead"] = True
 
+            # 3b) Pitch 2.3~14 Hz 自激/欠阻尼震荡检测（覆盖未锁死场景）
+            out["pitch_osc"] = _detect_pitch_oscillation(
+                grid, cmd_p_g, fb_p_g, ctrl_g, cp_ok_g, fp_ok_g, dt
+            )
+
+        # 3c) Yaw 干净阶跃欠阻尼超调检测
+        cy_arr = np.asarray(buf.cmd_yaw, dtype=float)
+        ok_cy = np.isfinite(cy_arr) & np.isfinite(t)
+        cmd_y_g = _interp_finite_angle(grid, t, buf.cmd_yaw)
+        if cmd_y_g is not None and fb_u is not None and ok_cy.sum() >= 20:
+            cy_ok_g = (
+                (grid >= t[ok_cy][0])
+                & (grid <= t[ok_cy][-1])
+                & (np.interp(grid, t, ok_cy.astype(float)) > 0.9)
+            )
+            out["yaw_step"] = _detect_yaw_step_overshoot(
+                grid, cmd_y_g, fb_u, ctrl_g, cy_ok_g, fb_ok_g, dt
+            )
+
     # 4) 下位机字段误复用检测：pitch_vel_gimbal == yaw_vel_gimbal
     if len(buf.fb_yaw_vel) == n and len(buf.fb_pitch_vel) == n:
         yv = np.asarray(buf.fb_yaw_vel, dtype=float)
@@ -783,6 +1075,14 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
         out["vel_dup_n"] = int(nz.sum())
         if out["vel_dup_n"] >= 50:
             out["vel_dup_ratio"] = float(np.mean(yv[nz] == pv[nz]))
+
+    # 5) 实弹开火但弹速全程为 0 检测（台架 fire=0 时不误报）
+    fire_arr = np.asarray(buf.fire, dtype=float)
+    bs_arr = np.asarray(buf.bullet_speed, dtype=float)
+    if np.sum(fire_arr > 0.5) >= 20 and len(bs_arr) == n:
+        valid_bs = np.isfinite(bs_arr) & (bs_arr >= 8.0) & (bs_arr <= 35.0)
+        if not np.any(valid_bs):
+            out["bullet_zero_on_fire"] = True
 
     return out
 
@@ -830,6 +1130,26 @@ def _report_health(h):
                 f"[WARN] 控制段出现持续 Pitch 脱跟/甩振（P99|cmd-fb| = {h['pitch_p99_err_deg']:.1f}°），"
                 "建议排查电控 Pitch 串级 PID 稳定性及 pitch_vel/pitch_acc 前馈符号"
             )
+        osc = h.get("pitch_osc")
+        if osc is not None:
+            flags.append(
+                f"[WARN] Pitch 轴检出约 {osc['hz']:.1f} Hz 自激/欠阻尼震荡"
+                f"（最大峰峰值 {osc['max_pp_deg']:.1f}°，持续 {osc['cycles']:.1f} 周期，"
+                f"t≈{osc['t_start_s']:.1f}~{osc['t_end_s']:.1f}s），"
+                "请在 PlotJuggler 放大该时段查看 /debug/pitch vs pitch_gimbal 并交电控调阻尼"
+            )
+    yst = h.get("yaw_step")
+    if yst is not None and yst["n_flagged"] > 0:
+        reb_s = f"，回弹 {yst['worst_rebound_deg']:+.1f}°" if yst["worst_rebound_deg"] <= -1.0 else ""
+        flags.append(
+            f"[WARN] Yaw 轴阶跃欠阻尼超调（{yst['n_flagged']}/{yst['n_steps']} 次干净阶跃超标，"
+            f"最大超调 +{yst['max_os_deg']:.1f}° / +{yst['max_os_pct']:.0f}%{reb_s}，"
+            f"发生在 t≈{yst['worst_t_s']:.1f}s），建议电控查 Yaw PID 阻尼并核对 PlotJuggler"
+        )
+    if h.get("bullet_zero_on_fire"):
+        flags.append(
+            "[WARN] 存在持续开火指令但 bullet_speed 全程无效/为 0，请核查裁判系统弹速转发"
+        )
     if flags:
         for f in flags:
             print(f"         {f}")
@@ -838,7 +1158,7 @@ def _report_health(h):
             extra = f"（Pitch 静态静差 {h['pitch_static_err_deg']:+.2f}°）"
         else:
             extra = "（缺少静态 Pitch 样本）"
-        print(f"         [OK] 未检出下位机速度字段复用或 Pitch 严重异常{extra}")
+        print(f"         [OK] 未检出下位机速度字段复用、Yaw 阶跃超调或 Pitch 震荡/严重异常{extra}")
 
 
 def _report_offset(r, decision_speed: float):
