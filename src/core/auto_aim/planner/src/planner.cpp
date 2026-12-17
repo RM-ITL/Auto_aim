@@ -854,8 +854,14 @@ void Planner::select_plate(const predict::Target & target)
   const bool cold_starting =
     (target.update_count() > 0 && target.update_count() <= 3) ||
     (target.update_count() == 0 && !spinning);
+  // 真实在线跟踪期间（update_count > 0），若从未观测到多板证据（同帧 >=2 槽位或真实换板），
+  // 禁止按未验证的假想邻板位姿硬切槽位（消除遮挡重捕 25–167 ms 真空期被单板平移误判小陀螺甩向假想 1/3 号板）；
+  // update_count == 0 的合成旋转单元测试夹具不受影响。
+  const bool unverified_single_plate =
+    target.update_count() > 0 && !target.multi_plate_observed();
   const bool force_observed =
-    target.single_plate_mode || model_changed || target.transitioning() || cold_starting;
+    target.single_plate_mode || model_changed || target.transitioning() ||
+    cold_starting || unverified_single_plate;
   const SpinAimMode prev_mode = spin_aim_mode_;
   const int prev_pre_aim_id = pre_aim_plate_id_;
   bool degraded = false;

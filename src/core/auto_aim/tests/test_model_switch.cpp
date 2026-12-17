@@ -1202,6 +1202,141 @@ void tracker_ypda_gate_rejection_recovers_without_zombie_lock(const app_config::
   check(false, "YPDA 拒配门持续拒收后 Tracker 必须在 max_temp_lost 内脱锁并在新位置重捕获，禁止僵尸卡死");
 }
 
+void single_plate_cold_start_no_phantom_switch_and_pitch_guard(const app_config::AppConfig & cfg)
+{
+  // 复现 2026-12-17 实车 1643 录包问题：
+  // 1) 单块装甲板从遮挡后横向拉出（4~20 帧，25~167ms），Vehicle11D 未见过任何第二块板时，
+  //    即使产生瞬态假 omega，Planner 也必须锁定实测板 0，严禁切向假想 1/3 号邻板（±10°~24° 甩飞）；
+  //    同时冷启动前几帧轻微 Z 噪声不得经 P_vz 拉出 >1.2° 的 Pitch 瞬态尖刺；
+  // 2) 一旦真出现双板同帧观测，multi_plate_observed() 立即置真并恢复正常多板规划；
+  // 3) 未标定几何且近静止的单板在 SingleArmor 下遇到单帧 65° PnP yaw 跳变时，不得经 adjacent_match 误升回 Vehicle11D。
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto proj_armor = [&](const Eigen::Vector3d & pos, double yaw) {
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = pos;
+    const auto ypd = utils::xyz2ypd(pos);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = utils::limit_rad(yaw);
+    p.detected_corners = solver.getYawOptimizer()->reproject_armor_out(pos, yaw, p.type, p.id);
+    return p;
+  };
+
+  auto p_cfg = planner_config();
+  p_cfg.low_speed_delay_time = 0.048;
+  p_cfg.high_speed_delay_time = 0.048;
+
+  // (1) 单板横向平移 + 毫米级 Z 抖动，连续 18 帧（跨过原 update_count<=3 但低于 single_plate_threshold=20）
+  {
+    const auto t0 = Clock::now();
+    const double dt = 0.01;
+    auto p0 = proj_armor({2.10, -1.35, -0.03}, -0.65);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.single_plate_threshold = 20;
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+
+    plan::Planner planner(p_cfg);
+    planner.set_compensate_compute_time(false);
+    double min_pitch = 1e9, max_pitch = -1e9, max_abs_vz = 0.0;
+    for (int k = 1; k <= 18; ++k) {
+      const double elapsed = k * dt;
+      const auto tk = t0 + std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(elapsed));
+      // 横向快拉 + 轻微朝向偏转 + 4mm Z 抖动
+      const double x = 2.10 - 0.8 * elapsed;
+      const double y = -1.35 - 0.9 * elapsed;
+      const double z = -0.03 + ((k % 2 == 0) ? -0.004 : 0.002);
+      const double yaw = -0.65 + 1.8 * elapsed;
+      auto pk = proj_armor({x, y, z}, yaw);
+      pk.timestamp = elapsed;
+      tgt.predict(tk);
+      tgt.update({pk});
+      check(!tgt.multi_plate_observed(), "single translating plate must NOT set multi_plate_observed");
+      const auto pl = planner.plan(std::optional<plan::TargetVariant>(tgt), 22.0, tk);
+      check(pl.control && pl.aim_plate_index == 0,
+            "unverified single plate frame " + std::to_string(k) +
+              " must stay locked on plate 0 (got " + std::to_string(pl.aim_plate_index) + ")");
+      min_pitch = std::min(min_pitch, static_cast<double>(pl.pitch));
+      max_pitch = std::max(max_pitch, static_cast<double>(pl.pitch));
+      max_abs_vz = std::max(max_abs_vz, std::abs(tgt.ekf_x()[5]));
+    }
+    const double pitch_pp_deg = (max_pitch - min_pitch) * 180.0 / CV_PI;
+    check(pitch_pp_deg < 0.8 && max_abs_vz < 0.35,
+          "cold-start pitch pp and vz on 4mm Z jitter must stay bounded (pp=" +
+            std::to_string(pitch_pp_deg) + " deg, max|vz|=" + std::to_string(max_abs_vz) + ")");
+
+    // (2) 紧接着出现真实双板同帧观测（选择朝向相机一侧的邻板槽位）：必须立即激活 multi_plate_observed()
+    const double t_dual = 0.19;
+    const auto tk_dual = t0 + std::chrono::milliseconds(190);
+    tgt.predict(tk_dual);
+    const auto pred_plates = tgt.armor_xyza_list();
+    // 选出朝向原点相机的相邻槽位（slot 1 或 slot 3，外法向 (-cos a, -sin a) 点乘 (-p_x, -p_y)/|p| > 0）
+    int vis_side = 1;
+    double best_side_cos = -1.0;
+    for (int s : {1, 3}) {
+      const auto & sp = pred_plates[s];
+      const double c = (sp[0] * std::cos(sp[3]) + sp[1] * std::sin(sp[3])) / sp.head<2>().norm();
+      if (c > best_side_cos) { best_side_cos = c; vis_side = s; }
+    }
+    auto d0 = proj_armor(pred_plates[0].head<3>(), pred_plates[0][3]);
+    auto d1 = proj_armor(pred_plates[vis_side].head<3>(), pred_plates[vis_side][3]);
+    d0.timestamp = d1.timestamp = t_dual;
+    tgt.update({d0, d1});
+    check(tgt.multi_plate_observed(), "dual-plate frame must immediately unlock multi_plate_observed");
+  }
+
+  // (3) 未标定几何的近静止单板在 SingleArmor 下遇 65° PnP yaw 瞬跳，不得经 adjacent_match 误升回 Vehicle11D
+  {
+    Fixture f;
+    for (int i = 0; i < 66; ++i) f.step({pose(0.0)}, 0.01);
+    check(f.target.active_model() == Model::SingleArmor, "adjacent_match guard: enters SingleArmor");
+    // 构造位置贴近假想 1 号板（距离 ~0.05m < switch_max_xy_jump=0.15）但本体角速度接近 0 的单帧 PnP yaw 跳变
+    const auto synth_plates = f.target.armor_xyza_list();
+    solver::Armor_pose glitch = pose(CV_PI / 2.0);
+    glitch.world_position = synth_plates[1].head<3>();
+    const auto ypd = utils::xyz2ypd(glitch.world_position);
+    glitch.world_spherical = {ypd[0], ypd[1], ypd[2]};
+    glitch.world_orientation.yaw = synth_plates[1][3];
+    for (int i = 0; i < 15; ++i) f.step({glitch}, 0.01);
+    check(f.target.active_model() == Model::SingleArmor,
+          "uncalibrated stationary single plate must NOT false-promote via adjacent_match");
+  }
+
+  // (4) UV 门控拒收帧（超 NIS / 极端离群观测）严禁推进 last_id / update_count_ 或误置 multi_plate_observed_
+  {
+    const auto t0 = Clock::now();
+    auto p0 = proj_armor({2.2, 0.0, 0.0}, 0.0);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    const auto t1 = t0 + std::chrono::milliseconds(10);
+    auto p1 = proj_armor({2.2, 0.0, 0.0}, 0.0);
+    p1.timestamp = 0.01;
+    tgt.predict(t1);
+    tgt.update({p1});
+    const int uc_before = tgt.update_count();
+    const int lid_before = tgt.last_id;
+    // 喂入严重偏离的野点（UV 重投影误差巨大必被 NIS 拒收），但可能最接近某侧槽位
+    const auto t2 = t0 + std::chrono::milliseconds(20);
+    auto bad = proj_armor({2.2, 0.9, 0.0}, CV_PI / 2.0);
+    bad.timestamp = 0.02;
+    tgt.predict(t2);
+    tgt.update({bad});
+    check(tgt.diag().valid_slot_count == 0, "rejected UV outlier must report valid_slot_count == 0");
+    check(tgt.last_id == lid_before && tgt.update_count() == uc_before && !tgt.multi_plate_observed(),
+          "rejected UV outlier must NOT mutate last_id, update_count, or multi_plate_observed");
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -1222,6 +1357,7 @@ int main(int argc, char ** argv)
     single_armor_brisk_reversal_and_no_false_uv_promotion(cfg);
     uv_cold_start_smooth_and_convergent(cfg);
     tracker_ypda_gate_rejection_recovers_without_zombie_lock(cfg);
+    single_plate_cold_start_no_phantom_switch_and_pitch_guard(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {

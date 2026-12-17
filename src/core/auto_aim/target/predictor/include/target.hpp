@@ -162,6 +162,8 @@ public:
   bool diverged() const;
   bool convergened();
   int update_count() const { return update_count_; }
+  // 是否曾真实观测到多槽位证据（同帧 >=2 块不同槽位板，或 Vehicle11D 下发生真实换板/校验后升级）
+  bool multi_plate_observed() const { return multi_plate_observed_; }
   // Stable identity and observation time survive prediction on Planner copies.
   std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
   std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
@@ -182,6 +184,7 @@ private:
   int no_switch_count_ = 0;  // 连续无板切换帧计数
 
   bool is_switch_ = false, is_converged_ = false;
+  bool multi_plate_observed_ = false;
 
   motion_model::ExtendedKalmanFilter vehicle_ekf_;
   std::chrono::steady_clock::time_point t_;

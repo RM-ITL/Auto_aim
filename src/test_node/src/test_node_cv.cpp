@@ -116,7 +116,13 @@ int PipelineApp::run()
     DebugPacket debug_packet;
     timestamp_sec = utils::delta_time(timestamp, start_time_);
 
-    cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_BGR2RGB);
+    if (camera_ && camera_->camera_type() == "mindvision" && img.channels() == 3) {
+      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_RGB2BGR);
+    } else if (img.channels() == 1) {
+      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_GRAY2BGR);
+    } else {
+      debug_packet.rgb_image = img;
+    }
 
     orientation = (imu_source_ == ImuSource::DmImu)
                   ? dm_imu_->imu_at(timestamp)

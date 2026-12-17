@@ -180,11 +180,8 @@ void VideoApp::draw(
   cv::Mat & bgr, const std::vector<armor_auto_aim::Visualization> & reprojected, int frame_index,
   double fps_est, const std::string & state, const plan::Plan & plan, bool has_target)
 {
-  // detector 的可视化按 RGB 口径画框，这里统一在 RGB 上绘制再转回 BGR 显示。
-  cv::Mat canvas;
-  cv::cvtColor(bgr, canvas, cv::COLOR_BGR2RGB);
-  detector_->visualize_results(canvas, reprojected, center_point_, frame_index);
-  cv::cvtColor(canvas, bgr, cv::COLOR_RGB2BGR);
+  // 统一真实 BGR 口径直接绘制，消除无意义的 BGR<->RGB 往返转换。
+  detector_->visualize_results(bgr, reprojected, center_point_, frame_index);
 
   const auto deg = [](float rad) { return rad * 180.0F / static_cast<float>(CV_PI); };
   utils::draw_text(
@@ -252,10 +249,8 @@ int VideoApp::run()
     solver_->updateIMU(Eigen::Quaterniond::Identity(), t_sec);
     publish_orientation_identity();
 
-    // 检测器输入与实车一致：BGR -> RGB。
-    cv::Mat rgb;
-    cv::cvtColor(frame, rgb, cv::COLOR_BGR2RGB);
-    auto armors = detector_->detect(rgb);
+    // 检测器统一消费真实 BGR（与 HikCamera/sim_node/OpenVINO PPP 一致）。
+    auto armors = detector_->detect(frame);
 
     det_count_window += static_cast<int>(armors.size());
 

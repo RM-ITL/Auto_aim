@@ -143,8 +143,9 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
        0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  1;
 
   // Piecewise White Noise Model
-  double v1 = 100;  // 加速度方差
-  double v2 = 400;  // 角加速度方差
+  double v1 = 100;   // 水平 X/Y 加速度方差
+  double v_z = 25;   // 垂直 Z 加速度方差（抑制冷启动/单目 Z 噪声拉飞 vz 导致 Pitch 瞬态尖刺）
+  double v2 = 400;   // 角加速度方差
   
   auto a = dt * dt * dt * dt / 4;
   auto b = dt * dt * dt / 2;
@@ -152,17 +153,17 @@ void Target::predict(double dt, const Eigen::Vector3d & self_vel)
   
   // 预测过程噪声协方差的方差
   Eigen::MatrixXd Q(11, 11);
-  Q << a * v1, b * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0,
-       b * v1, c * v1,      0,      0,      0,      0,      0,      0, 0, 0, 0,
-            0,      0, a * v1, b * v1,      0,      0,      0,      0, 0, 0, 0,
-            0,      0, b * v1, c * v1,      0,      0,      0,      0, 0, 0, 0,
-            0,      0,      0,      0, a * v1, b * v1,      0,      0, 0, 0, 0,
-            0,      0,      0,      0, b * v1, c * v1,      0,      0, 0, 0, 0,
-            0,      0,      0,      0,      0,      0, a * v2, b * v2, 0, 0, 0,
-            0,      0,      0,      0,      0,      0, b * v2, c * v2, 0, 0, 0,
-            0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0,
-            0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0,
-            0,      0,      0,      0,      0,      0,      0,      0, 0, 0, 0;
+  Q << a * v1, b * v1,      0,      0,       0,       0,      0,      0, 0, 0, 0,
+       b * v1, c * v1,      0,      0,       0,       0,      0,      0, 0, 0, 0,
+            0,      0, a * v1, b * v1,       0,       0,      0,      0, 0, 0, 0,
+            0,      0, b * v1, c * v1,       0,       0,      0,      0, 0, 0, 0,
+            0,      0,      0,      0, a * v_z, b * v_z,      0,      0, 0, 0, 0,
+            0,      0,      0,      0, b * v_z, c * v_z,      0,      0, 0, 0, 0,
+            0,      0,      0,      0,       0,       0, a * v2, b * v2, 0, 0, 0,
+            0,      0,      0,      0,       0,       0, b * v2, c * v2, 0, 0, 0,
+            0,      0,      0,      0,       0,       0,      0,      0, 0, 0, 0,
+            0,      0,      0,      0,       0,       0,      0,      0, 0, 0, 0,
+            0,      0,      0,      0,       0,       0,      0,      0, 0, 0, 0;
   
   // h高低差的过程噪声，允许缓慢的纠正。按 dt 缩放：原每帧固定 0.001，120fps 下等价于 0.12 m²/s。
   Q(10, 10) = q_h * std::abs(dt);  // Planner 会传负 dt 反向预测，方差增量取绝对值
@@ -285,7 +286,7 @@ void Target::set_uv_context(
     const double r_cap = std::max(0.05, geom_var_threshold * 1.25);
     const double h_cap = std::max(0.02, max_var_h * 2.0);
     const double caps[11] = {
-      0.02, 9.0, 0.02, 9.0, 0.02, 9.0,
+      0.02, 9.0, 0.02, 9.0, 0.02, 1.0,
       0.06, 25.0,
       r_cap, r_cap, h_cap};
     for (int idx = 0; idx < 11; ++idx) {
@@ -314,6 +315,7 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
 {
   observation_dt_ = std::max(0.0, utils::delta_time(t_, observed_at_));
   observed_at_ = t_;
+  is_switch_ = false;
   armor_obs_valid_ = false;
   adjacent_match_ = false;
   frame_slots_.clear();
@@ -392,8 +394,9 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
       primary_id = unique_assocs.front().slot;
     }
 
-    update_frame_bookkeeping(primary_id);
     const bool single_plate_frame = (unique_assocs.size() == 1);
+    std::vector<UvAssoc> accepted_assocs;
+    accepted_assocs.reserve(unique_assocs.size());
     for (const auto & a : unique_assocs) {
       const int updates_before = vehicle_ekf_.update_count();
       if (armor_poses[a.idx].detected_corners.size() >= 4) {
@@ -401,8 +404,25 @@ int Target::update_vehicle(const std::vector<solver::Armor_pose> & armor_poses)
       } else {
         update_ypda(armor_poses[a.idx], a.slot);
       }
-      if (vehicle_ekf_.update_count() > updates_before) frame_slots_.push_back(a.slot);
+      if (vehicle_ekf_.update_count() > updates_before) {
+        frame_slots_.push_back(a.slot);
+        accepted_assocs.push_back(a);
+      }
     }
+    // 全拒帧严禁推进 last_id / is_switch_ / update_count_ 或污染单板影子模型，
+    // 防止 temp_lost 拒收帧把 last_id 轮转到虚构槽位并误置 multi_plate_observed_。
+    if (accepted_assocs.empty()) return -1;
+
+    const UvAssoc * accepted_primary = &accepted_assocs.front();
+    for (const auto & a : accepted_assocs) {
+      if (a.slot == last_id) {
+        accepted_primary = &a;
+        break;
+      }
+    }
+    primary_id = accepted_primary->slot;
+    primary_idx = static_cast<int>(accepted_primary->idx);
+    update_frame_bookkeeping(primary_id);
     feed_armor_model(armor_poses[primary_idx], primary_id);
     return primary_idx;
   }
@@ -638,6 +658,12 @@ void Target::mark_slots_seen(const std::vector<int> & slots)
   single_obs_frames_ = single ? single_obs_frames_ + 1 : 0;
   single_obs_time_ = single ? single_obs_time_ + observation_dt_ : 0.0;
   frame_both_classes_ = armor_num_ == 4 ? main_seen && side_seen : distinct.size() >= 2;
+  if (
+    distinct.size() >= 2 ||
+    (!distinct.empty() && is_switch_ && active_model_ == TrackingModelType::Vehicle11D))
+  {
+    multi_plate_observed_ = true;
+  }
   const bool both = active_model_ == TrackingModelType::SingleArmor && frame_both_classes_;
   both_seen_frames_ = both ? both_seen_frames_ + 1 : 0;
   both_seen_time_ = both ? both_seen_time_ + observation_dt_ : 0.0;
@@ -767,13 +793,15 @@ double Target::update_uv(const solver::Armor_pose & armor_pose, int id, bool sin
     }
   }
   const double angle_factor = 1.0 / std::sqrt(std::clamp(cos_inc, 0.35, 1.0));
-  // 冷启动前 3 次观测更新（update_frame_bookkeeping 在 update_uv 前先递增，故对应 update_count_ = 1, 2, 3，
-  // 与 Target::convergened() 的 update_count_ > 3 门槛严格对齐）线性放宽 UV 观测标准差（2.5x -> 2.0x -> 1.5x -> 1.0x）：
-  // 抑制近距 UV 紧 R 与初始线性化误差叠加在首 2 帧把单帧噪声放大成 1/dt 级速度/角速度爆冲，同时保持 50–80 ms 内收敛（BL-14）。
+  // 冷启动前 3 次有效观测更新（update_frame_bookkeeping 在 update_uv 通过门控后才递增，
+  // 故首 3 次有效更新对应 next_update = update_count_ + 1 ∈ {1, 2, 3}）线性放宽 UV 观测标准差
+  // （2.5x -> 2.0x -> 1.5x -> 1.0x）：抑制近距 UV 紧 R 与初始线性化误差叠加在首 2 帧把单帧噪声放大成
+  // 1/dt 级速度/角速度爆冲，同时保持 50–80 ms 内收敛且不被拒收帧白耗冷启动预算（BL-14）。
   constexpr int kUvColdStartUpdates = 3;
+  const int next_update = update_count_ + 1;
   const double cold_start_factor =
-    (update_count_ > 0 && update_count_ <= kUvColdStartUpdates)
-      ? (1.0 + 0.5 * static_cast<double>(kUvColdStartUpdates + 1 - update_count_))
+    (next_update <= kUvColdStartUpdates)
+      ? (1.0 + 0.5 * static_cast<double>(kUvColdStartUpdates + 1 - next_update))
       : 1.0;
   const double eff_std = uv_pixel_std_ * scale_factor * angle_factor * cold_start_factor;
 
@@ -1419,6 +1447,12 @@ void Target::switch_active_model(TrackingModelType next_model, const std::string
   }
 
   active_model_ = next_model;
+  if (
+    next_model == TrackingModelType::Vehicle11D &&
+    (reason == "both_seen" || reason == "adjacent_match" || reason == "high_omega"))
+  {
+    multi_plate_observed_ = true;
+  }
   recovering_vehicle_ = false;
   recovery_good_frames_ = 0;
   recovery_good_time_ = 0.0;
@@ -1544,7 +1578,10 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
     (armor_num_ == 4) ? (nominal_valid_[0] && nominal_valid_[1] && nominal_valid_[2])
                       : nominal_valid_[0];
   if (frame_both_classes_) evidence = "both_seen";
-  else if (adjacent_match_) evidence = "adjacent_match";
+  else if (
+    adjacent_match_ &&
+    (has_calibrated_geom || std::abs(armor_model_.yaw_rate()) > model_switch_high_omega))
+    evidence = "adjacent_match";
   else if (
     has_calibrated_geom && armor_obs_valid_ &&
     std::abs(armor_model_.yaw_rate()) > model_switch_high_omega)

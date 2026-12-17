@@ -456,7 +456,13 @@ int UsbGuideApp::run()
     }
 
     DebugPacket debug_packet;
-    cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_BGR2RGB);
+    if (camera_ && camera_->camera_type() == "mindvision" && img.channels() == 3) {
+      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_RGB2BGR);
+    } else if (img.channels() == 1) {
+      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_GRAY2BGR);
+    } else {
+      debug_packet.rgb_image = img;
+    }
 
     auto orientation_opt = gimbal_->q_for_image(timestamp);
     if (!orientation_opt) {

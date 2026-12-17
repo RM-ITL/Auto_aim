@@ -210,10 +210,10 @@ Aimer:
 
 #####-----shooter参数-----#####
 Shooter:
-  first_tolerance: 0.1 # 近距离射击容差，degree
-  second_tolerance: 0.1 # 远距离射击容差，degree
+  first_tolerance: 1.8 # 近距离射击容差上限，degree（与自适应物理弦宽取 std::min）
+  second_tolerance: 1.4 # 远距离射击容差上限，degree
   judge_distance: 2 #距离判断阈值
-  auto_fire: false # 是否由自瞄控制射击
+  auto_fire: false # 是否由自瞄控制射击（台架保持 false，实弹验收再改 true）
 
 # planner调参：
 

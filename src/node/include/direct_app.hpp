@@ -38,7 +38,7 @@ namespace Application
 
 struct DirectDebugPacket
 {
-  cv::Mat rgb_image;
+  cv::Mat bgr_image;
   std::vector<armor_auto_aim::Visualization> reprojected_armors;
   std::string tracker_state;
   std::string model_label{"-"};

@@ -67,6 +67,7 @@ private:
   std::string image_topic_{"/image_raw"};
   std::string imu_topic_{"/imu/quaternion"};
   bool use_dynamic_roi_{true};
+  bool legacy_rgb_bag_{false};
   double replay_bullet_speed_{23.0};
 
   // EKF 重投影动态 ROI 缓存（与实车 sentry_node / DirectAutoAimApp 同源）

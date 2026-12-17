@@ -210,23 +210,23 @@ void HikCamera::capture_loop()
       }
 
       cv::Mat raw_image(frame_info.nHeight, frame_info.nWidth, CV_8UC1, raw_buffer_.get());
-      cv::Mat rgb_image = convert_bayer(raw_image, frame_info.enPixelType);
-      if (rgb_image.size() == target_size_) {
+      cv::Mat bgr_image = convert_bayer(raw_image, frame_info.enPixelType);
+      if (bgr_image.size() == target_size_) {
         // 尺寸已一致：跳过 cv::resize 并直接移动独立矩阵，零拷贝、零纵横比畸变
-        queue_.push({std::move(rgb_image), timestamp});
+        queue_.push({std::move(bgr_image), timestamp});
       } else if (hardware_roi_) {
         // hardware_roi=true 时严禁静默软件缩放：帧尺寸与目标不符说明 ROI 异常，中止本次采集触发重配
         utils::logger()->error(
           "[HikCamera] hardware_roi=true 但收到异常帧尺寸 {}x{} != target={}x{}，拒绝软件缩放并中止采集",
-          rgb_image.cols, rgb_image.rows, target_size_.width, target_size_.height);
+          bgr_image.cols, bgr_image.rows, target_size_.width, target_size_.height);
         timer.set_success(false);
         capturing_ = false;
         break;
       } else {
-        if (!aspect_distortion_warned_ && rgb_image.cols > 0 && rgb_image.rows > 0 &&
+        if (!aspect_distortion_warned_ && bgr_image.cols > 0 && bgr_image.rows > 0 &&
             target_size_.width > 0 && target_size_.height > 0) {
-          const double sx = static_cast<double>(target_size_.width) / rgb_image.cols;
-          const double sy = static_cast<double>(target_size_.height) / rgb_image.rows;
+          const double sx = static_cast<double>(target_size_.width) / bgr_image.cols;
+          const double sy = static_cast<double>(target_size_.height) / bgr_image.rows;
           const double max_s = std::max(sx, sy);
           if (max_s > 0.0 && std::abs(sx - sy) / max_s > 0.01) {
             aspect_distortion_warned_ = true;
@@ -234,11 +234,11 @@ void HikCamera::capture_loop()
               "[HikCamera] 检测到非等比软件拉伸: sensor={}x{} -> target={}x{} "
               "(sx={:.4f}, sy={:.4f})，会破坏内参 fx≈fy 与装甲板几何！请将 target 改为原生尺寸"
               "或开启 camera.parameters.hardware_roi: true 并重新标定",
-              rgb_image.cols, rgb_image.rows, target_size_.width, target_size_.height, sx, sy);
+              bgr_image.cols, bgr_image.rows, target_size_.width, target_size_.height, sx, sy);
           }
         }
         cv::Mat resized;
-        cv::resize(rgb_image, resized, target_size_, 0, 0, cv::INTER_LINEAR);
+        cv::resize(bgr_image, resized, target_size_, 0, 0, cv::INTER_LINEAR);
         queue_.push({std::move(resized), timestamp});
       }
       HikFrameAudit::FrameSample sample;
@@ -613,11 +613,13 @@ HikCamera::ParamApplyStatus HikCamera::set_camera_parameters(std::string & error
 cv::Mat HikCamera::convert_bayer(const cv::Mat & raw, unsigned int type)
 {
   cv::Mat bgr;
+  // OpenCV 的 COLOR_Bayer*2BGR 按 2x2 阵列第 2 行第 2-3 像素命名，与 GenICam/MVS 命名互为对角翻转：
+  // GenICam BayerRG8 (RG/GB) 必须用 cv::COLOR_BayerBG2BGR 才输出真实 BGR (ch0=B, ch1=G, ch2=R)。
   static const std::unordered_map<unsigned int, int> bayer_map = {
-    {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGR2BGR},
-    {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerRG2BGR},
-    {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGB2BGR},
-    {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerBG2BGR}};
+    {PixelType_Gvsp_BayerGR8, cv::COLOR_BayerGB2BGR},
+    {PixelType_Gvsp_BayerRG8, cv::COLOR_BayerBG2BGR},
+    {PixelType_Gvsp_BayerGB8, cv::COLOR_BayerGR2BGR},
+    {PixelType_Gvsp_BayerBG8, cv::COLOR_BayerRG2BGR}};
 
   auto it = bayer_map.find(type);
   if (it != bayer_map.end()) {

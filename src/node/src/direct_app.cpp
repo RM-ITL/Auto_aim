@@ -214,12 +214,13 @@ int DirectAutoAimApp::run()
     solver_->updateIMU(orientation, timestamp_sec);
 
     DirectDebugPacket debug_packet;
-    if (is_mindvision) {
-      debug_packet.rgb_image = img;
+    // 统一全链路为真实 BGR8（HikCamera 拜耳解码已直出 BGR，仅 MindVision/灰度图做一次转换）
+    if (is_mindvision && img.channels() == 3) {
+      cv::cvtColor(img, debug_packet.bgr_image, cv::COLOR_RGB2BGR);
     } else if (img.channels() == 1) {
-      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_GRAY2RGB);
+      cv::cvtColor(img, debug_packet.bgr_image, cv::COLOR_GRAY2BGR);
     } else {
-      cv::cvtColor(img, debug_packet.rgb_image, cv::COLOR_BGR2RGB);
+      debug_packet.bgr_image = img;
     }
 
     constexpr int kMaxTempLostRoiFrames = 3;
@@ -232,7 +233,7 @@ int DirectAutoAimApp::run()
       const double roi_dt = utils::delta_time(timestamp, latest_roi_target_time);
       roi_hint = tracker::predict_roi_center_hint(
         *latest_roi_target, roi_dt, *solver_,
-        debug_packet.rgb_image.cols, debug_packet.rgb_image.rows);
+        debug_packet.bgr_image.cols, debug_packet.bgr_image.rows);
       if (
         !roi_hint.has_value() && pre_track_state == "detecting" &&
         std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
@@ -241,7 +242,7 @@ int DirectAutoAimApp::run()
     }
 
     auto armors = detector_->detect(
-      debug_packet.rgb_image, roi_hint, nullptr, tracker_->enemy_color());
+      debug_packet.bgr_image, roi_hint, nullptr, tracker_->enemy_color());
     std::list<armor_auto_aim::Armor> armor_list(armors.begin(), armors.end());
     auto targets = tracker_->track(armor_list, timestamp);
 
@@ -258,13 +259,8 @@ int DirectAutoAimApp::run()
     }
 
     if (ring_bag_ && ring_bag_->enabled()) {
-      cv::Mat raw_bgr;
-      if (is_mindvision && img.channels() == 3) {
-        cv::cvtColor(img, raw_bgr, cv::COLOR_RGB2BGR);
-      } else {
-        raw_bgr = img;
-      }
-      ring_bag_->push_frame(raw_bgr, timestamp, orientation, post_track_state != "lost");
+      ring_bag_->push_frame(
+        debug_packet.bgr_image, timestamp, orientation, post_track_state != "lost");
     }
 
     if (
@@ -436,7 +432,7 @@ void DirectAutoAimApp::visualization_loop()
   while (!quit_.load() && !g_direct_stop_requested.load()) {
     DirectDebugPacket packet;
     visualization_queue_.pop(packet);
-    if (!packet.valid || packet.rgb_image.empty()) {
+    if (!packet.valid || packet.bgr_image.empty()) {
       break;
     }
     const bool want_stream = debug_stream_ && debug_stream_->has_image_subscribers();
@@ -454,9 +450,8 @@ void DirectAutoAimApp::visualization_loop()
         last_fps_tick = now;
       }
 
-      // 单次 RGB->BGR 转换兼作独立画布拷贝，统一本地窗口与 JPEG 编码的 BGR 通道序（零红蓝反色）
-      cv::Mat canvas;
-      cv::cvtColor(packet.rgb_image, canvas, cv::COLOR_RGB2BGR);
+      // 独立拷贝真实 BGR 画布，统一本地 imshow 与 web_monitor JPEG 编码色道（零红蓝反色）
+      cv::Mat canvas = packet.bgr_image.clone();
       const int frame_index = visualization_frame_counter_.fetch_add(1) + 1;
       const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
       detector_->visualize_results(canvas, packet.reprojected_armors, dynamic_center, frame_index);

@@ -48,7 +48,7 @@ using Visualization = armor_auto_aim::Visualization;
 
 struct DebugPacket
 {
-  cv::Mat rgb_image;
+  cv::Mat bgr_image;
   std::vector<Visualization> reprojected_armors;
   std::string tracker_state;
   std::string model_label{"-"};

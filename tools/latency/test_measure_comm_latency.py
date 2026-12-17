@@ -127,6 +127,24 @@ class TestHealthDiagnostics(unittest.TestCase):
         buf_live = _make_buf(t, zeros, zeros, zeros, zeros, fire=np.ones_like(t), bs=zeros)
         self.assertTrue(mcl._health_diagnostics(buf_live, t, dt)["bullet_zero_on_fire"])
 
+    def test_algorithm_transient_pulse_not_flagged_as_yaw_overshoot(self):
+        """复现 1643 录包 t=101.45s 场景：算法发 70ms 假板方波脉冲时，不得误报为电控 Yaw 阶跃超调。"""
+        dt = 0.01
+        t = np.arange(0.0, 4.0, dt)
+        ctrl = t >= 0.5
+        step_rad = math.radians(-15.0)
+        cmd_y = np.where(ctrl, step_rad, 0.0)
+        # 在 t=0.60~0.67s 叠加 +12° 假想邻板瞬态脉冲（然后 10ms 内砸回原位）
+        glitch = (t >= 0.60) & (t < 0.67)
+        cmd_y[glitch] = math.radians(-3.0)
+        # 健康临界阻尼云台（zeta=0.85, delay=50ms），根本没超调
+        fb_y = np.where(ctrl, _second_order_step(t - 0.5, step_rad, wn=20.0, zeta=0.85, delay_s=0.05), 0.0)
+        cmd_p = np.zeros_like(t)
+        fb_p = np.zeros_like(t)
+        buf = _make_buf(t, cmd_y, fb_y, cmd_p, fb_p, ctrl=ctrl)
+        h = mcl._health_diagnostics(buf, t, dt)
+        self.assertTrue(h["yaw_step"] is None or h["yaw_step"]["n_flagged"] == 0)
+
 
 if __name__ == "__main__":
     unittest.main()

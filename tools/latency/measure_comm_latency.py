@@ -697,6 +697,17 @@ def _detect_yaw_step_overshoot(
         cmd_at_pk = float(cmd_rel[k_pk])
         cmd_max_rise = float(np.max(cmd_rel[:k_pk + 1]))
 
+        # 过滤“算法瞬态假脉冲/切板跳变”：干净阶跃要求起点 40ms 后到过峰后 150ms 内，
+        # 指令自身不得出现 >=4°/步 的反向/切板断崖跳变，且在到达反馈峰值前指令不得已回撤 >45%
+        k_hold0 = min(wlen - 1, max(1, int(round(0.04 / dt))))
+        k_hold1 = min(wlen, k_pk + max(3, int(round(0.15 / dt))))
+        if k_hold1 - k_hold0 >= 2:
+            cmd_step_jumps = np.abs(np.diff(cmd_rel[k_hold0:k_hold1]))
+            if float(np.max(cmd_step_jumps)) >= 4.0:
+                continue
+        if cmd_max_rise > 1e-3 and cmd_at_pk < 0.55 * cmd_max_rise:
+            continue
+
         # 存在明显超调时，必须确认过峰后存在回拉（排除持续朝同一方向逃逸/手摇）
         p_end = min(wlen, k_pk + post_win)
         os_cmd_deg = fb_pk - cmd_at_pk
@@ -707,10 +718,26 @@ def _detect_yaw_step_overshoot(
         os_strict_deg = max(0.0, fb_pk - cmd_max_rise)
         os_strict_pct = 100.0 * os_strict_deg / max(cmd_max_rise, 1e-3)
         os_cmd_pct = 100.0 * max(0.0, os_cmd_deg) / max(max(abs(jump0), cmd_at_pk), 1e-3)
-        rebound_deg = float(np.min(fb_rel[k_pk:p_end] - cmd_rel[k_pk:p_end])) if p_end > k_pk + 3 else 0.0
+        # 回弹量只在过峰后指令自身未再突跳的区间评估
+        if p_end > k_pk + 3:
+            cmd_post = cmd_rel[k_pk:p_end]
+            post_jumps = np.where(np.abs(np.diff(cmd_post)) >= 4.0)[0]
+            p_clean_end = (k_pk + int(post_jumps[0]) + 1) if len(post_jumps) > 0 else p_end
+            rebound_deg = (
+                float(np.min(fb_rel[k_pk:p_clean_end] - cmd_rel[k_pk:p_clean_end]))
+                if p_clean_end > k_pk + 3
+                else 0.0
+            )
+        else:
+            rebound_deg = 0.0
 
+        cmd_retreat_ok = (cmd_max_rise - cmd_at_pk) <= max(2.5, 0.25 * cmd_max_rise)
         strict_warn = has_pullback and (os_strict_deg >= 1.5 and os_strict_pct >= 18.0)
-        rebound_warn = has_pullback and (os_cmd_deg >= 4.0 and os_cmd_pct >= 25.0 and rebound_deg <= -1.5)
+        rebound_warn = (
+            has_pullback
+            and cmd_retreat_ok
+            and (os_cmd_deg >= 4.0 and os_cmd_pct >= 25.0 and rebound_deg <= -1.5)
+        )
         if strict_warn:
             rep_deg, rep_pct = os_strict_deg, os_strict_pct
         elif rebound_warn:

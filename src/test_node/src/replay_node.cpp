@@ -48,6 +48,9 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
   image_topic_ = ros_node_->declare_parameter<std::string>("image_topic", image_topic_);
   imu_topic_ = ros_node_->declare_parameter<std::string>("imu_topic", imu_topic_);
   use_dynamic_roi_ = ros_node_->declare_parameter<bool>("use_dynamic_roi", true);
+  // 兼容历史录包开关：2026-12-17 修正 HikCamera Bayer 映射前录制的包在 bgr8 话题里实际存的是 RGB，
+  // 回放此类旧包时传 -p legacy_rgb_bag:=true 自动翻回真实 BGR；新录包默认 false 零拷贝直通 BGR。
+  legacy_rgb_bag_ = ros_node_->declare_parameter<bool>("legacy_rgb_bag", false);
   replay_bullet_speed_ = ros_node_->declare_parameter<double>("bullet_speed", 23.0);
   if (!std::isfinite(replay_bullet_speed_) || replay_bullet_speed_ <= 0.0) {
     replay_bullet_speed_ = 23.0;
@@ -102,8 +105,9 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
     utils::logger()->info("[Replay] 未检测到 DISPLAY，自动无头模式运行");
   }
 
-  utils::logger()->info("[Replay] 全链路模块初始化完成 (dynamic_roi={}, bullet_speed={:.1f}m/s)",
-                        use_dynamic_roi_, replay_bullet_speed_);
+  utils::logger()->info(
+    "[Replay] 全链路模块初始化完成 (dynamic_roi={}, legacy_rgb_bag={}, bullet_speed={:.1f}m/s)",
+    use_dynamic_roi_, legacy_rgb_bag_, replay_bullet_speed_);
   utils::logger()->info("[Replay] 图像话题: {}", image_topic_);
   utils::logger()->info("[Replay] 四元数话题: {}", imu_topic_);
   utils::logger()->info("[Replay] 检测+解算+Tracker+Planner+Shooter 全链路离线回放，输出 /debug 与 [NIS-STAT]");
@@ -167,8 +171,12 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
   // 回显姿态，便于 rqt/plotjuggler 对齐观察。
   orientation_pub_->publish(*msg);
 
-  cv::Mat rgb;
-  cv::cvtColor(last_bgr_, rgb, cv::COLOR_BGR2RGB);
+  cv::Mat input_bgr;
+  if (legacy_rgb_bag_ && last_bgr_.channels() == 3) {
+    cv::cvtColor(last_bgr_, input_bgr, cv::COLOR_RGB2BGR);
+  } else {
+    input_bgr = last_bgr_;
+  }
 
   solver_->updateIMU(orientation, last_ts_sec_);
 
@@ -187,7 +195,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
        (pre_track_state == "temp_lost" && roi_temp_lost_frames_ <= kMaxTempLostRoiFrames))) {
       const double roi_dt = utils::delta_time(track_t, latest_roi_target_time_);
       roi_hint = tracker::predict_roi_center_hint(
-        *latest_roi_target_, roi_dt, *solver_, rgb.cols, rgb.rows);
+        *latest_roi_target_, roi_dt, *solver_, input_bgr.cols, input_bgr.rows);
       if (
         !roi_hint.has_value() && pre_track_state == "detecting" &&
         std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
@@ -196,7 +204,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     }
   }
 
-  const auto armors = detector_->detect(rgb, roi_hint, nullptr, tracker_->enemy_color());
+  const auto armors = detector_->detect(input_bgr, roi_hint, nullptr, tracker_->enemy_color());
 
   std::vector<Visualization> reprojected;
   reprojected.reserve(armors.size());
@@ -220,7 +228,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
 
   if (window_created_) {
     try {
-      cv::Mat canvas = rgb.clone();
+      cv::Mat canvas = input_bgr.clone();
       const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
       detector_->visualize_results(canvas, reprojected, dynamic_center, ++frame_index_);
       cv::imshow(visualization_window_name_, canvas);

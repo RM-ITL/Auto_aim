@@ -193,11 +193,8 @@ void BaseHitNode::visualize(
   const std::vector<Detector::GreenLight> & detections)
 {
   try {
-    cv::Mat canvas;
-    // 转换为 RGB 用于显示
-    cv::cvtColor(img, canvas, cv::COLOR_BGR2RGB);
-
-    // 绘制检测结果
+    cv::Mat canvas = img.clone();
+    // 绘制检测结果（HikCamera 已直出真实 BGR）
     detector_->visualize(canvas, detections);
 
     cv::imshow(window_name_, canvas);
