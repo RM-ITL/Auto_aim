@@ -531,16 +531,15 @@ void Serial::SerialImpl::reconfigurePort()
 void Serial::SerialImpl::close()
 {
   if (is_open_ == true) {
+    is_open_ = false;
     if (fd_ != -1) {
-      int ret;
-      ret = ::close(fd_);
-      if (ret == 0) {
-        fd_ = -1;
-      } else {
+      const int fd_to_close = fd_;
+      fd_ = -1;
+      const int ret = ::close(fd_to_close);
+      if (ret != 0) {
         THROW(IOException, errno);
       }
     }
-    is_open_ = false;
   }
 }
 

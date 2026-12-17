@@ -16,11 +16,13 @@ namespace
 {
 bool mpc_workspace_finite(const TinySolver * solver)
 {
-  if (!solver || !solver->work) return false;
+  if (!solver || !solver->work || !solver->solution) return false;
   const auto * w = solver->work;
+  const auto * s = solver->solution;
   return w->x.allFinite() && w->u.allFinite() &&
          w->vnew.allFinite() && w->znew.allFinite() &&
-         w->g.allFinite() && w->y.allFinite();
+         w->g.allFinite() && w->y.allFinite() &&
+         s->x.allFinite() && s->u.allFinite();
 }
 
 void reset_mpc_workspace(TinySolver * solver)
@@ -52,8 +54,40 @@ void reset_mpc_workspace(TinySolver * solver)
   w->gl.setZero();
   w->yl.setZero();
   w->iter = 0;
+  w->status = 0;
+  if (solver->solution) {
+    solver->solution->x.setZero();
+    solver->solution->u.setZero();
+    solver->solution->iter = 0;
+    solver->solution->solved = 0;
+  }
 }
+
+void destroy_tiny_solver(TinySolver *& solver)
+{
+  if (!solver) return;
+  delete solver->solution;
+  delete solver->cache;
+  delete solver->settings;
+  delete solver->work;
+  delete solver;
+  solver = nullptr;
+}
+
+struct DebugXyzaGuard
+{
+  Eigen::Vector4d & ref;
+  Eigen::Vector4d saved;
+  explicit DebugXyzaGuard(Eigen::Vector4d & target_ref) : ref(target_ref), saved(target_ref) {}
+  ~DebugXyzaGuard() { ref = saved; }
+};
 }  // namespace
+
+Planner::~Planner()
+{
+  destroy_tiny_solver(yaw_solver_);
+  destroy_tiny_solver(pitch_solver_);
+}
 
 Planner::Planner(const app_config::PlannerConfig & config)
 {
@@ -75,6 +109,7 @@ Planner::Planner(const app_config::PlannerConfig & config)
   plate_switch_hold_time_ = config.plate_switch_hold_time;
   max_fire_aim_jump_ = config.max_fire_aim_jump;
   max_yaw_acc_ = config.max_yaw_acc;
+  max_pitch_acc_ = config.max_pitch_acc;
   utils::logger()->info("[Planner] plate selection margin={:.3f}m hold={:.3f}s fire_jump={:.3f}rad",
     plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_);
 
@@ -113,7 +148,54 @@ double Planner::filter_bullet_speed(double raw_speed)
   return filtered_bullet_speed_;
 }
 
-void Planner::fill_check_angles(Plan & plan, double yaw0, double lead_time) const
+bool Planner::solve_axis_mpc(
+  TinySolver * solver,
+  const Eigen::Ref<const Eigen::Matrix<double, 2, HORIZON>> & xref,
+  double max_acc,
+  Eigen::Matrix<double, 2, HORIZON> & x_proj,
+  Eigen::Matrix<double, 1, HORIZON - 1> & u_proj)
+{
+  if (!solver || !solver->work || !solver->solution || !xref.allFinite() ||
+      !std::isfinite(max_acc) || max_acc <= 0.0) {
+    return false;
+  }
+
+  auto * w = solver->work;
+  // 每帧从当前参考轨迹洁净初始化松弛/对偶变量：消除跨 yaw0 坐标系与 Target/Outpost 共用 solver 带来的热启动污染，
+  // 同时让平滑无约束场景在 1 轮 ADMM 内精确早停。
+  w->Xref = xref;
+  w->v = xref;
+  w->vnew = xref;
+  w->g.setZero();
+  w->z.setZero();
+  w->znew.setZero();
+  w->y.setZero();
+
+  Eigen::VectorXd x0(2);
+  x0 << xref(0, 0), xref(1, 0);
+  tiny_set_x0(solver, x0);
+
+  tiny_solve(solver);
+  if (!mpc_workspace_finite(solver)) {
+    return false;
+  }
+
+  // 消费投影解 solution->u 并做严格离散运动学前向展开：
+  // 无论 ADMM 是否提前收敛，均 100% 保证 |acc| <= max_acc 且 (pos, vel, acc) 严格自洽。
+  u_proj = solver->solution->u.cwiseMax(-max_acc).cwiseMin(max_acc);
+  x_proj.col(0) = xref.col(0);
+  for (int k = 0; k < HORIZON - 1; ++k) {
+    x_proj(0, k + 1) = x_proj(0, k) + DT * x_proj(1, k);
+    x_proj(1, k + 1) = x_proj(1, k) + DT * u_proj(0, k);
+  }
+  return x_proj.allFinite() && u_proj.allFinite();
+}
+
+void Planner::fill_check_angles(
+  Plan & plan,
+  const Eigen::Matrix<double, 2, HORIZON> & yaw_proj,
+  const Eigen::Matrix<double, 2, HORIZON> & pitch_proj,
+  double yaw0, double lead_time) const
 {
   if (!std::isfinite(lead_time) || std::abs(lead_time) < 1e-6) {
     plan.check_yaw = plan.yaw;
@@ -125,12 +207,11 @@ void Planner::fill_check_angles(Plan & plan, double yaw0, double lead_time) cons
     const int i0 = static_cast<int>(std::floor(idx_f));
     const int i1 = std::min(HORIZON - 1, i0 + 1);
     const double frac = idx_f - static_cast<double>(i0);
-    const double yaw_i0 = yaw_solver_->work->x(0, i0);
-    const double yaw_step = utils::limit_rad(yaw_solver_->work->x(0, i1) - yaw_i0);
+    const double yaw_i0 = yaw_proj(0, i0);
+    const double yaw_step = utils::limit_rad(yaw_proj(0, i1) - yaw_i0);
     const double rel_yaw = yaw_i0 + frac * yaw_step;
     const double pitch =
-      pitch_solver_->work->x(0, i0) +
-      frac * (pitch_solver_->work->x(0, i1) - pitch_solver_->work->x(0, i0));
+      pitch_proj(0, i0) + frac * (pitch_proj(0, i1) - pitch_proj(0, i0));
     plan.check_yaw = static_cast<float>(utils::limit_rad(rel_yaw + yaw0));
     plan.check_pitch = static_cast<float>(pitch);
   } else {
@@ -206,7 +287,8 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     // 必须在 get_trajectory(target, ...) 推进 target 时间状态之前，基于 t_arrival 评估出膛/命中时刻可见性：
     // - 超临界 CenterDegraded 模式：云台稳停中心前缘，直接检验实际撞击时刻 (t_arrival + safe_shoot_delay)
     //   是否存在允许的正面装甲板正扫过中心弹道射线 (armor_on_ray)，同时把过线板的真实距离/入射余弦透传给 checkfire；
-    // - 常规/锯齿波追板模式：检验被选板在 t_arrival + safe_shoot_delay 时仍处于有效正向可见面。
+    // - 窗外预瞄 PreAimBoundary 模式：云台停靠来板边界点等待来板入窗，期间禁火不浪费热量；
+    // - 常规/锯齿波追板模式：无条件检验被选板在 t_arrival + safe_shoot_delay 时处于有效正向可见面（含 shoot_delay=0）。
     if (spin_aim_mode_ == SpinAimMode::CenterDegraded) {
       predict::Target impact_target = target;
       if (safe_shoot_delay > 1e-4) {
@@ -222,23 +304,32 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
         aim_plate_dist = ray_dist;
         aim_plate_cos_inc = ray_cos;
       }
-    } else if (safe_shoot_delay > 1e-4) {
-      predict::Target exit_target = target;
-      exit_target.predict(safe_shoot_delay, safe_self_vel);
-      const auto exit_plates = exit_target.armor_xyza_list();
+    } else if (spin_aim_mode_ == SpinAimMode::PreAimBoundary) {
+      exit_plate_visible = false;
+    } else {
       const bool spinning_multi =
         !target.single_plate_mode && std::isfinite(target.ekf_x()[7]) &&
         std::abs(target.ekf_x()[7]) >= 1.0;
       const double min_exit_cos = spinning_multi ? 0.50 : 0.35;
-      if (
-        plan_aim_id >= 0 && plan_aim_id < static_cast<int>(exit_plates.size()) &&
-        exit_plates[plan_aim_id].allFinite()) {
-        exit_plate_visible = plate_cos_incidence(exit_plates[plan_aim_id]) >= min_exit_cos;
+      if (safe_shoot_delay > 1e-4) {
+        predict::Target exit_target = target;
+        exit_target.predict(safe_shoot_delay, safe_self_vel);
+        const auto exit_plates = exit_target.armor_xyza_list();
+        if (
+          plan_aim_id >= 0 && plan_aim_id < static_cast<int>(exit_plates.size()) &&
+          exit_plates[plan_aim_id].allFinite()) {
+          exit_plate_visible = plate_cos_incidence(exit_plates[plan_aim_id]) >= min_exit_cos;
+        } else {
+          exit_plate_visible = false;
+        }
       } else {
-        exit_plate_visible = false;
+        exit_plate_visible = std::isfinite(aim_plate_cos_inc) && aim_plate_cos_inc >= min_exit_cos;
       }
     }
-    traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
+    {
+      DebugXyzaGuard guard(debug_xyza);
+      traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
+    }
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     reset_selection();
@@ -251,32 +342,26 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     return {false};
   }
 
-  // 3. Solve yaw
-  Eigen::VectorXd x0(2);
-  x0 << traj(0, 0), traj(1, 0);
-  tiny_set_x0(yaw_solver_, x0);
-
-  yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
-  tiny_solve(yaw_solver_);
-
-  // 4. Solve pitch
-  x0 << traj(2, 0), traj(3, 0);
-  tiny_set_x0(pitch_solver_, x0);
-
-  pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
-  tiny_solve(pitch_solver_);
-
-  auto shoot_offset_ = 2;
-  const int delay_offset = std::clamp(
-    static_cast<int>(std::llround(safe_shoot_delay / DT)),
-    0, HORIZON - HALF_HORIZON - 1);
-  if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
+  // 3. Solve yaw & pitch with projected solution + kinematically consistent rollout
+  Eigen::Matrix<double, 2, HORIZON> yaw_proj;
+  Eigen::Matrix<double, 1, HORIZON - 1> yaw_u_proj;
+  Eigen::Matrix<double, 2, HORIZON> pitch_proj;
+  Eigen::Matrix<double, 1, HORIZON - 1> pitch_u_proj;
+  if (
+    !solve_axis_mpc(yaw_solver_, traj.block<2, HORIZON>(0, 0), max_yaw_acc_, yaw_proj, yaw_u_proj) ||
+    !solve_axis_mpc(
+      pitch_solver_, traj.block<2, HORIZON>(2, 0), max_pitch_acc_, pitch_proj, pitch_u_proj)) {
     utils::logger()->warn("[Planner] TinyMPC output non-finite on Target, resetting workspace & fail-closed");
     reset_mpc_workspace(yaw_solver_);
     reset_mpc_workspace(pitch_solver_);
     reset_selection();
     return {false};
   }
+
+  auto shoot_offset_ = 2;
+  const int delay_offset = std::clamp(
+    static_cast<int>(std::llround(safe_shoot_delay / DT)),
+    0, HORIZON - HALF_HORIZON - 1);
 
   Plan plan;
   plan.control = true;
@@ -287,35 +372,38 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   plan.target_yaw = utils::limit_rad(traj(0, HALF_HORIZON) + yaw0);
   plan.target_pitch = traj(2, HALF_HORIZON);
 
-  plan.yaw = utils::limit_rad(yaw_solver_->work->x(0, HALF_HORIZON) + yaw0);
-  plan.yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
-  plan.yaw_acc = yaw_solver_->work->u(0, HALF_HORIZON);
+  plan.yaw = utils::limit_rad(yaw_proj(0, HALF_HORIZON) + yaw0);
+  plan.yaw_vel = yaw_proj(1, HALF_HORIZON);
+  plan.yaw_acc = yaw_u_proj(0, HALF_HORIZON);
 
-  plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
-  plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
-  plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
-  fill_check_angles(plan, yaw0, active_lead_time_);
+  plan.pitch = pitch_proj(0, HALF_HORIZON);
+  plan.pitch_vel = pitch_proj(1, HALF_HORIZON);
+  plan.pitch_acc = pitch_u_proj(0, HALF_HORIZON);
+  fill_check_angles(plan, yaw_proj, pitch_proj, yaw0, active_lead_time_);
 
   const bool near_on_traj =
     std::hypot(
-      traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
+      traj(0, HALF_HORIZON + shoot_offset_) - yaw_proj(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
-        pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+        pitch_proj(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
   // 双时刻判火：当 safe_shoot_delay > 0 时，额外校验未来出膛时刻 (t_now + safe_shoot_delay) 的轨迹贴合度，
   // 以及被选板在出膛并飞行到达时仍处于有效正向可见面（防止现在对准但拨弹延迟后已转入侧刃切板脱靶）。
   bool exit_on_traj = true;
   if (safe_shoot_delay > 1e-4) {
     exit_on_traj =
       std::hypot(
-        traj(0, HALF_HORIZON + delay_offset) - yaw_solver_->work->x(0, HALF_HORIZON + delay_offset),
+        traj(0, HALF_HORIZON + delay_offset) - yaw_proj(0, HALF_HORIZON + delay_offset),
         traj(2, HALF_HORIZON + delay_offset) -
-          pitch_solver_->work->x(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
+          pitch_proj(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
   }
   plan.fire = near_on_traj && exit_on_traj && exit_plate_visible;
   const bool command_jump = command_valid_ &&
     (std::abs(utils::limit_rad(plan.yaw - last_command_yaw_)) > max_fire_aim_jump_ ||
      std::abs(plan.pitch - last_command_pitch_) > max_fire_aim_jump_);
-  const bool settling = utils::delta_time(target.observed_at(), selected_since_) < selection_settling_time_;
+  // 使用 max(observed_at, predicted_at) 计时：TEMP_LOST 外推切板后允许 settling 正常流逝，
+  // 不因 observed_at 冻结而永久锁死禁火；正常帧中 predicted_at == observed_at 等价不变。
+  const auto eval_stamp = std::max(target.observed_at(), target.predicted_at());
+  const bool settling = utils::delta_time(eval_stamp, selected_since_) < selection_settling_time_;
   plan.fire = plan.fire && !target.transitioning() && !settling && !command_jump;
   last_command_yaw_ = plan.yaw;
   last_command_pitch_ = plan.pitch;
@@ -353,7 +441,10 @@ void Planner::setup_yaw_solver(const app_config::PlannerConfig & config)
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_yaw.data());
   Eigen::Matrix<double, 1, 1> R(R_yaw.data());
-  tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  // rho=50 匹配 Q~O(1e6..1e7), R=1, DT=0.01 的 Hessian 量级 (B^T P B ~ O(20))；
+  // max_iter=50 在平滑场景 1 轮早停，在阶跃/锯齿波下使投影解与动力学展开误差 < 1e-3 rad。
+  constexpr double kTinyMpcRho = 50.0;
+  tiny_setup(&yaw_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), kTinyMpcRho, 2, 1, HORIZON, 0);
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
@@ -361,7 +452,9 @@ void Planner::setup_yaw_solver(const app_config::PlannerConfig & config)
   Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_yaw_acc);
   tiny_set_bound_constraints(yaw_solver_, x_min, x_max, u_min, u_max);
 
-  yaw_solver_->settings->max_iter = 10;
+  yaw_solver_->settings->max_iter = 40;
+  yaw_solver_->settings->abs_pri_tol = 1e-2;
+  yaw_solver_->settings->abs_dua_tol = 5e-2;
 }
 
 void Planner::setup_pitch_solver(const app_config::PlannerConfig & config)
@@ -385,7 +478,8 @@ void Planner::setup_pitch_solver(const app_config::PlannerConfig & config)
   Eigen::VectorXd f{{0, 0}};
   Eigen::Matrix<double, 2, 1> Q(Q_pitch.data());
   Eigen::Matrix<double, 1, 1> R(R_pitch.data());
-  tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), 1.0, 2, 1, HORIZON, 0);
+  constexpr double kTinyMpcRho = 50.0;
+  tiny_setup(&pitch_solver_, A, B, f, Q.asDiagonal(), R.asDiagonal(), kTinyMpcRho, 2, 1, HORIZON, 0);
 
   Eigen::MatrixXd x_min = Eigen::MatrixXd::Constant(2, HORIZON, -1e17);
   Eigen::MatrixXd x_max = Eigen::MatrixXd::Constant(2, HORIZON, 1e17);
@@ -393,7 +487,9 @@ void Planner::setup_pitch_solver(const app_config::PlannerConfig & config)
   Eigen::MatrixXd u_max = Eigen::MatrixXd::Constant(1, HORIZON - 1, max_pitch_acc);
   tiny_set_bound_constraints(pitch_solver_, x_min, x_max, u_min, u_max);
 
-  pitch_solver_->settings->max_iter = 10;
+  pitch_solver_->settings->max_iter = 40;
+  pitch_solver_->settings->abs_pri_tol = 1e-2;
+  pitch_solver_->settings->abs_dua_tol = 5e-2;
 }
 
 void Planner::reset_selection()
@@ -404,6 +500,10 @@ void Planner::reset_selection()
   spin_aim_mode_ = SpinAimMode::NormalPlate;
   center_degraded_hyst_ = false;
   center_locked_pair_ = -1;
+  pre_aim_plate_id_ = -1;
+  pre_aim_half_window_ = 0.0;
+  reset_mpc_workspace(yaw_solver_);
+  reset_mpc_workspace(pitch_solver_);
 }
 
 double Planner::plate_cos_incidence(const Eigen::Vector4d & p) const
@@ -464,8 +564,10 @@ double Planner::compute_spin_half_window(const predict::Target & target, bool & 
     return kMaxTrackHalfWindow;
   }
 
-  // 相邻装甲板角步距的一半（4 板 45°、3 板/2 板 60°）
-  const double phi_half = (plates.size() == 4) ? (M_PI / 4.0) : (M_PI / 3.0);
+  // 相邻装甲板角步距的一半（4 板 45°、3 板 60°、2 板平衡步兵 90°）
+  const double phi_half = (plates.size() == 4)
+                            ? (M_PI / 4.0)
+                            : ((plates.size() == 2) ? (M_PI / 2.0) : (M_PI / 3.0));
   const double L_sq =
     distance * distance + radius * radius - 2.0 * distance * radius * std::cos(phi_half);
   const double L = std::sqrt(std::max(L_sq, 1e-9));
@@ -476,8 +578,7 @@ double Planner::compute_spin_half_window(const predict::Target & target, bool & 
   }
 
   // 全步距锯齿波 Bang-bang 临界角速度：
-  // 令 stable_window = stroke - 2 * (stroke * omega / (2 * phi_half)) * sqrt(stroke / a) = 0
-  // 解得 omega_crit = phi_half * sqrt(max_yaw_acc_ / stroke)。
+  // omega_crit = phi_half * sqrt(max_yaw_acc_ / stroke)。
   const double omega_crit = phi_half * std::sqrt(max_yaw_acc_ / stroke);
   const double omega_ratio = (omega_crit > 1e-6) ? (abs_omega / omega_crit) : 0.0;
 
@@ -488,15 +589,73 @@ double Planner::compute_spin_half_window(const predict::Target & target, bool & 
     out_degraded = (abs_omega >= 2.0) && (omega_ratio >= kEnterDegradedRatio);
   }
 
-  const double cycle_time = (2.0 * phi_half) / abs_omega;
-  const double v_track = stroke / cycle_time;
-  const double stable_window = std::max(0.0, stroke - 2.0 * v_track * std::sqrt(stroke / max_yaw_acc_));
-  if (stable_window <= 0.0) return 0.0;
-  const double phi = 0.5 * stable_window;
-  const double sin_sum = (distance / radius) * std::sin(phi);
-  const double half_window =
-    (sin_sum >= 1.0) ? phi_half : std::clamp(std::asin(sin_sum) - phi, 0.0, phi_half);
-  return std::min(kMaxTrackHalfWindow, half_window);
+  // 动态追踪半窗与 CenterDegraded 共享同一物理尺度 [kNarrowStartRatio, kEnterDegradedRatio]：
+  // - 低中速 (omega_ratio <= 0.85) 保持全步距追踪弧幅（上限 55°）；
+  // - 中高速 (0.85 < omega_ratio < 1.68) 随转速平滑收窄至不低于 18° 的可追踪半窗，
+  //   在板间空档期切入 PreAimBoundary 提前停靠来板边界，且绝不在 [1.0, 1.68) 产生 half_window=0 禁火死区；
+  // - 超过 1.68 * omega_crit 后由 CenterDegraded + armor_on_ray 无缝接管。
+  constexpr double kNarrowStartRatio = 0.85;
+  constexpr double kMinDynamicHalfWindow = 18.0 * M_PI / 180.0;
+  const double base_half = std::min(kMaxTrackHalfWindow, phi_half);
+  const double u = std::clamp(
+    (omega_ratio - kNarrowStartRatio) / (kEnterDegradedRatio - kNarrowStartRatio), 0.0, 1.0);
+  return std::max(kMinDynamicHalfWindow, base_half * (1.0 - 0.55 * u));
+}
+
+int Planner::pick_incoming_plate(
+  const predict::Target & target, double center_yaw, double boundary_delta, double omega) const
+{
+  const auto plates = target.armor_xyza_list();
+  if (plates.empty()) return -1;
+  int best_id = 0;
+  double best_wait = 1e10;
+  for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
+    if (!plates[i].allFinite()) continue;
+    const double delta = utils::limit_rad(plates[i][3] - center_yaw);
+    // 沿旋转方向从当前相位 delta 推进到 boundary_delta 所需的正向角距 [0, 2π)
+    double advance = (omega >= 0.0) ? (boundary_delta - delta) : (delta - boundary_delta);
+    while (advance < 0.0) advance += 2.0 * M_PI;
+    while (advance >= 2.0 * M_PI) advance -= 2.0 * M_PI;
+    if (advance < best_wait) {
+      best_wait = advance;
+      best_id = i;
+    }
+  }
+  return best_id;
+}
+
+Eigen::Vector4d Planner::compute_pre_aim_boundary_xyza(
+  const predict::Target & target, int incoming_plate_id, double half_window) const
+{
+  const auto & x = target.ekf_x();
+  const auto plates = target.armor_xyza_list();
+  if (x.size() < 11 || !x.allFinite() || plates.empty()) {
+    throw std::runtime_error("Invalid target state for pre-aim boundary!");
+  }
+  const double cx = x[0];
+  const double cy = x[2];
+  const double center_dist = std::hypot(cx, cy);
+  if (!std::isfinite(center_dist) || center_dist <= 1e-3) {
+    throw std::runtime_error("Degenerate center distance for pre-aim boundary!");
+  }
+
+  // 在锁存的 incoming_plate_id 上取该板的真实半径与高度（4 板高低板车自动对齐来板高度，
+  // 且在整个 1s MPC 视界内保持常数，避免高低板方波跳变注入虚假 pitch 速度尖峰）。
+  const bool use_l_h = (plates.size() == 4) && (incoming_plate_id == 1 || incoming_plate_id == 3);
+  const double r_in = use_l_h ? (x[8] + x[9]) : x[8];
+  const double z_in = use_l_h ? (x[4] + x[10]) : x[4];
+  const double safe_r = (std::isfinite(r_in) && r_in > 1e-3 && r_in < center_dist * 0.95)
+                          ? r_in
+                          : std::clamp(x[8], 0.05, center_dist * 0.5);
+
+  const double center_yaw = std::atan2(cy, cx);
+  // ITL h_armor_xyz 约定：delta = limit_rad(angle - center_yaw) = 0 正对相机，
+  // omega > 0 时 angle 递增，来板从 -half_window 进入；omega < 0 时来板从 +half_window 进入。
+  const double boundary_delta = (x[7] >= 0.0) ? -half_window : +half_window;
+  const double boundary_angle = utils::limit_rad(center_yaw + boundary_delta);
+  const double bx = cx - safe_r * std::cos(boundary_angle);
+  const double by = cy - safe_r * std::sin(boundary_angle);
+  return Eigen::Vector4d(bx, by, z_in, boundary_angle);
 }
 
 int Planner::pick_center_pair(const predict::Target & target) const
@@ -643,10 +802,19 @@ void Planner::select_plate(const predict::Target & target)
 {
   const auto plates = target.armor_xyza_list();
   const auto stamp = target.observed_at();
+  const auto pred_stamp = target.predicted_at();
   const auto d = target.diag();
+  const double raw_omega = (target.ekf_x().size() >= 8) ? target.ekf_x()[7] : 0.0;
+  const double abs_omega = std::abs(raw_omega);
+  const bool spinning = std::isfinite(abs_omega) && abs_omega >= 1.0;
+
   const bool new_track = !have_selection_ || selection_track_ != target.tracking_started_at() ||
     stamp < selection_observation_ || utils::delta_time(stamp, selection_observation_) > 0.1;
-  if (!new_track && stamp == selection_observation_ && selection_model_ == target.active_model() &&
+  // 静态/低速目标仍按观测时刻去重，避免高频 MPC 重复消费同一观测误计滞回时长；
+  // 旋转目标当 predicted_at() 推进时（含 TEMP_LOST 外推期）放行重选，防止锁死在已转到背面的旧板。
+  const bool pred_advanced = spinning && (pred_stamp != selection_prediction_);
+  if (!new_track && stamp == selection_observation_ && !pred_advanced &&
+      selection_model_ == target.active_model() &&
       selection_switch_count_ == d.model_switch_count) return;
   const bool model_changed = !new_track &&
     (selection_model_ != target.active_model() || selection_switch_count_ != d.model_switch_count);
@@ -666,12 +834,12 @@ void Planner::select_plate(const predict::Target & target)
   if (best < 0 || best >= static_cast<int>(plates.size()))
     throw std::runtime_error("No valid plate for planning");
 
-  // 转速自适应切板滞回与超临界中心退化判定：
+  // 转速自适应切板滞回、动态锯齿波攻击窗与超临界中心退化判定：
   // - 静态/低速保留完整 plate_switch_hold_time_ 防临界抖动；
-  // - 旋转多板目标基于 max_yaw_acc_ 实时计算锯齿波物理窗口，超临界时切入 CenterDegraded；
-  // - 未超临界时随 |omega| 平滑收窄滞回，并在旧板转入 >60° 侧刃时直接切向最正对的新板。
-  const double abs_omega = std::abs(target.ekf_x()[7]);
-  const bool spinning = std::isfinite(abs_omega) && abs_omega >= 1.0;
+  // - 旋转多板目标基于 max_yaw_acc_ 实时计算动态攻击半窗 half_window：
+  //     * 超临界 (>=1.68 * omega_crit) 切入 CenterDegraded；
+  //     * 中高速动态缩窗且所有板均落出窗外时切入 PreAimBoundary 提前停靠来板边界；
+  //     * 窗内有板时以施密特滞回稳定追板 NormalPlate。
   const double omega_scale = std::isfinite(abs_omega) && abs_omega > 1e-3 ? abs_omega : 1e-3;
   const double smooth_hold = std::min(plate_switch_hold_time_, std::max(0.015, 0.10 / omega_scale));
   const double alpha = std::isfinite(abs_omega) ? std::clamp((abs_omega - 0.5) / 1.0, 0.0, 1.0) : 0.0;
@@ -689,21 +857,26 @@ void Planner::select_plate(const predict::Target & target)
   const bool force_observed =
     target.single_plate_mode || model_changed || target.transitioning() || cold_starting;
   const SpinAimMode prev_mode = spin_aim_mode_;
+  const int prev_pre_aim_id = pre_aim_plate_id_;
   bool degraded = false;
+  double half_window = 55.0 * M_PI / 180.0;
   if (!force_observed && spinning && plates.size() >= 2) {
-    (void)compute_spin_half_window(target, degraded);
+    half_window = compute_spin_half_window(target, degraded);
   }
   center_degraded_hyst_ = degraded;
 
+  const auto eval_stamp = std::max(stamp, pred_stamp);
   int next = selected_plate_;
   if (force_observed) {
     spin_aim_mode_ = SpinAimMode::NormalPlate;
     center_locked_pair_ = -1;
+    pre_aim_plate_id_ = -1;
     next = (target.last_id >= 0 && target.last_id < static_cast<int>(plates.size()))
              ? target.last_id
              : best;
   } else if (degraded) {
     spin_aim_mode_ = SpinAimMode::CenterDegraded;
+    pre_aim_plate_id_ = -1;
     if (prev_mode != SpinAimMode::CenterDegraded || new_track || model_changed) {
       center_locked_pair_ = pick_center_pair(target);
     } else if (
@@ -716,27 +889,87 @@ void Planner::select_plate(const predict::Target & target)
     }
     next = (best_facing >= 0) ? best_facing : best;
   } else {
-    spin_aim_mode_ = SpinAimMode::NormalPlate;
     center_locked_pair_ = -1;
-    if (
-      new_track || prev_mode == SpinAimMode::CenterDegraded ||
-      selected_plate_ < 0 || selected_plate_ >= static_cast<int>(plates.size()) ||
-      !plate_visible(plates[selected_plate_])) {
-      next = (spinning && best_facing >= 0) ? best_facing : best;
-    } else if (
-      spinning && best_facing >= 0 && best_facing != selected_plate_ &&
-      plate_cos_incidence(plates[selected_plate_]) < 0.5 &&
-      best_cos > plate_cos_incidence(plates[selected_plate_]) + 0.05) {
-      // 旋转中旧板入射角已超过 60°（有效水平宽度萎缩 >50%），立即切往最正对的新板。
-      next = best_facing;
-    } else if (
-      best != selected_plate_ &&
-      plates[best].head<2>().norm() + eff_margin < plates[selected_plate_].head<2>().norm()) {
-      if (pending_plate_ != best) { pending_plate_ = best; pending_since_ = stamp; }
-      if (utils::delta_time(stamp, pending_since_) >= eff_hold &&
-          utils::delta_time(stamp, selected_since_) >= eff_hold) next = best;
+    const double phi_half = (plates.size() == 4)
+                              ? (M_PI / 4.0)
+                              : ((plates.size() == 2) ? (M_PI / 2.0) : (M_PI / 3.0));
+    const double base_half = std::min(55.0 * M_PI / 180.0, phi_half);
+    const bool dynamic_window_active =
+      spinning && plates.size() >= 2 && target.ekf_x().size() >= 11 && target.ekf_x().allFinite() &&
+      half_window < base_half - 1e-3;
+
+    if (dynamic_window_active) {
+      const double cx = target.ekf_x()[0];
+      const double cy = target.ekf_x()[2];
+      const double center_yaw = std::atan2(cy, cx);
+      const double enter_half = half_window * 0.90;
+      const double exit_half = std::min(base_half, half_window * 1.10);
+
+      bool keep_current = false;
+      if (
+        !new_track && prev_mode == SpinAimMode::NormalPlate &&
+        selected_plate_ >= 0 && selected_plate_ < static_cast<int>(plates.size()) &&
+        plates[selected_plate_].allFinite()) {
+        const double cur_delta = std::abs(utils::limit_rad(plates[selected_plate_][3] - center_yaw));
+        if (cur_delta <= exit_half && plate_cos_incidence(plates[selected_plate_]) >= 0.50) {
+          keep_current = true;
+          next = selected_plate_;
+        }
+      }
+
+      if (keep_current) {
+        spin_aim_mode_ = SpinAimMode::NormalPlate;
+        pre_aim_plate_id_ = -1;
+      } else {
+        int in_window_id = -1;
+        double in_window_abs_delta = 1e10;
+        for (int i = 0; i < static_cast<int>(plates.size()); ++i) {
+          if (!plates[i].allFinite()) continue;
+          if (plate_cos_incidence(plates[i]) < 0.50) continue;
+          const double ad = std::abs(utils::limit_rad(plates[i][3] - center_yaw));
+          if (ad <= enter_half && ad < in_window_abs_delta) {
+            in_window_abs_delta = ad;
+            in_window_id = i;
+          }
+        }
+        if (in_window_id >= 0) {
+          spin_aim_mode_ = SpinAimMode::NormalPlate;
+          pre_aim_plate_id_ = -1;
+          next = in_window_id;
+        } else {
+          // 窗外板间空档期：切入 PreAimBoundary，锁存即将到达入窗门槛 enter_delta 的来板号与半窗角
+          // （以 enter_delta 而非 -half_window 度量角距，避免已进入 (-half_window, -enter_half) 滞回带的
+          //  最近来板被 2π 卷绕跳过！）
+          spin_aim_mode_ = SpinAimMode::PreAimBoundary;
+          const double enter_delta = (raw_omega >= 0.0) ? -enter_half : +enter_half;
+          pre_aim_plate_id_ = pick_incoming_plate(target, center_yaw, enter_delta, raw_omega);
+          pre_aim_half_window_ = half_window;
+          next = (pre_aim_plate_id_ >= 0) ? pre_aim_plate_id_ : ((best_facing >= 0) ? best_facing : best);
+        }
+      }
     } else {
-      pending_plate_ = -1;
+      spin_aim_mode_ = SpinAimMode::NormalPlate;
+      pre_aim_plate_id_ = -1;
+      if (
+        new_track || prev_mode != SpinAimMode::NormalPlate ||
+        selected_plate_ < 0 || selected_plate_ >= static_cast<int>(plates.size()) ||
+        !plate_visible(plates[selected_plate_])) {
+        next = (spinning && best_facing >= 0) ? best_facing : best;
+      } else if (
+        spinning && best_facing >= 0 && best_facing != selected_plate_ &&
+        plate_cos_incidence(plates[selected_plate_]) < 0.5 &&
+        best_cos > plate_cos_incidence(plates[selected_plate_]) + 0.05) {
+        // 旋转中旧板入射角已超过 60°（有效水平宽度萎缩 >50%），立即切往最正对的新板。
+        next = best_facing;
+      } else if (
+        best != selected_plate_ &&
+        plates[best].head<2>().norm() + eff_margin < plates[selected_plate_].head<2>().norm()) {
+        if (pending_plate_ != best) { pending_plate_ = best; pending_since_ = eval_stamp; }
+        if (utils::delta_time(eval_stamp, pending_since_) >= eff_hold &&
+            utils::delta_time(eval_stamp, selected_since_) >= eff_hold) next = best;
+      } else {
+        pending_plate_ = -1;
+      }
     }
   }
 
@@ -746,21 +979,39 @@ void Planner::select_plate(const predict::Target & target)
     pending_plate_ = -1;
     // 中心退化稳态下不随每块过线板刷新 selected_since_，避免误触发 settling 禁火空窗。
     if (mode_changed || model_changed || new_track) {
-      selected_since_ = stamp;
+      selected_since_ = eval_stamp;
       selection_settling_time_ = (model_changed || new_track) ? plate_switch_hold_time_ : eff_hold;
+    }
+  } else if (spin_aim_mode_ == SpinAimMode::PreAimBoundary) {
+    selected_plate_ = next;
+    pending_plate_ = -1;
+    // 预瞄边界期间本身禁火，不叠加额外 settling 计时，确保来板入窗瞬间可无缝击发。
+    if (model_changed || new_track) {
+      selected_since_ = eval_stamp;
+      selection_settling_time_ = plate_switch_hold_time_;
+    } else {
+      selection_settling_time_ = 0.0;
     }
   } else if (next != selected_plate_ || mode_changed || model_changed || new_track) {
     selected_plate_ = next;
-    selected_since_ = stamp;
+    selected_since_ = eval_stamp;
     pending_plate_ = -1;
-    // 模型切换/新起跟保持完整 settling 禁火保护；高速小陀螺正常切板仅保持 eff_hold，
-    // 云台是否物理到位由 Shooter::checkfire 的物理弦宽容差把关。
-    selection_settling_time_ = (model_changed || new_track) ? plate_switch_hold_time_ : eff_hold;
+    const bool caught_pre_aimed =
+      (prev_mode == SpinAimMode::PreAimBoundary) && (prev_pre_aim_id >= 0) &&
+      (next == prev_pre_aim_id) && !model_changed && !new_track;
+    // 从 PreAimBoundary 平滑接住已预瞄来板时无需额外 settling 禁火空窗；
+    // 模型切换/新起跟保持完整 settling 保护；高速小陀螺正常切板保持 eff_hold。
+    if (caught_pre_aimed) {
+      selection_settling_time_ = 0.0;
+    } else {
+      selection_settling_time_ = (model_changed || new_track) ? plate_switch_hold_time_ : eff_hold;
+    }
   }
   if (force_observed) pending_plate_ = -1;
   have_selection_ = true;
   selection_track_ = target.tracking_started_at();
   selection_observation_ = stamp;
+  selection_prediction_ = pred_stamp;
   selection_model_ = target.active_model();
   selection_switch_count_ = d.model_switch_count;
 }
@@ -787,6 +1038,13 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double 
     int ref_id = 0;
     const auto xyza = compute_center_aim_xyza(target, center_locked_pair_, ref_id);
     aim_sel_id_ = ref_id;
+    debug_xyza = xyza;
+    return aim_point_xyz(xyza.head<3>(), bullet_speed);
+  }
+  if (spin_aim_mode_ == SpinAimMode::PreAimBoundary) {
+    const auto xyza =
+      compute_pre_aim_boundary_xyza(target, pre_aim_plate_id_, pre_aim_half_window_);
+    aim_sel_id_ = (pre_aim_plate_id_ >= 0) ? pre_aim_plate_id_ : selected_plate_;
     debug_xyza = xyza;
     return aim_point_xyz(xyza.head<3>(), bullet_speed);
   }
@@ -819,10 +1077,19 @@ Trajectory Planner::get_trajectory(
     auto yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
     auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
 
-    traj.col(i) << utils::limit_rad(yaw_pitch(0) - yaw0), yaw_vel, yaw_pitch(1), pitch_vel;
+    // 相对 yaw0 连续解包裹，避免目标跨 ±π 远离 yaw0 时在 Xref 中注入 ±2π 跳变
+    const double rel_yaw = (i == 0)
+                             ? utils::limit_rad(yaw_pitch(0) - yaw0)
+                             : (traj(0, i - 1) + utils::limit_rad(yaw_pitch(0) - yaw_pitch_last(0)));
+    traj.col(i) << rel_yaw, yaw_vel, yaw_pitch(1), pitch_vel;
 
     yaw_pitch_last = yaw_pitch;
     yaw_pitch = yaw_pitch_next;
+  }
+  // 将整条解包裹曲线平移到 traj(0, HALF_HORIZON) == 0（精确锚定 yaw0）
+  const double anchor_shift = traj(0, HALF_HORIZON);
+  if (std::abs(anchor_shift) > 1e-6) {
+    traj.row(0).array() -= anchor_shift;
   }
 
   return traj;
@@ -900,8 +1167,15 @@ Plan Planner::plan(
       } else {
         exit_plate_visible = false;
       }
+    } else {
+      exit_plate_visible = std::isfinite(aim_plate_cos_inc) && aim_plate_cos_inc >= 0.35;
     }
-    traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
+    {
+      DebugXyzaGuard guard(debug_xyza);
+      // 锁存 t_arrival 选中的前哨站装甲板 plan_aim_id 贯穿 1s MPC 视界：
+      // 彻底消除视界内切板产生的 ±8 rad/s 虚假中心差分速度脉冲（该脉冲在投影限幅下会引发 >100° 甩枪）。
+      traj = get_trajectory(target, yaw0, bullet_speed, plan_aim_id, safe_self_vel);
+    }
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable outpost target {:.2f}", bullet_speed);
     return {false};
@@ -913,32 +1187,26 @@ Plan Planner::plan(
     return {false};
   }
 
-  // 3. Solve yaw
-  Eigen::VectorXd x0(2);
-  x0 << traj(0, 0), traj(1, 0);
-  tiny_set_x0(yaw_solver_, x0);
-
-  yaw_solver_->work->Xref = traj.block(0, 0, 2, HORIZON);
-  tiny_solve(yaw_solver_);
-
-  // 4. Solve pitch
-  x0 << traj(2, 0), traj(3, 0);
-  tiny_set_x0(pitch_solver_, x0);
-
-  pitch_solver_->work->Xref = traj.block(2, 0, 2, HORIZON);
-  tiny_solve(pitch_solver_);
-
-  auto shoot_offset_ = 2;
-  const int delay_offset = std::clamp(
-    static_cast<int>(std::llround(safe_shoot_delay / DT)),
-    0, HORIZON - HALF_HORIZON - 1);
-  if (!mpc_workspace_finite(yaw_solver_) || !mpc_workspace_finite(pitch_solver_)) {
+  // 3. Solve yaw & pitch with projected solution + kinematically consistent rollout
+  Eigen::Matrix<double, 2, HORIZON> yaw_proj;
+  Eigen::Matrix<double, 1, HORIZON - 1> yaw_u_proj;
+  Eigen::Matrix<double, 2, HORIZON> pitch_proj;
+  Eigen::Matrix<double, 1, HORIZON - 1> pitch_u_proj;
+  if (
+    !solve_axis_mpc(yaw_solver_, traj.block<2, HORIZON>(0, 0), max_yaw_acc_, yaw_proj, yaw_u_proj) ||
+    !solve_axis_mpc(
+      pitch_solver_, traj.block<2, HORIZON>(2, 0), max_pitch_acc_, pitch_proj, pitch_u_proj)) {
     utils::logger()->warn("[Planner] TinyMPC output non-finite on OutpostTarget, resetting workspace & fail-closed");
     reset_mpc_workspace(yaw_solver_);
     reset_mpc_workspace(pitch_solver_);
     reset_selection();
     return {false};
   }
+
+  auto shoot_offset_ = 2;
+  const int delay_offset = std::clamp(
+    static_cast<int>(std::llround(safe_shoot_delay / DT)),
+    0, HORIZON - HALF_HORIZON - 1);
 
   Plan plan;
   plan.control = true;
@@ -947,52 +1215,61 @@ Plan Planner::plan(
   plan.aim_plate_cos_inc = static_cast<float>(aim_plate_cos_inc);
 
   plan.target_yaw = utils::limit_rad(traj(0, HALF_HORIZON) + yaw0);
-  
   plan.target_pitch = traj(2, HALF_HORIZON);
 
-  plan.yaw = utils::limit_rad(yaw_solver_->work->x(0, HALF_HORIZON) + yaw0);
-  plan.yaw_vel = yaw_solver_->work->x(1, HALF_HORIZON);
+  plan.yaw = utils::limit_rad(yaw_proj(0, HALF_HORIZON) + yaw0);
+  plan.yaw_vel = yaw_proj(1, HALF_HORIZON);
+  plan.yaw_acc = yaw_u_proj(0, HALF_HORIZON);
 
-  plan.yaw_acc = yaw_solver_->work->u(0, HALF_HORIZON);
-
-  plan.pitch = pitch_solver_->work->x(0, HALF_HORIZON);
-  plan.pitch_vel = pitch_solver_->work->x(1, HALF_HORIZON);
-  plan.pitch_acc = pitch_solver_->work->u(0, HALF_HORIZON);
-  fill_check_angles(plan, yaw0, active_lead_time_);
+  plan.pitch = pitch_proj(0, HALF_HORIZON);
+  plan.pitch_vel = pitch_proj(1, HALF_HORIZON);
+  plan.pitch_acc = pitch_u_proj(0, HALF_HORIZON);
+  fill_check_angles(plan, yaw_proj, pitch_proj, yaw0, active_lead_time_);
 
   const bool near_on_traj =
     std::hypot(
-      traj(0, HALF_HORIZON + shoot_offset_) - yaw_solver_->work->x(0, HALF_HORIZON + shoot_offset_),
+      traj(0, HALF_HORIZON + shoot_offset_) - yaw_proj(0, HALF_HORIZON + shoot_offset_),
       traj(2, HALF_HORIZON + shoot_offset_) -
-        pitch_solver_->work->x(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
+        pitch_proj(0, HALF_HORIZON + shoot_offset_)) < fire_thresh_;
   bool exit_on_traj = true;
   if (safe_shoot_delay > 1e-4) {
     exit_on_traj =
       std::hypot(
-        traj(0, HALF_HORIZON + delay_offset) - yaw_solver_->work->x(0, HALF_HORIZON + delay_offset),
+        traj(0, HALF_HORIZON + delay_offset) - yaw_proj(0, HALF_HORIZON + delay_offset),
         traj(2, HALF_HORIZON + delay_offset) -
-          pitch_solver_->work->x(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
+          pitch_proj(0, HALF_HORIZON + delay_offset)) < fire_thresh_;
   }
   plan.fire = near_on_traj && exit_on_traj && exit_plate_visible;
   return plan;
 }
 
-Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, double bullet_speed)
+Eigen::Matrix<double, 2, 1> Planner::aim(
+  const predict::OutpostTarget & target, double bullet_speed, int locked_plate_id)
 {
   Eigen::Vector3d xyz = Eigen::Vector3d::Zero();
   double yaw = 0.0;
   auto min_dist = 1e10;
 
   const auto armor_xyza_list = target.armor_xyza_list();
-  for (int i = 0; i < static_cast<int>(armor_xyza_list.size()); ++i) {
-    const auto & xyza = armor_xyza_list[i];
-    if (!xyza.allFinite()) continue;
-    auto dist = xyza.head<2>().norm();
-    if (dist < min_dist) {
-      min_dist = dist;
-      xyz = xyza.head<3>();
-      yaw = xyza[3];
-      aim_sel_id_ = i;
+  if (
+    locked_plate_id >= 0 && locked_plate_id < static_cast<int>(armor_xyza_list.size()) &&
+    armor_xyza_list[locked_plate_id].allFinite()) {
+    const auto & xyza = armor_xyza_list[locked_plate_id];
+    min_dist = xyza.head<2>().norm();
+    xyz = xyza.head<3>();
+    yaw = xyza[3];
+    aim_sel_id_ = locked_plate_id;
+  } else {
+    for (int i = 0; i < static_cast<int>(armor_xyza_list.size()); ++i) {
+      const auto & xyza = armor_xyza_list[i];
+      if (!xyza.allFinite()) continue;
+      auto dist = xyza.head<2>().norm();
+      if (dist < min_dist) {
+        min_dist = dist;
+        xyz = xyza.head<3>();
+        yaw = xyza[3];
+        aim_sel_id_ = i;
+      }
     }
   }
   if (!std::isfinite(min_dist) || min_dist <= 1e-3 || min_dist >= 1e10) {
@@ -1010,28 +1287,35 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::OutpostTarget & target, 
 }
 
 Trajectory Planner::get_trajectory(
-  predict::OutpostTarget & target, double yaw0, double bullet_speed,
+  predict::OutpostTarget & target, double yaw0, double bullet_speed, int locked_plate_id,
   const Eigen::Vector3d & self_vel)
 {
   Trajectory traj;
 
   target.predict(-DT * (HALF_HORIZON + 1), self_vel);
-  auto yaw_pitch_last = aim(target, bullet_speed);
+  auto yaw_pitch_last = aim(target, bullet_speed, locked_plate_id);
 
   target.predict(DT, self_vel);
-  auto yaw_pitch = aim(target, bullet_speed);
+  auto yaw_pitch = aim(target, bullet_speed, locked_plate_id);
 
   for (int i = 0; i < HORIZON; i++) {
     target.predict(DT, self_vel);
-    auto yaw_pitch_next = aim(target, bullet_speed);
+    auto yaw_pitch_next = aim(target, bullet_speed, locked_plate_id);
 
     auto yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
     auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
 
-    traj.col(i) << utils::limit_rad(yaw_pitch(0) - yaw0), yaw_vel, yaw_pitch(1), pitch_vel;
+    const double rel_yaw = (i == 0)
+                             ? utils::limit_rad(yaw_pitch(0) - yaw0)
+                             : (traj(0, i - 1) + utils::limit_rad(yaw_pitch(0) - yaw_pitch_last(0)));
+    traj.col(i) << rel_yaw, yaw_vel, yaw_pitch(1), pitch_vel;
 
     yaw_pitch_last = yaw_pitch;
     yaw_pitch = yaw_pitch_next;
+  }
+  const double anchor_shift = traj(0, HALF_HORIZON);
+  if (std::abs(anchor_shift) > 1e-6) {
+    traj.row(0).array() -= anchor_shift;
   }
 
   return traj;

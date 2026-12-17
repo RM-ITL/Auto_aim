@@ -234,9 +234,14 @@ void update_linear_cost(TinySolver *solver)
         (solver->work->r).noalias() -= solver->cache->rho * (solver->work->zlnew - solver->work->yl);
     }
 
-    // Update terminal cost
-    solver->work->p.col(solver->work->N - 1) = -(solver->work->Xref.col(solver->work->N - 1).transpose().lazyProduct(solver->cache->Pinf));
-    (solver->work->p.col(solver->work->N - 1)).noalias() -= solver->cache->rho * (solver->work->vnew.col(solver->work->N - 1) - solver->work->g.col(solver->work->N - 1));
+    // Update terminal cost (Pinf was solved with Q1 = Q + rho*I, so the original terminal
+    // quadratic weight is Pinf - rho*I; keep column-vector form with zero heap allocation).
+    solver->work->p.col(solver->work->N - 1).noalias() =
+      -(solver->cache->Pinf * solver->work->Xref.col(solver->work->N - 1)) +
+      solver->cache->rho *
+        (solver->work->Xref.col(solver->work->N - 1) -
+         solver->work->vnew.col(solver->work->N - 1) +
+         solver->work->g.col(solver->work->N - 1));
 
     if (solver->settings->en_state_soc && solver->work->numStateCones > 0) {
         solver->work->p.col(solver->work->N - 1) -= solver->cache->rho * (solver->work->vcnew.col(solver->work->N - 1) - solver->work->gc.col(solver->work->N - 1));
@@ -308,6 +313,10 @@ int solve(TinySolver *solver)
     if (solver->settings->en_input_linear) {
         solver->work->zlnew = solver->work->u;
     }
+
+    // Refresh q, r, p from the current Xref/Uref and slack/dual variables before iter 0 so
+    // cold-start or reset workspaces never roll out a stale/all-zero Riccati pass and false-converge.
+    update_linear_cost(solver);
 
     for (int i = 0; i < solver->settings->max_iter; i++)
     {

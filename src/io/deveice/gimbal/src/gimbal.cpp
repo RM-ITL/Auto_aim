@@ -1,18 +1,194 @@
 #include "gimbal.hpp"
 
 #include <cmath>
+#include <cstring>
 
+#include "crc.hpp"
 #include "logger.hpp"
 #include "math_tools.hpp"
 
 namespace io
 {
+namespace
+{
+constexpr size_t kLegacyRxSize = sizeof(GimbalToVision);      // 42
+constexpr size_t kCrc16RxSize = sizeof(GimbalToVision) + 2;   // 44
+constexpr size_t kLegacyTxSize = sizeof(VisionToGimbal);      // 28
+constexpr size_t kCrc16TxSize = sizeof(VisionToGimbal) + 2;   // 30
+
+bool rx_fields_valid(const GimbalToVision & pkt)
+{
+  const double q_norm_sq =
+    static_cast<double>(pkt.q[0]) * pkt.q[0] + static_cast<double>(pkt.q[1]) * pkt.q[1] +
+    static_cast<double>(pkt.q[2]) * pkt.q[2] + static_cast<double>(pkt.q[3]) * pkt.q[3];
+  return std::isfinite(pkt.yaw) && std::isfinite(pkt.yaw_vel) &&
+         std::isfinite(pkt.pitch) && std::isfinite(pkt.pitch_vel) &&
+         std::isfinite(pkt.bullet_speed) && std::isfinite(q_norm_sq) &&
+         q_norm_sq >= 1e-6;
+}
+}  // namespace
+
+VisionToGimbal sanitize_tx_packet(VisionToGimbal pkt)
+{
+  pkt.head[0] = 'V';
+  pkt.head[1] = 'G';
+  pkt.tail = 'V';
+  const bool finite =
+    std::isfinite(pkt.yaw) && std::isfinite(pkt.yaw_vel) && std::isfinite(pkt.yaw_acc) &&
+    std::isfinite(pkt.pitch) && std::isfinite(pkt.pitch_vel) && std::isfinite(pkt.pitch_acc);
+  if (!finite || pkt.mode > 2) {
+    pkt.mode = 0;
+    pkt.yaw = 0.0f;
+    pkt.yaw_vel = 0.0f;
+    pkt.yaw_acc = 0.0f;
+    pkt.pitch = 0.0f;
+    pkt.pitch_vel = 0.0f;
+    pkt.pitch_acc = 0.0f;
+  }
+  return pkt;
+}
+
+std::vector<uint8_t> encode_tx_frame(const VisionToGimbal & raw_pkt, GimbalProtocolMode mode)
+{
+  const VisionToGimbal pkt = sanitize_tx_packet(raw_pkt);
+  if (mode == GimbalProtocolMode::Legacy) {
+    std::vector<uint8_t> buf(kLegacyTxSize);
+    std::memcpy(buf.data(), &pkt, kLegacyTxSize);
+    return buf;
+  }
+  // Crc16 v2: [0..26] payload (无尾字节) + [27..28] 小端 CRC16 + [29] 尾字节 'V'
+  constexpr size_t kPayloadLen = kLegacyTxSize - 1;  // 27
+  std::vector<uint8_t> buf(kCrc16TxSize);
+  std::memcpy(buf.data(), &pkt, kPayloadLen);
+  const uint16_t crc = utils::get_crc16(buf.data(), static_cast<uint32_t>(kPayloadLen));
+  buf[kPayloadLen] = static_cast<uint8_t>(crc & 0xFFu);
+  buf[kPayloadLen + 1] = static_cast<uint8_t>((crc >> 8) & 0xFFu);
+  buf[kPayloadLen + 2] = 'V';
+  return buf;
+}
+
+bool decode_rx_frame(
+  const uint8_t * frame, size_t len, GimbalProtocolMode mode, GimbalToVision & out)
+{
+  if (!frame) return false;
+  GimbalToVision tmp{};
+  if (mode == GimbalProtocolMode::Legacy) {
+    if (len != kLegacyRxSize) return false;
+    if (frame[0] != 'G' || frame[1] != 'V' || frame[kLegacyRxSize - 1] != 'G') return false;
+    std::memcpy(static_cast<void *>(&tmp), frame, kLegacyRxSize);
+    if (!rx_fields_valid(tmp)) return false;
+    out = tmp;
+    return true;
+  }
+  // Crc16 v2: [0..40] payload (41B) + [41..42] 小端 CRC16 + [43] 尾字节 'G'
+  constexpr size_t kPayloadLen = kLegacyRxSize - 1;  // 41
+  if (len != kCrc16RxSize) return false;
+  if (frame[0] != 'G' || frame[1] != 'V' || frame[kCrc16RxSize - 1] != 'G') return false;
+  if (!utils::check_crc16(frame, static_cast<uint32_t>(kPayloadLen + 2))) return false;
+  std::memcpy(static_cast<void *>(&tmp), frame, kPayloadLen);
+  tmp.tail = 'G';
+  if (!rx_fields_valid(tmp)) return false;
+  out = tmp;
+  return true;
+}
+
+int read_synced_rx_frame(
+  const std::function<int(uint8_t *, size_t)> & read_bytes,
+  GimbalProtocolMode mode,
+  GimbalToVision & out)
+{
+  const size_t frame_size = (mode == GimbalProtocolMode::Legacy) ? kLegacyRxSize : kCrc16RxSize;
+  uint8_t buf[kCrc16RxSize];
+
+  // 单字节滑动窗口同步 'G', 'V'：奇数字节偏移 1 帧自愈，且遇到 'G','G','V' 时不丢步
+  constexpr int kMaxSyncScan = 128;
+  uint8_t b = 0;
+  bool have_g = false;
+  for (int scan = 0; scan < kMaxSyncScan; ++scan) {
+    const int r = read_bytes(&b, 1);
+    if (r <= 0) return r;  // 0=超时, -1=设备异常
+    if (!have_g) {
+      if (b == 'G') have_g = true;
+    } else {
+      if (b == 'V') {
+        buf[0] = 'G';
+        buf[1] = 'V';
+        break;
+      }
+      have_g = (b == 'G');
+    }
+    if (scan + 1 == kMaxSyncScan) return -2;
+  }
+
+  size_t filled = 2;
+  // 遇到伪帧头 'G','V'（或截断残帧）时，在已读入缓冲 buf[1..frame_size-1] 内回扫下一个 'G','V'，
+  // 仅补读差额尾字节（最多重同步 3 次），防止伪帧头吞噬紧邻其后的合法真实帧。
+  constexpr int kMaxResyncAttempts = 3;
+  for (int attempt = 0; attempt <= kMaxResyncAttempts; ++attempt) {
+    if (filled < frame_size) {
+      const int r_rest = read_bytes(buf + filled, frame_size - filled);
+      if (r_rest <= 0) return (r_rest < 0) ? -1 : -2;
+      filled = frame_size;
+    }
+    if (decode_rx_frame(buf, frame_size, mode, out)) {
+      return 1;
+    }
+    if (attempt == kMaxResyncAttempts) {
+      return -2;
+    }
+    // 在 buf[1 .. frame_size-1] 中寻找内嵌的新帧头 'G','V'（或末尾残余 'G'）
+    size_t shift = frame_size;
+    for (size_t i = 1; i + 1 < frame_size; ++i) {
+      if (buf[i] == 'G' && buf[i + 1] == 'V') {
+        shift = i;
+        break;
+      }
+    }
+    if (shift < frame_size) {
+      const size_t keep = frame_size - shift;
+      std::memmove(buf, buf + shift, keep);
+      filled = keep;
+      continue;
+    }
+    if (buf[frame_size - 1] == 'G') {
+      uint8_t next_b = 0;
+      const int r_next = read_bytes(&next_b, 1);
+      if (r_next <= 0) return (r_next < 0) ? -1 : -2;
+      if (next_b == 'V') {
+        buf[0] = 'G';
+        buf[1] = 'V';
+        filled = 2;
+        continue;
+      }
+    }
+    return -2;
+  }
+  return -2;
+}
+
 Gimbal::Gimbal(const app_config::GimbalConfig & config)
 {
   const std::string & com_port = config.com_port;
+  if (config.protocol_mode == "crc16") {
+    protocol_mode_ = GimbalProtocolMode::Crc16;
+  } else {
+    if (config.protocol_mode != "legacy") {
+      utils::logger()->warn(
+        "[Gimbal] Unknown protocol_mode '{}', falling back to 'legacy'", config.protocol_mode);
+    }
+    protocol_mode_ = GimbalProtocolMode::Legacy;
+  }
+  rx_silence_reconnect_sec_ =
+    std::isfinite(config.rx_silence_reconnect_sec) ? std::max(0.0, config.rx_silence_reconnect_sec) : 2.0;
+  tx_heartbeat_hz_ =
+    std::isfinite(config.tx_heartbeat_hz) ? std::max(0.0, config.tx_heartbeat_hz) : 20.0;
 
   utils::logger()->info("[Gimbal] com_port              = {}", com_port);
   utils::logger()->info("[Gimbal] baud                  = {} (from yaml)", config.baud);
+  utils::logger()->info(
+    "[Gimbal] protocol_mode         = {} (rx_silence={:.1f}s, tx_hb={:.1f}Hz)",
+    protocol_mode_ == GimbalProtocolMode::Crc16 ? "crc16" : "legacy",
+    rx_silence_reconnect_sec_, tx_heartbeat_hz_);
 
   // q_calib: SubConfig 为 std::optional<Eigen::Quaterniond>；缺则保留 nullopt，
   // 与原 if (q_calib_node) 分支等价。
@@ -30,10 +206,10 @@ Gimbal::Gimbal(const app_config::GimbalConfig & config)
 
   try {
     serial_.setPort(com_port);
+    serial_.setBaudrate(config.baud);
     auto timeout = serial::Timeout::simpleTimeout(50);
     serial_.setTimeout(timeout);
     serial_.open();
-    serial_.setBaudrate(config.baud);
   } catch (const std::exception & e) {
     utils::logger()->error("[Gimbal] Failed to open serial: {}", e.what());
     throw;
@@ -52,7 +228,27 @@ Gimbal::~Gimbal()
 {
   stop();
   if (thread_.joinable()) thread_.join();
-  serial_.close();
+  // 若上层尚未发送停控包，按最后有限姿态补发 3 帧 mode=0 安全停控包，并留 10ms 排空 UART 缓冲
+  if (!safe_stop_sent_.load(std::memory_order_relaxed)) {
+    float hold_yaw = 0.0f;
+    float hold_pitch = 0.0f;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (has_rx_state_) {
+        hold_yaw = std::isfinite(state_.yaw) ? state_.yaw : 0.0f;
+        hold_pitch = std::isfinite(state_.pitch) ? state_.pitch : 0.0f;
+      }
+    }
+    send_safe_stop(3, hold_yaw, hold_pitch);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  std::lock_guard<std::mutex> lock(serial_mutex_);
+  if (serial_.isOpen()) {
+    try {
+      serial_.close();
+    } catch (...) {
+    }
+  }
 }
 
 void Gimbal::stop()
@@ -135,22 +331,25 @@ void Gimbal::push_quaternion(const Eigen::Quaterniond& q, std::chrono::steady_cl
 //   return queue_.size();  // ThreadSafeQueue需要有size()方法
 // }
 
-void Gimbal::send(io::VisionToGimbal VisionToGimbal)
+void Gimbal::send(io::VisionToGimbal pkt)
 {
-  tx_data_.mode = VisionToGimbal.mode;
-  tx_data_.yaw = VisionToGimbal.yaw;
-  tx_data_.yaw_vel = VisionToGimbal.yaw_vel;
-  tx_data_.yaw_acc = VisionToGimbal.yaw_acc;
-  tx_data_.pitch = VisionToGimbal.pitch;
-  tx_data_.pitch_vel = VisionToGimbal.pitch_vel;
-  tx_data_.pitch_acc = VisionToGimbal.pitch_acc;
+  const VisionToGimbal clean = sanitize_tx_packet(pkt);
+  if (clean.mode != 0) {
+    safe_stop_sent_.store(false, std::memory_order_relaxed);
+  }
+  const auto frame = encode_tx_frame(clean, protocol_mode_);
 
-  if (reconnecting_ || !serial_.isOpen()) return;  // 重连中或串口未打开时直接返回
-
-  std::lock_guard<std::mutex> lock(serial_mutex_);  // 加锁保护串口写
+  std::lock_guard<std::mutex> lock(serial_mutex_);
+  if (reconnecting_.load() || !serial_.isOpen()) return;
   try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
+    const size_t written = serial_.write(frame.data(), frame.size());
+    if (written == frame.size()) {
+      tx_ok_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      tx_err_.fetch_add(1, std::memory_order_relaxed);
+    }
   } catch (const std::exception & e) {
+    tx_err_.fetch_add(1, std::memory_order_relaxed);
     utils::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
   }
 }
@@ -159,26 +358,49 @@ void Gimbal::send(
   bool control, bool fire, float yaw, float yaw_vel, float yaw_acc, float pitch, float pitch_vel,
   float pitch_acc)
 {
-  tx_data_.mode = control ? (fire ? 2 : 1) : 0;
-  tx_data_.yaw = yaw;
-  tx_data_.yaw_vel = yaw_vel;
-  tx_data_.yaw_acc = yaw_acc;
-  tx_data_.pitch = pitch;
-  tx_data_.pitch_vel = pitch_vel;
-  tx_data_.pitch_acc = pitch_acc;
+  VisionToGimbal pkt{};
+  pkt.mode = control ? (fire ? 2 : 1) : 0;
+  pkt.yaw = yaw;
+  pkt.yaw_vel = yaw_vel;
+  pkt.yaw_acc = yaw_acc;
+  pkt.pitch = pitch;
+  pkt.pitch_vel = pitch_vel;
+  pkt.pitch_acc = pitch_acc;
+  send(pkt);
+}
 
-  if (reconnecting_ || !serial_.isOpen()) return;  // 重连中或串口未打开时直接返回
-
-  std::lock_guard<std::mutex> lock(serial_mutex_);  // 加锁保护串口写
-  try {
-    serial_.write(reinterpret_cast<uint8_t *>(&tx_data_), sizeof(tx_data_));
-  } catch (const std::exception & e) {
-    utils::logger()->warn("[Gimbal] Failed to write serial: {}", e.what());
+void Gimbal::send_safe_stop(int repeat, float hold_yaw, float hold_pitch)
+{
+  VisionToGimbal pkt{};
+  pkt.mode = 0;
+  pkt.yaw = std::isfinite(hold_yaw) ? hold_yaw : 0.0f;
+  pkt.yaw_vel = 0.0f;
+  pkt.yaw_acc = 0.0f;
+  pkt.pitch = std::isfinite(hold_pitch) ? hold_pitch : 0.0f;
+  pkt.pitch_vel = 0.0f;
+  pkt.pitch_acc = 0.0f;
+  const int n = std::max(1, repeat);
+  for (int i = 0; i < n; ++i) {
+    send(pkt);
   }
+  safe_stop_sent_.store(true, std::memory_order_relaxed);
+}
+
+GimbalStats Gimbal::stats() const
+{
+  GimbalStats s;
+  s.rx_ok = rx_ok_.load(std::memory_order_relaxed);
+  s.rx_err = rx_err_.load(std::memory_order_relaxed);
+  s.tx_ok = tx_ok_.load(std::memory_order_relaxed);
+  s.tx_err = tx_err_.load(std::memory_order_relaxed);
+  s.reconnect_count = reconnect_count_.load(std::memory_order_relaxed);
+  s.connected = has_fresh_state(0.5);
+  return s;
 }
 
 int Gimbal::read_serial(uint8_t * buffer, size_t size)
 {
+  if (quit_.load(std::memory_order_relaxed)) return 0;
   try {
     return serial_.read(buffer, size) == size ? 1 : 0;  // 1=成功, 0=超时无数据
   } catch (const std::exception & e) {
@@ -189,88 +411,93 @@ int Gimbal::read_serial(uint8_t * buffer, size_t size)
 void Gimbal::read_thread()
 {
   utils::logger()->info("[Gimbal] read_thread started.");
-  int error_count = 0;
+  int io_error_count = 0;
+  int proto_error_count = 0;
+  bool ever_received = false;
+  auto last_valid_rx = std::chrono::steady_clock::now();
+  auto last_proto_warn = std::chrono::steady_clock::time_point{};
+
+  auto reader = [this](uint8_t * buf, size_t n) -> int {
+    return read_serial(buf, n);
+  };
 
   while (!quit_) {
-    if (error_count > 100) {  // 降低阈值，只有真正的错误才累加
-      error_count = 0;
-      utils::logger()->warn("[Gimbal] Too many errors, attempting to reconnect...");
+    if (io_error_count > 20 || (ever_received && proto_error_count > 100)) {
+      io_error_count = 0;
+      proto_error_count = 0;
+      utils::logger()->warn("[Gimbal] Too many serial errors, attempting to reconnect...");
       reconnect();
+      ever_received = false;
       continue;
     }
 
-    // 读取帧头
-    int ret = read_serial(reinterpret_cast<uint8_t *>(&rx_data_), sizeof(rx_data_.head));
-    if (ret == -1) {
-      error_count++;  // 设备异常（拔掉、断开），累加错误触发重连
+    GimbalToVision rx_pkt{};
+    const int status = read_synced_rx_frame(reader, protocol_mode_, rx_pkt);
+    if (status == -1) {
+      rx_err_.fetch_add(1, std::memory_order_relaxed);
+      io_error_count++;
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
       continue;
     }
-    if (ret == 0) {
-      // 超时无数据是正常的（电控未发送），不累加错误
+    if (status == 0) {
+      // 仅在“曾建连收包后”才启用 RX 静默看门狗主动重连，防止视觉先上电或桌面无下位机模式下重连风暴。
+      if (ever_received && rx_silence_reconnect_sec_ > 0.0) {
+        const double silence_s =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - last_valid_rx).count();
+        if (silence_s >= rx_silence_reconnect_sec_) {
+          utils::logger()->warn(
+            "[Gimbal] RX 建连后持续静默 {:.2f}s >= {:.2f}s，触发主动重连",
+            silence_s, rx_silence_reconnect_sec_);
+          io_error_count = 0;
+          proto_error_count = 0;
+          reconnect();
+          ever_received = false;
+          continue;
+        }
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       continue;
     }
-
-    // 验证帧头为 'G', 'V'
-    if (rx_data_.head[0] != 'G' || rx_data_.head[1] != 'V') {
-      error_count++;  // 收到错误数据，累加错误
-      continue;
-    }
-
-    // 读取除帧头外的剩余数据
-    if (read_serial(
-          reinterpret_cast<uint8_t *>(&rx_data_) + sizeof(rx_data_.head),
-          sizeof(rx_data_) - sizeof(rx_data_.head)) != 1) {
-      error_count++;  // 帧头对了但读不到后续数据，累加错误
-      continue;
-    }
-
-    // 验证帧尾为 'G'
-    if (rx_data_.tail != 'G') {
-      error_count++;  // 帧尾校验失败，累加错误
-      // utils::logger()->debug(
-      //   "[Gimbal] Frame tail check failed. Expected 'G'(0x47), got 0x{:02X}. "
-      //   "Received data size: {} bytes. Data: mode={}",
-      //   static_cast<unsigned char>(rx_data_.tail), sizeof(rx_data_),
-      //   rx_data_.mode);
-      continue;
-    }
-
-    // 校验数值有限性与非零四元数，防止损坏串口帧污染 EKF 与姿态缓冲
-    const float q0 = rx_data_.q[0];
-    const float q1 = rx_data_.q[1];
-    const float q2 = rx_data_.q[2];
-    const float q3 = rx_data_.q[3];
-    const double q_norm_sq =
-      static_cast<double>(q0) * q0 + static_cast<double>(q1) * q1 +
-      static_cast<double>(q2) * q2 + static_cast<double>(q3) * q3;
-    if (
-      !std::isfinite(rx_data_.yaw) || !std::isfinite(rx_data_.yaw_vel) ||
-      !std::isfinite(rx_data_.pitch) || !std::isfinite(rx_data_.pitch_vel) ||
-      !std::isfinite(rx_data_.bullet_speed) || !std::isfinite(q_norm_sq) ||
-      q_norm_sq < 1e-6) {
-      error_count++;
+    if (status == -2) {
+      rx_err_.fetch_add(1, std::memory_order_relaxed);
+      proto_error_count++;
+      // 未建连时出现解码/CRC 错（如波特率/protocol_mode 错配或浮空噪声）不触发重连风暴，限频告警提示排查
+      if (!ever_received) {
+        const auto now = std::chrono::steady_clock::now();
+        if (
+          last_proto_warn.time_since_epoch().count() == 0 ||
+          std::chrono::duration<double>(now - last_proto_warn).count() >= 2.0) {
+          utils::logger()->warn(
+            "[Gimbal] RX decode/CRC mismatch before sync (proto_err={}) — check baud/protocol_mode",
+            proto_error_count);
+          last_proto_warn = now;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
       continue;
     }
 
     // 数据包有效，清空错误计数
-    error_count = 0;
+    io_error_count = 0;
+    proto_error_count = 0;
+    ever_received = true;
+    const auto rx_now = std::chrono::steady_clock::now();
+    last_valid_rx = rx_now;
+    rx_ok_.fetch_add(1, std::memory_order_relaxed);
 
     // 更新云台状态
-    const auto rx_now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mutex_);
 
-    state_.yaw = rx_data_.yaw;
-    state_.yaw_vel = rx_data_.yaw_vel;
-    state_.pitch = rx_data_.pitch;
-    state_.pitch_vel = rx_data_.pitch_vel;
-    state_.bullet_speed = rx_data_.bullet_speed;
-    state_.bullet_count = rx_data_.bullet_count;
+    state_.yaw = rx_pkt.yaw;
+    state_.yaw_vel = rx_pkt.yaw_vel;
+    state_.pitch = rx_pkt.pitch;
+    state_.pitch_vel = rx_pkt.pitch_vel;
+    state_.bullet_speed = rx_pkt.bullet_speed;
+    state_.bullet_count = rx_pkt.bullet_count;
     has_rx_state_ = true;
     last_rx_time_ = rx_now;
 
-    Eigen::Quaterniond q_converted(q0, q1, q2, q3);
+    Eigen::Quaterniond q_converted(rx_pkt.q[0], rx_pkt.q[1], rx_pkt.q[2], rx_pkt.q[3]);
 
     // 使用标定四元数校正下位机IMU四元数
     Eigen::Quaterniond q_corrected = (q_calib_ * q_converted).normalized();
@@ -278,13 +505,7 @@ void Gimbal::read_thread()
     // 推入校正后的四元数供 q()/q_for_image() 插值使用
     imu_buffer_.push(q_corrected, rx_now);
 
-    // utils::logger()->debug(
-    //     "[Gimbal] 原始: w:{:.3f}, x:{:.3f}, y:{:.3f}, z:{:.3f} -> 校正后: w:{:.3f}, x:{:.3f}, y:{:.3f}, z:{:.3f}",
-    //     q0, q1, q2, q3,
-    //     q_corrected.w(), q_corrected.x(), q_corrected.y(), q_corrected.z());
-    
-
-    switch (rx_data_.mode) {
+    switch (rx_pkt.mode) {
       case 0:
         mode_ = GimbalMode::IDLE;
         break;
@@ -299,7 +520,7 @@ void Gimbal::read_thread()
         break;
       default:
         mode_ = GimbalMode::IDLE;
-        utils::logger()->warn("[Gimbal] Invalid mode: {}", rx_data_.mode);
+        utils::logger()->warn("[Gimbal] Invalid mode: {}", rx_pkt.mode);
         break;
     }
   }
@@ -310,9 +531,11 @@ void Gimbal::read_thread()
 void Gimbal::reconnect()
 {
   reconnecting_ = true;
+  reconnect_count_.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(mutex_);
     has_rx_state_ = false;
+    mode_ = GimbalMode::IDLE;
     imu_buffer_.clear();
   }
 
@@ -321,15 +544,20 @@ void Gimbal::reconnect()
     try {
       std::lock_guard<std::mutex> lock(serial_mutex_);
       serial_.close();
-    } catch (...) {
+    } catch (const std::exception & e) {
+      utils::logger()->warn("[Gimbal] 重连关闭旧句柄异常 (已继续): {}", e.what());
     }
 
-    std::this_thread::sleep_for(std::chrono::seconds(2));
+    // 50ms 分片休眠（总 2s），确保 Ctrl-C / stop() 瞬时退出不阻塞 2s
+    for (int i = 0; i < 40 && !quit_; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     if (quit_) break;
 
     try {
       std::lock_guard<std::mutex> lock(serial_mutex_);
       serial_.open();
+      serial_.flushInput();
       utils::logger()->info("[Gimbal] 重连成功: {}", serial_.getPort());
       reconnecting_ = false;
       return;

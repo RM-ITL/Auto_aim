@@ -305,6 +305,12 @@ void validate_gimbal(ConfigValidator & v, const GimbalConfig & g)
   v.check_positive("gimbal.baud", g.baud);
   // 图像<->IMU 偏移是物理时延差，量级 ms；±100ms 之外几乎必是误配。
   v.check_range("gimbal.image_imu_offset", g.image_imu_offset, -0.1, 0.1);
+  if (g.protocol_mode != "legacy" && g.protocol_mode != "crc16") {
+    v.add_error(
+      "gimbal.protocol_mode: must be 'legacy' or 'crc16', got '" + g.protocol_mode + "'");
+  }
+  v.check_range("gimbal.rx_silence_reconnect_sec", g.rx_silence_reconnect_sec, 0.0, 60.0);
+  v.check_range("gimbal.tx_heartbeat_hz", g.tx_heartbeat_hz, 0.0, 200.0);
 }
 
 void validate_dart(ConfigValidator & v, const DartConfig & d)

@@ -379,6 +379,12 @@ struct GimbalConfig
   // 图像<->IMU 相对时间偏移 Δt（秒），可缺，默认 0。查询曝光时刻姿态时用
   // q_for_image(t) = q(t - image_imu_offset)。由 measure_image_imu_offset.py 标定。
   double image_imu_offset{0.0};
+  // 串口协议模式："legacy"（默认，42B RX / 28B TX，100% 兼容现有下位机）或 "crc16"（尾字节前附加 2B 小端 CRC16）
+  std::string protocol_mode{"legacy"};
+  // 建连后（曾收到有效帧）持续静默触发主动重连的超时秒数（0 表示禁用，避免未上电/桌面模式重连风暴）
+  double rx_silence_reconnect_sec{2.0};
+  // 无目标或状态过期时发送 mode=0 安全停控心跳帧的频率 (Hz)，0 表示禁用空闲心跳
+  double tx_heartbeat_hz{20.0};
 };
 
 // 来源：yaml["DM_IMU"]（1.D 已真嵌套）

@@ -79,6 +79,27 @@ DirectAutoAimApp::DirectAutoAimApp(
   orientation_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Orienta>("/orientation", 10);
   target_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Target>("/target", 10);
 
+  DebugStreamConfig dbg_cfg;
+  dbg_cfg.enabled = ros_node_->declare_parameter<bool>("enable_debug_stream", true);
+  dbg_cfg.image_topic =
+    ros_node_->declare_parameter<std::string>("debug_image_topic", "/debug/image/compressed");
+  dbg_cfg.health_topic =
+    ros_node_->declare_parameter<std::string>("health_topic", "/autoaim/health");
+  dbg_cfg.fps = ros_node_->declare_parameter<double>("debug_stream_fps", 15.0);
+  dbg_cfg.scale = ros_node_->declare_parameter<double>("debug_stream_scale", 0.5);
+  dbg_cfg.jpeg_quality = ros_node_->declare_parameter<int>("debug_stream_jpeg_quality", 75);
+  debug_stream_ = std::make_unique<DebugStreamPublisher>(ros_node_, dbg_cfg);
+
+  RingBagConfig rb_cfg;
+  rb_cfg.enabled = ros_node_->declare_parameter<bool>("enable_ring_bag", false);
+  rb_cfg.output_dir = ros_node_->declare_parameter<std::string>("ring_bag_dir", "bags/ring");
+  rb_cfg.pre_buffer_sec = ros_node_->declare_parameter<double>("ring_bag_pre_sec", 3.0);
+  rb_cfg.post_hold_sec = ros_node_->declare_parameter<double>("ring_bag_post_sec", 3.0);
+  rb_cfg.max_pre_buffer_mb = ros_node_->declare_parameter<double>("ring_bag_max_mb", 256.0);
+  rb_cfg.min_free_disk_gb = ros_node_->declare_parameter<double>("ring_bag_min_free_gb", 2.0);
+  rb_cfg.fps = ros_node_->declare_parameter<double>("ring_bag_fps", 30.0);
+  ring_bag_ = std::make_unique<RingBagRecorder>(rb_cfg);
+
   camera_ = std::make_unique<camera::Camera>(app_config.camera);
   utils::logger()->info("[{}] 相机初始化完成 (type={})", app_tag_, camera_->camera_type());
 
@@ -107,18 +128,28 @@ void DirectAutoAimApp::start_threads()
   if (planner_) {
     planner_thread_ = std::thread(&DirectAutoAimApp::planner_loop, this);
   }
-  if (enable_visualization_) {
+  if (enable_visualization_ || (debug_stream_ && debug_stream_->enabled())) {
     visualization_thread_ = std::thread(&DirectAutoAimApp::visualization_loop, this);
   }
 }
 
 void DirectAutoAimApp::join_threads()
 {
-  if (planner_thread_.joinable()) {
+  const bool joined_planner = planner_thread_.joinable();
+  if (joined_planner) {
     planner_thread_.join();
+  }
+  // 严格在规划线程完全退出后仅一次连发 mode=0 安全停控包，确保最后离开串口的必为停控帧
+  if (joined_planner && gimbal_) {
+    const bool has_state = gimbal_->has_fresh_state(state_timeout_sec_);
+    const auto gs = has_state ? gimbal_->state() : io::GimbalState{};
+    gimbal_->send_safe_stop(3, has_state ? gs.yaw : 0.0f, has_state ? gs.pitch : 0.0f);
   }
   if (visualization_thread_.joinable()) {
     visualization_thread_.join();
+  }
+  if (ring_bag_) {
+    ring_bag_->stop_and_join();
   }
 }
 
@@ -130,6 +161,8 @@ int DirectAutoAimApp::run()
 
   std::string last_state = tracker_->state();
   const bool is_mindvision = (camera_ && camera_->camera_type() == "mindvision");
+  auto detect_fps_tick = std::chrono::steady_clock::now();
+  int detect_fps_frames = 0;
 
   // EKF 重投影动态 ROI 缓存（与 sentry_node 同源：detecting / tracking / 短暂 temp_lost <= 3 帧维持）
   std::optional<tracker::TargetVariant> latest_roi_target;
@@ -213,6 +246,27 @@ int DirectAutoAimApp::run()
     auto targets = tracker_->track(armor_list, timestamp);
 
     const std::string post_track_state = tracker_->state();
+    ++detect_fps_frames;
+    {
+      const auto now_fps = std::chrono::steady_clock::now();
+      const double el = std::chrono::duration<double>(now_fps - detect_fps_tick).count();
+      if (el >= 0.5) {
+        detect_fps_.store(static_cast<double>(detect_fps_frames) / el, std::memory_order_relaxed);
+        detect_fps_frames = 0;
+        detect_fps_tick = now_fps;
+      }
+    }
+
+    if (ring_bag_ && ring_bag_->enabled()) {
+      cv::Mat raw_bgr;
+      if (is_mindvision && img.channels() == 3) {
+        cv::cvtColor(img, raw_bgr, cv::COLOR_RGB2BGR);
+      } else {
+        raw_bgr = img;
+      }
+      ring_bag_->push_frame(raw_bgr, timestamp, orientation, post_track_state != "lost");
+    }
+
     if (
       !targets.empty() &&
       (post_track_state == "tracking" || post_track_state == "detecting" ||
@@ -260,7 +314,10 @@ int DirectAutoAimApp::run()
       target_queue_.push(std::nullopt);
     }
 
-    if (enable_visualization_) {
+    // 无头压缩流模式下提前按目标 fps 节流，跳过 85% 冗余重投影与 HUD 绘制；零订阅时完全零开销
+    const bool need_debug_stream =
+      enable_visualization_ || (debug_stream_ && debug_stream_->should_publish_image_now());
+    if (need_debug_stream) {
       debug_packet.has_state = gimbal_->has_fresh_state(state_timeout_sec_);
       if (debug_packet.has_state) {
         debug_packet.bullet_speed = gimbal_->state().bullet_speed;
@@ -340,6 +397,9 @@ void DirectAutoAimApp::request_stop()
   if (!quit_.exchange(true)) {
     target_queue_.shutdown();
     visualization_queue_.shutdown();
+    if (ring_bag_) {
+      ring_bag_->request_stop();
+    }
     if (gimbal_) {
       gimbal_->stop();
     }
@@ -352,14 +412,18 @@ void DirectAutoAimApp::request_stop()
 
 void DirectAutoAimApp::visualization_loop()
 {
-  utils::logger()->info("[{}] 可视化线程启动", app_tag_);
+  utils::logger()->info(
+    "[{}] 调试渲染线程启动 (local_window={}, compressed_stream={})",
+    app_tag_, enable_visualization_, debug_stream_ && debug_stream_->enabled());
   bool window_created = false;
-  try {
-    cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
-    window_created = true;
-  } catch (const cv::Exception & e) {
-    utils::logger()->error("[{}] 创建可视化窗口失败: {}", app_tag_, e.what());
-    return;
+  if (enable_visualization_) {
+    try {
+      cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
+      window_created = true;
+    } catch (const cv::Exception & e) {
+      utils::logger()->error("[{}] 创建可视化窗口失败，降级仅保留按需压缩流: {}", app_tag_, e.what());
+      window_created = false;
+    }
   }
 
   auto last_fps_tick = std::chrono::steady_clock::now();
@@ -375,6 +439,10 @@ void DirectAutoAimApp::visualization_loop()
     if (!packet.valid || packet.rgb_image.empty()) {
       break;
     }
+    const bool want_stream = debug_stream_ && debug_stream_->has_image_subscribers();
+    if (!window_created && !want_stream) {
+      continue;
+    }
 
     try {
       ++fps_frames;
@@ -386,7 +454,9 @@ void DirectAutoAimApp::visualization_loop()
         last_fps_tick = now;
       }
 
-      cv::Mat canvas = packet.rgb_image.clone();
+      // 单次 RGB->BGR 转换兼作独立画布拷贝，统一本地窗口与 JPEG 编码的 BGR 通道序（零红蓝反色）
+      cv::Mat canvas;
+      cv::cvtColor(packet.rgb_image, canvas, cv::COLOR_RGB2BGR);
       const int frame_index = visualization_frame_counter_.fetch_add(1) + 1;
       const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
       detector_->visualize_results(canvas, packet.reprojected_armors, dynamic_center, frame_index);
@@ -436,20 +506,26 @@ void DirectAutoAimApp::visualization_loop()
         }
       }
 
-      cv::imshow(visualization_window_name_, canvas);
-      const int key = cv::waitKey(1);
-      if (key == 'q' || key == 'Q' || key == 27) {
-        utils::logger()->info("[{}] 可视化窗口收到退出键，正在停止...", app_tag_);
-        request_stop();
-        break;
+      if (want_stream) {
+        debug_stream_->maybe_publish_bgr(canvas);
       }
-      const double visible = cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE);
-      if (visible >= 1.0) {
-        window_seen_visible = true;
-      } else if (window_seen_visible && visible < 1.0) {
-        utils::logger()->info("[{}] 可视化窗口已关闭，正在停止...", app_tag_);
-        request_stop();
-        break;
+
+      if (window_created) {
+        cv::imshow(visualization_window_name_, canvas);
+        const int key = cv::waitKey(1);
+        if (key == 'q' || key == 'Q' || key == 27) {
+          utils::logger()->info("[{}] 可视化窗口收到退出键，正在停止...", app_tag_);
+          request_stop();
+          break;
+        }
+        const double visible = cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE);
+        if (visible >= 1.0) {
+          window_seen_visible = true;
+        } else if (window_seen_visible && visible < 1.0) {
+          utils::logger()->info("[{}] 可视化窗口已关闭，正在停止...", app_tag_);
+          request_stop();
+          break;
+        }
       }
     } catch (const std::exception & e) {
       utils::logger()->warn("[{}] 可视化帧处理失败: {}", app_tag_, e.what());
@@ -480,6 +556,53 @@ void DirectAutoAimApp::planner_loop()
     next_tick += kPlanPeriod;
   };
 
+  auto plan_fps_tick = std::chrono::steady_clock::now();
+  int plan_fps_frames = 0;
+  auto last_idle_hb = std::chrono::steady_clock::time_point{};
+  const double hb_hz = gimbal_ ? gimbal_->tx_heartbeat_hz() : 0.0;
+
+  auto publish_health_if_needed = [this]() {
+    if (!debug_stream_ || !debug_stream_->should_publish_health_now()) return;
+    NodeHealthSnapshot snap;
+    snap.node_name = ros_node_name_;
+    snap.detect_fps = detect_fps_.load(std::memory_order_relaxed);
+    snap.plan_fps = plan_fps_.load(std::memory_order_relaxed);
+    if (ring_bag_) {
+      const auto rs = ring_bag_->status();
+      snap.ring_bag_enabled = rs.enabled;
+      snap.ring_bag_recording = rs.recording;
+      snap.ring_bag_total_bags = rs.total_bags;
+      snap.ring_bag_free_gb = rs.free_disk_gb;
+    }
+    if (gimbal_) {
+      const auto gs = gimbal_->stats();
+      snap.serial_present = true;
+      snap.serial_connected = gs.connected;
+      snap.serial_rx_ok = gs.rx_ok;
+      snap.serial_rx_err = gs.rx_err;
+      snap.serial_tx_ok = gs.tx_ok;
+      snap.serial_tx_err = gs.tx_err;
+      snap.serial_reconnects = gs.reconnect_count;
+    }
+    debug_stream_->maybe_publish_health(snap);
+  };
+
+  auto maybe_send_idle_heartbeat = [this, &last_idle_hb, hb_hz](bool has_fresh_state) {
+    if (!gimbal_ || hb_hz <= 0.0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (
+      last_idle_hb.time_since_epoch().count() != 0 &&
+      std::chrono::duration<double>(now - last_idle_hb).count() < (1.0 / hb_hz)) {
+      return;
+    }
+    last_idle_hb = now;
+    const auto gs = has_fresh_state ? gimbal_->state() : io::GimbalState{};
+    const float hold_yaw = (has_fresh_state && std::isfinite(gs.yaw)) ? gs.yaw : 0.0f;
+    const float hold_pitch = (has_fresh_state && std::isfinite(gs.pitch)) ? gs.pitch : 0.0f;
+    // 空闲/异常心跳严格只发 mode=0，任何情况（含 camera_uncalibrated_）绝不置控制/开火位
+    gimbal_->send(false, false, hold_yaw, 0.0f, 0.0f, hold_pitch, 0.0f, 0.0f);
+  };
+
   while (!quit_.load()) {
     if (g_direct_stop_requested.load() || !rclcpp::ok()) {
       break;
@@ -491,17 +614,33 @@ void DirectAutoAimApp::planner_loop()
       continue;
     }
 
-    // 串口状态超时/断流 fail-closed：清空陈旧目标与选板缓存，防重连瞬间长跨度外推
+    ++plan_fps_frames;
+    {
+      const auto now_fps = std::chrono::steady_clock::now();
+      const double el = std::chrono::duration<double>(now_fps - plan_fps_tick).count();
+      if (el >= 0.5) {
+        plan_fps_.store(static_cast<double>(plan_fps_frames) / el, std::memory_order_relaxed);
+        plan_fps_frames = 0;
+        plan_fps_tick = now_fps;
+      }
+    }
+    publish_health_if_needed();
+
+    // 串口状态超时/断流 fail-closed：清空陈旧目标与选板缓存，并周期发送 mode=0 安全停控心跳
     if (!gimbal_->has_fresh_state(state_timeout_sec_)) {
       target_queue_.clear();
       planner_->plan(std::optional<tracker::TargetVariant>{std::nullopt}, 0.0);
       last_cmd_control_.store(false);
       last_cmd_fire_.store(false);
+      maybe_send_idle_heartbeat(false);
       sleep_next_tick();
       continue;
     }
 
     if (target_queue_.empty()) {
+      last_cmd_control_.store(false);
+      last_cmd_fire_.store(false);
+      maybe_send_idle_heartbeat(true);
       sleep_next_tick();
       continue;
     }
@@ -655,6 +794,9 @@ void DirectAutoAimApp::planner_loop()
         }
       }
       debug_pub_->publish(msg);
+      if (ring_bag_ && ring_bag_->enabled()) {
+        ring_bag_->push_debug(msg);
+      }
     }
 
     if (target_pub_ && target.has_value()) {
@@ -674,6 +816,9 @@ void DirectAutoAimApp::planner_loop()
       }, target.value());
       if (valid_target_msg) {
         target_pub_->publish(target_msg);
+        if (ring_bag_ && ring_bag_->enabled()) {
+          ring_bag_->push_target(target_msg);
+        }
       }
     }
 

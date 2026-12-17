@@ -2,10 +2,11 @@
 """轻量无头远程自瞄 Web 监控面板（零第三方 Web 框架依赖，仅用标准库 + rclpy + cv2）。
 
 运行于车机或同网段调试机，未启动时对自瞄主节点零 CPU/内存开销；
-启动后订阅 /debug、/target 与可选图像话题（默认 /image_raw），提供：
-  - http://<host>:<port>/           实时暗黑仪表盘（MJPEG 画面 + 10 Hz JSON 遥测）
-  - http://<host>:<port>/video.mjpg MJPEG 视频流（支持降采样缩放与 JPEG 质量限流）
-  - http://<host>:<port>/api/state  最新控制/火控/目标 JSON 状态快照
+启动后订阅 /debug、/target、/autoaim/health 与按需压缩调试图像话题（默认 /debug/image/compressed，
+亦可通过 --image-topic /image_raw --image-type raw 兼容原始图像流），提供：
+  - http://<host>:<port>/           实时暗黑仪表盘（MJPEG 画面 + 10 Hz JSON 遥测 + 节点健康）
+  - http://<host>:<port>/video.mjpg MJPEG 视频流（CompressedImage 零重编码透传；无浏览器零编码）
+  - http://<host>:<port>/api/state  最新控制/火控/目标/节点健康 JSON 状态快照
 """
 
 from __future__ import annotations
@@ -89,8 +90,22 @@ async function poll() {
       ['开火占比', fmt(d.fire_rate * 100, 1) + '%'],
       ['目标 XYZ (m)', `${fmt(d.target_x,2)}, ${fmt(d.target_y,2)}, ${fmt(d.target_z,2)}`],
       ['图像帧率 (Hz)', fmt(d.image_fps, 1)],
+      ['检测/规划 FPS', d.health ? `${fmt(d.health.detect_fps,1)} / ${fmt(d.health.plan_fps,1)}` : '-'],
+      ['主节点内存 (MB)', d.health ? fmt(d.health.rss_mb, 1) : '-'],
+      ['串口/链路', d.health && d.health.serial ? (d.health.serial.present ? `${d.health.serial.connected ? 'OK' : 'DOWN'} (err:${d.health.serial.rx_err}/${d.health.serial.tx_err} rc:${d.health.serial.reconnects})` : (d.health.serial.connected ? 'BRIDGE OK' : 'BRIDGE WAIT')) : '-'],
+      ['RingBag 录包', d.health && d.health.ring_bag ? (d.health.ring_bag.enabled ? `${d.health.ring_bag.recording ? 'REC' : 'IDLE'} (bags:${d.health.ring_bag.total_bags} free:${fmt(d.health.ring_bag.free_gb,1)}G)` : 'OFF') : '-'],
     ];
-    elM.innerHTML = rows.map(([k,v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join('');
+    elM.replaceChildren();
+    for (const [k, v] of rows) {
+      const dk = document.createElement('div');
+      dk.className = 'k';
+      dk.textContent = String(k);
+      const dv = document.createElement('div');
+      dv.className = 'v';
+      dv.textContent = String(v);
+      elM.appendChild(dk);
+      elM.appendChild(dv);
+    }
   } catch (e) {
     elS.innerHTML = '<span class="badge warn">连接中断</span>';
   }
@@ -103,18 +118,79 @@ poll();
 """
 
 
+MAX_MJPEG_CLIENTS = 6
+
+
+def _finite_float(v: Any, default: float = 0.0) -> float:
+  try:
+    f = float(v)
+    return f if math.isfinite(f) else default
+  except (TypeError, ValueError):
+    return default
+
+
+def _safe_int(v: Any, default: int = 0) -> int:
+  try:
+    return int(v)
+  except (TypeError, ValueError):
+    return default
+
+
+def sanitize_health_payload(raw_json: str) -> dict[str, Any] | None:
+  """严格解析并按白名单清洗 /autoaim/health JSON，拒绝 NaN/Infinity 与非法字段类型。"""
+  def _reject_const(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+  try:
+    parsed = json.loads(raw_json, parse_constant=_reject_const)
+  except Exception:
+    return None
+  if not isinstance(parsed, dict):
+    return None
+
+  rb = parsed.get("ring_bag") if isinstance(parsed.get("ring_bag"), dict) else {}
+  ser = parsed.get("serial") if isinstance(parsed.get("serial"), dict) else {}
+  return {
+    "node": str(parsed.get("node", ""))[:64],
+    "detect_fps": _finite_float(parsed.get("detect_fps", 0.0)),
+    "plan_fps": _finite_float(parsed.get("plan_fps", 0.0)),
+    "rss_mb": _finite_float(parsed.get("rss_mb", 0.0)),
+    "vis_dropped": _safe_int(parsed.get("vis_dropped", 0)),
+    "ring_bag": {
+      "enabled": bool(rb.get("enabled", False)),
+      "recording": bool(rb.get("recording", False)),
+      "total_bags": _safe_int(rb.get("total_bags", 0)),
+      "free_gb": _finite_float(rb.get("free_gb", -1.0), -1.0),
+    },
+    "serial": {
+      "present": bool(ser.get("present", False)),
+      "connected": bool(ser.get("connected", False)),
+      "rx_ok": _safe_int(ser.get("rx_ok", 0)),
+      "rx_err": _safe_int(ser.get("rx_err", 0)),
+      "tx_ok": _safe_int(ser.get("tx_ok", 0)),
+      "tx_err": _safe_int(ser.get("tx_err", 0)),
+      "reconnects": _safe_int(ser.get("reconnects", 0)),
+    },
+  }
+
+
 class MonitorState:
   """线程安全遥测与最新 JPEG 帧共享容器。"""
 
-  def __init__(self, max_width: int, jpeg_quality: int) -> None:
+  def __init__(self, max_width: int, jpeg_quality: int, max_clients: int = MAX_MJPEG_CLIENTS) -> None:
     self._lock = threading.Lock()
     self._cond = threading.Condition(self._lock)
     self._max_width = max_width
     self._jpeg_quality = jpeg_quality
+    self._max_clients = max(1, int(max_clients))
     self._jpeg_bytes: bytes | None = None
     self._frame_seq = 0
     self._img_ts: list[float] = []
     self._debug_stamp = 0.0
+    self._active_mjpeg_clients = 0
+    self._last_client_disconnect = 0.0
+    self._health: dict[str, Any] | None = None
+    self._health_stamp = 0.0
     self._data: dict[str, Any] = {
       "enable_control": False,
       "fire": False,
@@ -166,16 +242,91 @@ class MonitorState:
       self._data["target_y"] = float(msg.y) if math.isfinite(float(msg.y)) else 0.0
       self._data["target_z"] = float(msg.z) if math.isfinite(float(msg.z)) else 0.0
 
-  def update_image_bgr(self, bgr: np.ndarray) -> None:
+  def try_connect_client(self) -> bool:
+    with self._lock:
+      if self._active_mjpeg_clients >= self._max_clients:
+        return False
+      self._active_mjpeg_clients += 1
+      return True
+
+  def client_connected(self) -> None:
+    with self._lock:
+      self._active_mjpeg_clients += 1
+
+  def client_disconnected(self) -> None:
+    with self._lock:
+      self._active_mjpeg_clients = max(0, self._active_mjpeg_clients - 1)
+      if self._active_mjpeg_clients == 0:
+        self._last_client_disconnect = time.monotonic()
+
+  def active_clients(self) -> int:
+    with self._lock:
+      return self._active_mjpeg_clients
+
+  def want_image_subscription(self, grace_s: float = 2.0) -> bool:
+    with self._lock:
+      if self._active_mjpeg_clients > 0:
+        return True
+      if self._last_client_disconnect > 0.0 and (time.monotonic() - self._last_client_disconnect) < grace_s:
+        return True
+      return False
+
+  def notify_shutdown(self) -> None:
+    with self._cond:
+      self._cond.notify_all()
+
+  def update_health_json(self, raw_json: str) -> bool:
+    cleaned = sanitize_health_payload(raw_json)
+    if cleaned is None:
+      return False
+    with self._lock:
+      self._health = cleaned
+      self._health_stamp = time.monotonic()
+    return True
+
+  def update_compressed_jpeg(self, fmt: str, data: bytes) -> bool:
+    if not data:
+      return False
+    fmt_low = str(fmt).lower()
+    if "jpeg" not in fmt_low and "jpg" not in fmt_low:
+      # 非 JPEG（如 png）仅在有活跃客户端时解码重编码
+      if self.active_clients() == 0:
+        return False
+      arr = np.frombuffer(data, dtype=np.uint8)
+      bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+      self.update_image_bgr(bgr)
+      return bgr is not None
+    # JPEG 零重编码透传
+    now = time.monotonic()
+    with self._cond:
+      self._jpeg_bytes = bytes(data)
+      self._frame_seq += 1
+      self._img_ts.append(now)
+      cutoff = now - 2.0
+      while self._img_ts and self._img_ts[0] < cutoff:
+        self._img_ts.pop(0)
+      self._cond.notify_all()
+    return True
+
+  def update_image_bgr(self, bgr: np.ndarray | None) -> bool:
     if bgr is None or bgr.size == 0:
-      return
+      return False
+    # 原始 Image 模式：无浏览器客户端观看 /video.mjpg 时跳过缩放与 JPEG 编码（零 CPU 浪费）
+    if self.active_clients() == 0:
+      now = time.monotonic()
+      with self._lock:
+        self._img_ts.append(now)
+        cutoff = now - 2.0
+        while self._img_ts and self._img_ts[0] < cutoff:
+          self._img_ts.pop(0)
+      return False
     h, w = bgr.shape[:2]
     if self._max_width > 0 and w > self._max_width:
       scale = self._max_width / float(w)
       bgr = cv2.resize(bgr, (self._max_width, max(1, int(round(h * scale)))), interpolation=cv2.INTER_AREA)
     ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self._jpeg_quality])
     if not ok:
-      return
+      return False
     now = time.monotonic()
     with self._cond:
       self._jpeg_bytes = buf.tobytes()
@@ -185,12 +336,16 @@ class MonitorState:
       while self._img_ts and self._img_ts[0] < cutoff:
         self._img_ts.pop(0)
       self._cond.notify_all()
+    return True
 
   def snapshot(self) -> dict[str, Any]:
     now = time.monotonic()
     with self._lock:
       out = dict(self._data)
       out["debug_age_s"] = (now - self._debug_stamp) if self._debug_stamp > 0.0 else 999.0
+      out["health_age_s"] = (now - self._health_stamp) if self._health_stamp > 0.0 else 999.0
+      out["health"] = self._health
+      out["active_clients"] = self._active_mjpeg_clients
       cutoff = now - 2.0
       while self._img_ts and self._img_ts[0] < cutoff:
         self._img_ts.pop(0)
@@ -236,37 +391,48 @@ def make_handler(state: MonitorState, stop_event: threading.Event, max_fps: floa
     def do_GET(self) -> None:
       if self.path in ("/", "/index.html"):
         body = HTML_PAGE.encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+          self.send_response(HTTPStatus.OK)
+          self.send_header("Content-Type", "text/html; charset=utf-8")
+          self.send_header("Content-Length", str(len(body)))
+          self.end_headers()
+          self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+          return
         return
 
       if self.path == "/api/state":
-        body = json.dumps(state.snapshot()).encode("utf-8")
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        body = json.dumps(state.snapshot(), allow_nan=False).encode("utf-8")
+        try:
+          self.send_response(HTTPStatus.OK)
+          self.send_header("Content-Type", "application/json")
+          self.send_header("Cache-Control", "no-store")
+          self.send_header("Content-Length", str(len(body)))
+          self.end_headers()
+          self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+          return
         return
 
       if self.path == "/video.mjpg":
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Age", "0")
-        self.send_header("Cache-Control", "no-cache, private")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=FRAME")
-        self.end_headers()
-        seq = 0
-        last_sent = 0.0
+        if not state.try_connect_client():
+          self.send_error(HTTPStatus.SERVICE_UNAVAILABLE, "Too many active MJPEG clients")
+          return
         try:
+          self.connection.settimeout(3.0)
+          self.send_response(HTTPStatus.OK)
+          self.send_header("Age", "0")
+          self.send_header("Cache-Control", "no-cache, private")
+          self.send_header("Pragma", "no-cache")
+          self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=FRAME")
+          self.end_headers()
+          seq = 0
+          last_sent = 0.0
           while not stop_event.is_set():
-            seq, frame = state.wait_frame(seq, timeout_s=0.5)
-            if frame is None:
+            new_seq, frame = state.wait_frame(seq, timeout_s=0.5)
+            if new_seq == seq or frame is None:
               continue
+            seq = new_seq
             now = time.monotonic()
             if min_period > 0.0 and (now - last_sent) < min_period:
               continue
@@ -278,8 +444,10 @@ def make_handler(state: MonitorState, stop_event: threading.Event, max_fps: floa
               + frame
               + b"\r\n"
             )
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
           return
+        finally:
+          state.client_disconnected()
         return
 
       self.send_error(HTTPStatus.NOT_FOUND)
@@ -287,15 +455,32 @@ def make_handler(state: MonitorState, stop_event: threading.Event, max_fps: floa
   return Handler
 
 
+def resolve_image_mode(image_topic: str, image_type: str) -> str:
+  if image_type in ("compressed", "raw"):
+    return image_type
+  return "compressed" if image_topic.rstrip("/").endswith("/compressed") else "raw"
+
+
 def main() -> int:
   parser = argparse.ArgumentParser(description="ITL_AutoAim 轻量无头远程 Web 监控面板")
   parser.add_argument("--host", default="0.0.0.0", help="监听地址 (默认 0.0.0.0)")
   parser.add_argument("--port", type=int, default=8088, help="HTTP 端口 (默认 8088)")
-  parser.add_argument("--image-topic", default="/image_raw", help="图像话题 (默认 /image_raw)")
+  parser.add_argument(
+    "--image-topic",
+    default="/debug/image/compressed",
+    help="图像话题 (默认 /debug/image/compressed，亦可指定 /image_raw)",
+  )
+  parser.add_argument(
+    "--image-type",
+    choices=["auto", "compressed", "raw"],
+    default="auto",
+    help="图像消息类型 (auto 按后缀 /compressed 自动判断)",
+  )
   parser.add_argument("--debug-topic", default="/debug", help="Debug 话题 (默认 /debug)")
   parser.add_argument("--target-topic", default="/target", help="Target 话题 (默认 /target)")
-  parser.add_argument("--max-width", type=int, default=720, help="推送图像最大宽度 px (0=原尺寸)")
-  parser.add_argument("--jpeg-quality", type=int, default=70, help="JPEG 压缩质量 1-100 (默认 70)")
+  parser.add_argument("--health-topic", default="/autoaim/health", help="健康 JSON 话题 (默认 /autoaim/health)")
+  parser.add_argument("--max-width", type=int, default=720, help="raw 模式推送图像最大宽度 px (0=原尺寸)")
+  parser.add_argument("--jpeg-quality", type=int, default=70, help="raw 模式 JPEG 压缩质量 1-100 (默认 70)")
   parser.add_argument("--max-fps", type=float, default=15.0, help="MJPEG 最大推送帧率 Hz (默认 15)")
   args = parser.parse_args()
 
@@ -303,13 +488,15 @@ def main() -> int:
   from rclpy.node import Node
   from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
   from autoaim_msgs.msg import Debug, Target
-  from sensor_msgs.msg import Image
+  from sensor_msgs.msg import CompressedImage, Image
+  from std_msgs.msg import String
 
   state = MonitorState(max_width=args.max_width, jpeg_quality=max(10, min(95, args.jpeg_quality)))
   stop_event = threading.Event()
 
   def _on_sig(_signum: int, _frame: Any) -> None:
     stop_event.set()
+    state.notify_shutdown()
 
   rclpy.init()
   # 在 rclpy.init() 之后注册信号处理器，防止被 rclpy 默认 SIGINT 覆盖导致非零退出码
@@ -321,14 +508,52 @@ def main() -> int:
     history=HistoryPolicy.KEEP_LAST,
     depth=5,
   )
-  node.create_subscription(Debug, args.debug_topic, state.update_debug, 10)
-  node.create_subscription(Target, args.target_topic, state.update_target, 10)
+
+  def _safe_cb(fn: Any) -> Any:
+    def _wrapped(msg: Any) -> None:
+      try:
+        fn(msg)
+      except Exception:
+        return
+    return _wrapped
+
+  node.create_subscription(Debug, args.debug_topic, _safe_cb(state.update_debug), 10)
+  node.create_subscription(Target, args.target_topic, _safe_cb(state.update_target), 10)
   node.create_subscription(
-    Image,
-    args.image_topic,
-    lambda m: state.update_image_bgr(decode_ros_image(m)),
-    qos_best_effort,
+    String, args.health_topic, _safe_cb(lambda m: state.update_health_json(m.data)), 5
   )
+
+  img_mode = resolve_image_mode(args.image_topic, args.image_type)
+  # 按需动态订阅图像话题：无浏览器连接 /video.mjpg 时彻底销毁订阅，令主节点 has_image_subscribers()==0，
+  # 实现全链路“无浏览器零重投影、零 HUD 绘制、零 JPEG 编码”。
+  image_sub: Any = None
+
+  def _sync_image_subscription() -> None:
+    nonlocal image_sub
+    want = state.want_image_subscription(grace_s=2.0)
+    if want and image_sub is None:
+      if img_mode == "compressed":
+        image_sub = node.create_subscription(
+          CompressedImage,
+          args.image_topic,
+          _safe_cb(lambda m: state.update_compressed_jpeg(m.format, bytes(m.data))),
+          qos_best_effort,
+        )
+      else:
+        def _on_raw(m: Any) -> None:
+          if state.active_clients() == 0:
+            return
+          state.update_image_bgr(decode_ros_image(m))
+
+        image_sub = node.create_subscription(
+          Image, args.image_topic, _safe_cb(_on_raw), qos_best_effort
+        )
+    elif not want and image_sub is not None:
+      try:
+        node.destroy_subscription(image_sub)
+      except Exception:
+        pass
+      image_sub = None
 
   server = ThreadingHTTPServer(
     (args.host, args.port), make_handler(state, stop_event, args.max_fps)
@@ -339,16 +564,24 @@ def main() -> int:
 
   print(
     f"[web_monitor] 运行中: http://{args.host}:{args.port}/ "
-    f"(image={args.image_topic}, debug={args.debug_topic}, target={args.target_topic})",
+    f"(image={args.image_topic}[{img_mode}, on-demand], debug={args.debug_topic}, "
+    f"target={args.target_topic}, health={args.health_topic})",
     flush=True,
   )
   try:
     while rclpy.ok() and not stop_event.is_set():
+      _sync_image_subscription()
       rclpy.spin_once(node, timeout_sec=0.1)
   except KeyboardInterrupt:
     pass
   finally:
     stop_event.set()
+    state.notify_shutdown()
+    if image_sub is not None:
+      try:
+        node.destroy_subscription(image_sub)
+      except Exception:
+        pass
     server.shutdown()
     server.server_close()
     node.destroy_node()

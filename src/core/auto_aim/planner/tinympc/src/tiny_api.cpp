@@ -104,8 +104,10 @@ int tiny_setup(TinySolver** solverp,
     work->gl = tinyMatrix::Zero(nx, N);
     work->yl = tinyMatrix::Zero(nu, N-1);
 
-    work->Q = (Q + rho * tinyMatrix::Identity(nx, nx)).diagonal();
-    work->R = (R + rho * tinyMatrix::Identity(nu, nu)).diagonal();
+    // Store original Q/R diagonals in work; tiny_precompute_and_set_cache adds rho*I once
+    // to form Q1 = Q + rho*I and R1 = R + rho*I for the augmented Lagrangian Riccati cache.
+    work->Q = Q.diagonal();
+    work->R = R.diagonal();
     work->Adyn = Adyn; // State transition matrix
     work->Bdyn = Bdyn; // Input matrix
     work->fdyn = fdyn; // Affine offset vector

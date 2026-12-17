@@ -22,8 +22,10 @@
 #include "app_config/app_config.hpp"
 #include "bridge_time_sync.hpp"
 #include "camera.hpp"
+#include "debug_stream.hpp"
 #include "detect_node.hpp"
 #include "imu_snapshot_buffer.hpp"
+#include "ring_bag_recorder.hpp"
 #include "self_velocity_estimator.hpp"
 #include "solver_node.hpp"
 #include "thread_safe_queue.hpp"
@@ -118,6 +120,9 @@ private:
   rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr record_imu_pub_;
   rclcpp::Subscription<autoaim_msgs::msg::GimbalState>::SharedPtr gimbal_state_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  // 声明在 ros_node_ 之后，保证析构先释放 publisher 再释放 node
+  std::unique_ptr<DebugStreamPublisher> debug_stream_;
+  std::unique_ptr<RingBagRecorder> ring_bag_;
 
   tools::ThreadSafeQueue<DebugPacket, true> visualization_queue{2};
   tools::ThreadSafeQueue<RecordPacket, true> record_queue_{2};
@@ -149,6 +154,8 @@ private:
   std::atomic<std::uint64_t> record_published_frames_{0};
   std::atomic<bool> last_cmd_control_{false};
   std::atomic<bool> last_cmd_fire_{false};
+  std::atomic<double> detect_fps_{0.0};
+  std::atomic<double> plan_fps_{0.0};
 
   // 图像<->IMU 偏移标定缓存：检测线程写入同帧 (raw_armor_yaw, raw_gimbal_yaw) 与单调帧序号，
   // planner_loop 按帧序号消费，保证每个真实视觉帧仅在首次下发 /debug 时置 raw_armor_valid=true。

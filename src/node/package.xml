@@ -23,6 +23,8 @@
   <depend>geometry_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>std_msgs</depend>
+  <depend>rosbag2_cpp</depend>
+  <depend>rosbag2_storage</depend>
 
   <build_depend>OpenCV</build_depend>
   <exec_depend>OpenCV</exec_depend>

@@ -22,6 +22,32 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(rosbag2_cpp REQUIRED)
+find_package(rosbag2_storage REQUIRED)
+
+add_library(pipeline_ops STATIC
+  src/debug_stream.cpp
+  src/ring_bag_recorder.cpp
+)
+
+target_include_directories(pipeline_ops PUBLIC
+  include
+)
+
+ament_target_dependencies(pipeline_ops
+  rclcpp
+  Eigen3
+  utils
+  autoaim_msgs
+  sensor_msgs
+  std_msgs
+  rosbag2_cpp
+  rosbag2_storage
+)
+
+target_link_libraries(pipeline_ops
+  ${OpenCV_LIBS}
+)
 
 add_library(direct_autoaim_app STATIC
   src/direct_app.cpp
@@ -40,10 +66,13 @@ ament_target_dependencies(direct_autoaim_app
   app_config
   serial
   autoaim_msgs
+  sensor_msgs
+  std_msgs
 )
 
 target_link_libraries(direct_autoaim_app
   ${OpenCV_LIBS}
+  pipeline_ops
   deveice::deveice
   auto_aim::auto_aim
   app_config::app_config
@@ -90,6 +119,7 @@ ament_target_dependencies(sentry_node
 
 target_link_libraries(sentry_node
   ${OpenCV_LIBS}
+  pipeline_ops
   deveice::deveice
   auto_aim::auto_aim
   app_config::app_config
@@ -118,6 +148,25 @@ if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)
+
+  add_executable(test_ring_bag_recorder test/test_ring_bag_recorder.cpp)
+  target_include_directories(test_ring_bag_recorder PRIVATE include)
+  target_link_libraries(test_ring_bag_recorder pipeline_ops)
+  ament_target_dependencies(test_ring_bag_recorder
+    rclcpp
+    Eigen3
+    autoaim_msgs
+    sensor_msgs
+    std_msgs
+    rosbag2_cpp
+    rosbag2_storage
+  )
+  add_test(NAME test_ring_bag_recorder COMMAND test_ring_bag_recorder)
+
+  install(TARGETS test_ring_bag_recorder
+    RUNTIME DESTINATION lib/${PROJECT_NAME}
+  )
+
   ament_lint_auto_find_test_dependencies()
 endif()
 

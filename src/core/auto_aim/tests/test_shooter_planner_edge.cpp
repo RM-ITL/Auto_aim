@@ -756,7 +756,7 @@ void test_checkfire_same_clock_with_nonzero_delay(const std::string & config_pat
     p.world_spherical.yaw = ypd[0];
     p.world_spherical.pitch = ypd[1];
     p.world_spherical.distance = ypd[2];
-    p.world_orientation.yaw = M_PI;
+    p.world_orientation.yaw = 0.0;  // ITL 约定：x=+3 处 yaw=0 正对相机
     p.world_orientation.pitch = 15.0 * M_PI / 180.0;
     p.world_orientation.roll = 0.0;
     Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
@@ -836,7 +836,7 @@ void test_checkfire_same_clock_with_nonzero_delay(const std::string & config_pat
     p_pi.world_spherical.yaw = ypd[0];
     p_pi.world_spherical.pitch = ypd[1];
     p_pi.world_spherical.distance = ypd[2];
-    p_pi.world_orientation.yaw = 0.0;
+    p_pi.world_orientation.yaw = M_PI;  // x=-3 处 yaw=±π 正对相机
     p_pi.world_orientation.pitch = 15.0 * M_PI / 180.0;
     Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
     predict::Target t_pi(p_pi, t0, 0.24, 4, P0);
@@ -1001,6 +1001,188 @@ void test_ypda_association_outlier_gate()
   check((t.ekf_x().head<3>() - x_before.head<3>()).norm() < 0.05, "被拦截野点不得污染滤波位置");
 }
 
+void test_tinympc_projected_solution_and_pre_aim_boundary(const std::string & config_path)
+{
+  auto app_cfg = app_config::AppConfig::load(config_path);
+  auto cfg = app_cfg.planner;
+  cfg.yaw_offset = 0.0;
+  cfg.pitch_offset = 0.0;
+  cfg.low_speed_delay_time = 0.0;
+  cfg.high_speed_delay_time = 0.0;
+  cfg.shoot_delay = 0.0;
+  cfg.plate_switch_hold_time = 0.0;
+  cfg.max_yaw_acc = 10.0;
+  cfg.max_pitch_acc = 10.0;
+
+  // 1) TinyMPC 投影解加速度硬约束 + 真实旋转前哨站 (x[7]=2.51 rad/s) 全程严守 max_acc 且无甩枪 + debug_xyza 保真
+  {
+    plan::Planner pl(cfg);
+    pl.set_compensate_compute_time(false);
+    auto op = make_static_outpost(4.0);
+    // OutpostTarget 状态布局：[cx, vx, cy, vy, cz, vz, theta, omega(x[7]), r, h1, h2]
+    const_cast<motion_model::ExtendedKalmanFilter &>(op.ekf()).x[7] = 2.51;
+    int fire_ok = 0;
+    for (int k = 0; k < 80; ++k) {
+      auto op_k = op;
+      op_k.predict(0.02 * k);
+      const auto res = pl.plan(op_k, 22.0);
+      check(res.control, "旋转前哨站投影解规划应成功");
+      check(
+        std::abs(res.yaw_acc) <= cfg.max_yaw_acc + 1e-4,
+        "TinyMPC 投影解 yaw_acc 绝不可超出 max_yaw_acc 硬约束");
+      check(
+        std::abs(res.pitch_acc) <= cfg.max_pitch_acc + 1e-4,
+        "TinyMPC 投影解 pitch_acc 绝不可超出 max_pitch_acc 硬约束");
+      check(
+        std::abs(utils::limit_rad(res.yaw - res.target_yaw)) < 0.03,
+        "旋转前哨站锁板视界投影解 yaw 必须紧贴 target_yaw，杜绝切板速度脉冲甩枪");
+      if (res.fire) ++fire_ok;
+    }
+    check(fire_ok > 50, "旋转前哨站投影解稳态应正常放行开火");
+    // 校验 debug_xyza 保持在 t_arrival 而非被 get_trajectory 推至 +0.50s
+    auto t_move = make_static_target(3.0);
+    const_cast<motion_model::ExtendedKalmanFilter &>(t_move.ekf()).x[3] = 2.0;  // v_y = 2 m/s
+    t_move.predict(0.0);
+    const auto res_move = pl.plan(t_move, 22.0);
+    check(res_move.control, "平动目标规划应成功");
+    // fly_time ≈ 0.13s -> y(t_arrival) ≈ 0.26m；若未恢复 debug_xyza 会漂到 y(t_arrival+0.5s) ≈ 1.26m
+    check(
+      std::abs(pl.debug_xyza[1]) < 0.55,
+      "get_trajectory 不得覆写 debug_xyza（应保持在 t_arrival 处）");
+  }
+
+  // 2) 中高速小陀螺动态缩窗 + PreAimBoundary（板间空档期停靠来板边界禁火 + 高低板 z_in 对齐 + 入窗即无缝接板）
+  {
+    const auto t0 = Clock::now();
+    // d=2.5m, r=0.24m, a=10 -> omega_crit=6.51, enter_degraded=10.94
+    // 取 omega = +9.5 rad/s (ratio=1.46 -> half_window ≈ 26.8° = 0.468 rad < 45°)
+    // 在 45° 对称相位下，板 0 在 +45°、板 3 在 -45°（均落出 ±26.8° 窗口）→ 必须进入 PreAimBoundary！
+    // 板 0/2 高度 z=0.05m，板 1/3 高度 z=-0.05m (h_diff=-0.10m)：omega>0 时来板是板 3（-45° 朝 -26.8° 推进）。
+    auto make_midhigh_spin = [&](double angle_at_arrival, double omega, double h_diff) {
+      solver::Armor_pose p;
+      p.id = armor_auto_aim::three;
+      p.type = armor_auto_aim::small;
+      p.world_position = {2.5 - 0.24, 0.0, 0.05};
+      const auto ypd = utils::xyz2ypd(p.world_position);
+      p.world_spherical.yaw = ypd[0];
+      p.world_spherical.pitch = ypd[1];
+      p.world_spherical.distance = ypd[2];
+      p.world_orientation.yaw = 0.0;
+      p.world_orientation.pitch = 15.0 * M_PI / 180.0;
+      Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
+      predict::Target tg(p, t0, 0.24, 4, P0);
+      tg.dual_model_enabled = false;
+      auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(tg.ekf());
+      ekf.x[0] = 2.5;
+      ekf.x[2] = 0.0;
+      ekf.x[4] = 0.05;
+      ekf.x[6] = angle_at_arrival;
+      ekf.x[7] = omega;
+      ekf.x[8] = 0.24;
+      ekf.x[9] = 0.0;
+      ekf.x[10] = h_diff;
+      tg.predict(0.0);
+      return tg;
+    };
+
+    // 正转 omega=+9.5：补偿 fly_time≈0.105s，使到达时板 0 恰好位于 +45°(+0.7854 rad)、板 3 位于 -45°
+    plan::Planner pl_pos(cfg);
+    pl_pos.set_compensate_compute_time(false);
+    const double fly_approx = 2.3 / 22.0;
+    auto tg_gap_pos = make_midhigh_spin(M_PI / 4.0 - 9.5 * fly_approx, 9.5, -0.10);
+    const auto p_gap_pos = pl_pos.plan(tg_gap_pos, 22.0);
+    check(p_gap_pos.control, "正转中高速板间空档期 PreAimBoundary 应保持有效控制");
+    check(!p_gap_pos.fire, "PreAimBoundary 停靠边界等待来板期间必须禁火");
+    // omega > 0 时来板从 delta = -half_window 进入：armor_y = -r * sin(-hw) > 0 → target_yaw > 0
+    check(p_gap_pos.target_yaw > 0.02f, "omega>0 时 PreAimBoundary 应停靠在左侧来板边界 (target_yaw > 0)");
+    check(p_gap_pos.aim_plate_index == 3, "omega>0 且板0在+45°时即将入窗的来板应为板3");
+    check(
+      std::abs(pl_pos.debug_xyza[2] - (-0.05)) < 1e-3,
+      "PreAimBoundary 应按锁存来板 (板3) 对齐真实高低板高度 z_in=-0.05m");
+
+    // 推进至板 3 刚刚进入窗口 (delta_3 ≈ -0.15 rad，远小于 enter_half≈0.42 rad)：无缝切入 NormalPlate 且允许开火
+    auto tg_enter_pos = make_midhigh_spin(M_PI / 2.0 - 0.15 - 9.5 * fly_approx, 9.5, -0.10);
+    tg_enter_pos.predict(t0 + std::chrono::milliseconds(40));
+    const auto p_enter_pos = pl_pos.plan(tg_enter_pos, 22.0);
+    check(p_enter_pos.control && p_enter_pos.aim_plate_index == 3, "板 3 入窗后应继续锁紧板 3");
+
+    // 反转 omega=-9.5：板 0 在 -45°、板 1 在 +45°（即将从 +half_window 入窗）→ armor_y = -r*sin(+hw) < 0 → target_yaw < 0
+    plan::Planner pl_neg(cfg);
+    pl_neg.set_compensate_compute_time(false);
+    auto tg_gap_neg = make_midhigh_spin(-M_PI / 4.0 + 9.5 * fly_approx, -9.5, -0.10);
+    const auto p_gap_neg = pl_neg.plan(tg_gap_neg, 22.0);
+    check(p_gap_neg.control && !p_gap_neg.fire, "反转 PreAimBoundary 应有效控台且等待期间禁火");
+    check(p_gap_neg.target_yaw < -0.02f, "omega<0 时 PreAimBoundary 应停靠在右侧来板边界 (target_yaw < 0)");
+    check(p_gap_neg.aim_plate_index == 1, "omega<0 且板0在-45°时即将入窗的来板应为板1");
+
+    // 3) shoot_delay == 0 时斜角板 (cos_inc < 0.35) 绝不可绕过 exit_plate_visible 护栏
+    plan::Planner pl_oblique(cfg);
+    pl_oblique.set_compensate_compute_time(false);
+    auto tg_oblique = make_static_target(3.0);
+    // 单板模式强制锁定板 0 并将其转到 80° 极端斜角（cos_inc ≈ 0.17 < 0.35）
+    tg_oblique.single_plate_mode = true;
+    tg_oblique.last_id = 0;
+    const_cast<motion_model::ExtendedKalmanFilter &>(tg_oblique.ekf()).x[6] = 80.0 * M_PI / 180.0;
+    tg_oblique.predict(0.0);
+    (void)pl_oblique.plan(tg_oblique, 22.0);
+    const auto p_oblique = pl_oblique.plan(tg_oblique, 22.0);
+    check(p_oblique.control && !p_oblique.fire, "shoot_delay=0 下极端斜角板 (cos<0.35) 必须禁火");
+
+    // 滞回带内 (-half_window, -enter_half) 校验：
+    // half_window ≈ 0.468 rad, enter_half ≈ 0.421 rad；把板 3 放在 delta_3 = -0.445 rad（滞回带内），
+    // pick_incoming_plate 仍必须选中板 3（不可因 2π 卷绕跳选到 90° 后的板 2）！
+    {
+      plan::Planner pl_hyst(cfg);
+      pl_hyst.set_compensate_compute_time(false);
+      // 板 0 在 +pi/2 - 0.445 ≈ +1.126 rad，板 3 在 -0.445 rad（处于 (-0.468, -0.421) 滞回带）
+      auto tg_hyst = make_midhigh_spin(M_PI / 2.0 - 0.445 - 9.5 * fly_approx, 9.5, -0.10);
+      const auto p_hyst = pl_hyst.plan(tg_hyst, 22.0);
+      check(p_hyst.control && !p_hyst.fire, "滞回带空档期应进入 PreAimBoundary 禁火等待");
+      check(p_hyst.aim_plate_index == 3, "(-hw, -enter_half) 滞回带内的最近来板 (板3) 绝不可被 2π 卷绕跳过");
+    }
+
+    // 4) TEMP_LOST 旋转目标 observed_at 不变、predicted_at 推进时 select_plate 刷新切板且 settling 正常流逝恢复开火
+    auto tl_cfg = cfg;
+    tl_cfg.plate_switch_hold_time = 0.05;
+    plan::Planner pl_tl(tl_cfg);
+    pl_tl.set_compensate_compute_time(false);
+    auto tg_tl = make_midhigh_spin(0.0, 4.0, 0.0);
+    const auto r0 = pl_tl.plan(tg_tl, 22.0);
+    check(r0.control && r0.aim_plate_index == 0, "初始应选中正对板 0");
+    // 模拟 TEMP_LOST 外推 0.40s（observed_at 不变，板 0 转至背面，板 3 转到正前方）
+    tg_tl.predict(t0 + std::chrono::milliseconds(400));
+    const auto r1 = pl_tl.plan(tg_tl, 22.0);
+    check(r1.control && r1.aim_plate_index != 0, "TEMP_LOST 旋转外推期间 select_plate 必须刷新切板不可冻死");
+    // 再外推 60ms (> eff_hold) 且 observed_at 仍不变：settling 必须基于 predicted_at 正常流逝并恢复开火
+    tg_tl.predict(t0 + std::chrono::milliseconds(460));
+    (void)pl_tl.plan(tg_tl, 22.0);
+    tg_tl.predict(t0 + std::chrono::milliseconds(470));
+    const auto r2 = pl_tl.plan(tg_tl, 22.0);
+    check(r2.control && r2.fire, "TEMP_LOST 切板超过 settling 时间后不得因 observed_at 冻结而永久禁火");
+
+    // 5) 非零 delay_time=0.10s 经 plan(optional, v, now) 入口下，距离裕度切板不得被 +lead_time 时钟域差阻滞
+    auto dm_cfg = cfg;
+    dm_cfg.low_speed_delay_time = 0.10;
+    dm_cfg.high_speed_delay_time = 0.10;
+    dm_cfg.plate_switch_hold_time = 0.0;
+    dm_cfg.plate_switch_margin = 0.01;
+    plan::Planner pl_dm(dm_cfg);
+    pl_dm.set_compensate_compute_time(false);
+    // 静态目标初始板 0 在 +50° (cos=0.64)，板 3 在 -40° (更近，cos=0.77)，令 update_count=4 跳过冷启动锁板
+    auto tg_dm = make_midhigh_spin(0.0, 0.0, 0.0);
+    const_cast<motion_model::ExtendedKalmanFilter &>(tg_dm.ekf()).x[6] = 0.0;
+    tg_dm.predict(t0);
+    const auto dm0 = pl_dm.plan(std::optional<plan::TargetVariant>(tg_dm), 22.0, t0);
+    check(dm0.control && dm0.aim_plate_index == 0, "delay=0.10s 初始应锁正对板 0");
+    // 模拟 20ms 后新观测（< delay_time=100ms），目标车体偏转至 +50° 使板 3 更近，同钟域 eval_stamp 应立即允许切板
+    const_cast<motion_model::ExtendedKalmanFilter &>(tg_dm.ekf()).x[6] = 50.0 * M_PI / 180.0;
+    tg_dm.predict(t0 + std::chrono::milliseconds(20));
+    const auto dm1 = pl_dm.plan(
+      std::optional<plan::TargetVariant>(tg_dm), 22.0, t0 + std::chrono::milliseconds(20));
+    check(dm1.control, "delay=0.10s 距离裕度切板同钟域规划应正常");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -1025,6 +1207,7 @@ int main(int argc, char ** argv)
     test_ypda_association_outlier_gate();
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
     test_resolve_bridge_sample_time();
+    test_tinympc_projected_solution_and_pre_aim_boundary(argv[1]);
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

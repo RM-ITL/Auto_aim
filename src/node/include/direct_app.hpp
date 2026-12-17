@@ -23,9 +23,11 @@
 #include "autoaim_msgs/msg/orienta.hpp"
 #include "autoaim_msgs/msg/target.hpp"
 #include "camera.hpp"
+#include "debug_stream.hpp"
 #include "detect_node.hpp"
 #include "gimbal.hpp"
 #include "planner.hpp"
+#include "ring_bag_recorder.hpp"
 #include "shooter.hpp"
 #include "solver_node.hpp"
 #include "thread_safe_queue.hpp"
@@ -85,6 +87,9 @@ private:
   rclcpp::Publisher<autoaim_msgs::msg::Debug>::SharedPtr debug_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::Orienta>::SharedPtr orientation_pub_;
   rclcpp::Publisher<autoaim_msgs::msg::Target>::SharedPtr target_pub_;
+  // 声明在 ros_node_ 之后，保证析构顺序先释放 publisher 再释放 node
+  std::unique_ptr<DebugStreamPublisher> debug_stream_;
+  std::unique_ptr<RingBagRecorder> ring_bag_;
 
   tools::ThreadSafeQueue<DirectDebugPacket, true> visualization_queue_{2};
   tools::ThreadSafeQueue<std::optional<tracker::TargetVariant>, true> target_queue_{1};
@@ -100,6 +105,8 @@ private:
   std::atomic<int> visualization_frame_counter_{0};
   std::atomic<bool> last_cmd_control_{false};
   std::atomic<bool> last_cmd_fire_{false};
+  std::atomic<double> detect_fps_{0.0};
+  std::atomic<double> plan_fps_{0.0};
 
   // 同帧去重图像<->IMU 偏移标定缓存
   mutable std::mutex raw_calib_mutex_;

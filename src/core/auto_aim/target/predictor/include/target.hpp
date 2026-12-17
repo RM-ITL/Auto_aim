@@ -165,6 +165,7 @@ public:
   // Stable identity and observation time survive prediction on Planner copies.
   std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
   std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
+  std::chrono::steady_clock::time_point predicted_at() const { return t_; }
   bool transitioning() const;
   bool isinit = false;
   // bool checkinit();

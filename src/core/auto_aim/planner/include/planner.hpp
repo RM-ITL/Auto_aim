@@ -47,6 +47,11 @@ class Planner
 public:
   Eigen::Vector4d debug_xyza;
   Planner(const app_config::PlannerConfig & config);
+  ~Planner();
+  Planner(const Planner &) = delete;
+  Planner & operator=(const Planner &) = delete;
+  Planner(Planner &&) = delete;
+  Planner & operator=(Planner &&) = delete;
 
   // 子弹飞行时间补偿（支持可选自车世界系速度 self_vel，默认 Zero 100% 向后兼容）
   Plan plan(
@@ -87,22 +92,27 @@ private:
   bool have_selection_ = false, command_valid_ = false;
   std::chrono::steady_clock::time_point selection_track_{};
   std::chrono::steady_clock::time_point selection_observation_{};
+  std::chrono::steady_clock::time_point selection_prediction_{};
   std::chrono::steady_clock::time_point pending_since_{}, selected_since_{};
   predict::TrackingModelType selection_model_ = predict::TrackingModelType::Vehicle11D;
   int selection_switch_count_ = 0;
   double selection_settling_time_ = 0.0;
   double plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_;
   double max_yaw_acc_ = 20.0;
+  double max_pitch_acc_ = 20.0;
   double last_command_yaw_ = 0.0, last_command_pitch_ = 0.0;
 
   enum class SpinAimMode
   {
     NormalPlate,     // 常规 / 转速自适应切板 MPC 跟踪具体板 selected_plate_
+    PreAimBoundary,  // 中高速窗外空档期：停靠来板边界点（锁存来板半径与高度），等待入窗平滑接板
     CenterDegraded,  // 超临界高速陀螺：退化为车体中心前缘点 + t_impact armor_on_ray 点射
   };
   SpinAimMode spin_aim_mode_ = SpinAimMode::NormalPlate;
   bool center_degraded_hyst_ = false;   // 进入/退出超临界中心退化的施密特滞回锁存
   int center_locked_pair_ = -1;         // 4 板车显著高低差时锁定的同高度板对 (0 -> {0,2}, 1 -> {1,3}, -1 -> 全部)
+  int pre_aim_plate_id_ = -1;           // PreAimBoundary 锁存的即将入窗来板索引（防 1s 视界内高度/半径跳变）
+  double pre_aim_half_window_ = 0.0;    // PreAimBoundary 锁存的本体半窗角 (rad)
 
   void reset_selection();
   void select_plate(const predict::Target & target);
@@ -110,6 +120,10 @@ private:
   double plate_cos_incidence(const Eigen::Vector4d & plate) const;
   double compute_spin_half_window(const predict::Target & target, bool & out_degraded) const;
   int pick_center_pair(const predict::Target & target) const;
+  int pick_incoming_plate(
+    const predict::Target & target, double center_yaw, double boundary_delta, double omega) const;
+  Eigen::Vector4d compute_pre_aim_boundary_xyza(
+    const predict::Target & target, int incoming_plate_id, double half_window) const;
   Eigen::Vector4d compute_center_aim_xyza(
     const predict::Target & target, int locked_pair, int & out_ref_id) const;
   bool check_armor_on_ray(
@@ -136,10 +150,20 @@ private:
   utils::PerformanceMonitor perf_;  // 统计 mpc_compute 耗时，定期打印
 
   double filter_bullet_speed(double raw_speed);
-  void fill_check_angles(Plan & plan, double yaw0, double lead_time) const;
+  static bool solve_axis_mpc(
+    TinySolver * solver,
+    const Eigen::Ref<const Eigen::Matrix<double, 2, HORIZON>> & xref,
+    double max_acc,
+    Eigen::Matrix<double, 2, HORIZON> & x_proj,
+    Eigen::Matrix<double, 1, HORIZON - 1> & u_proj);
+  void fill_check_angles(
+    Plan & plan,
+    const Eigen::Matrix<double, 2, HORIZON> & yaw_proj,
+    const Eigen::Matrix<double, 2, HORIZON> & pitch_proj,
+    double yaw0, double lead_time) const;
 
-  TinySolver * yaw_solver_;
-  TinySolver * pitch_solver_;
+  TinySolver * yaw_solver_ = nullptr;
+  TinySolver * pitch_solver_ = nullptr;
 
   void setup_yaw_solver(const app_config::PlannerConfig & config);
   void setup_pitch_solver(const app_config::PlannerConfig & config);
@@ -151,9 +175,10 @@ private:
     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 
   // OutpostTarget 版本
-  Eigen::Matrix<double, 2, 1> aim(const predict::OutpostTarget & target, double bullet_speed);
+  Eigen::Matrix<double, 2, 1> aim(
+    const predict::OutpostTarget & target, double bullet_speed, int locked_plate_id = -1);
   Trajectory get_trajectory(
-    predict::OutpostTarget & target, double yaw0, double bullet_speed,
+    predict::OutpostTarget & target, double yaw0, double bullet_speed, int locked_plate_id,
     const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
 };
 

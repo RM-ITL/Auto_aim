@@ -375,7 +375,12 @@ if(BUILD_TESTING)
   target_link_libraries(test_hik_roi_policy deveice_camera)
   add_test(NAME test_hik_roi_policy COMMAND test_hik_roi_policy)
 
-  install(TARGETS test_hik_frame_audit test_hik_roi_policy
+  add_executable(test_gimbal_protocol_safety gimbal/test/test_gimbal_protocol_safety.cpp)
+  target_include_directories(test_gimbal_protocol_safety PRIVATE gimbal/include)
+  target_link_libraries(test_gimbal_protocol_safety deveice_gimbal utils::utils)
+  add_test(NAME test_gimbal_protocol_safety COMMAND test_gimbal_protocol_safety)
+
+  install(TARGETS test_hik_frame_audit test_hik_roi_policy test_gimbal_protocol_safety
     RUNTIME DESTINATION lib/${PROJECT_NAME}
   )
 

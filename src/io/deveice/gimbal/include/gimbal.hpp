@@ -4,11 +4,15 @@
 #include <Eigen/Geometry>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <vector>
 
 #include "app_config/app_config.hpp"
 #include "imu_snapshot_buffer.hpp"
@@ -42,7 +46,7 @@ struct __attribute__((packed)) GimbalToVision
 };
 
 
-static_assert(sizeof(GimbalToVision) <= 64);
+static_assert(sizeof(GimbalToVision) == 42);
 
 
 struct __attribute__((packed)) VisionToGimbal
@@ -59,7 +63,35 @@ struct __attribute__((packed)) VisionToGimbal
 };
 
 
-static_assert(sizeof(VisionToGimbal) <= 64);
+static_assert(sizeof(VisionToGimbal) == 28);
+
+enum class GimbalProtocolMode
+{
+  Legacy,  // 默认：42B RX / 28B TX，与现役下位机 100% 字节级兼容
+  Crc16,   // 可选 v2：尾字节前附 2B 小端 CRC16（44B RX / 30B TX）
+};
+
+struct GimbalStats
+{
+  uint64_t rx_ok = 0;
+  uint64_t rx_err = 0;
+  uint64_t tx_ok = 0;
+  uint64_t tx_err = 0;
+  uint64_t reconnect_count = 0;
+  bool connected = false;
+};
+
+// 纯字节编解码与安全消毒工具（供 Gimbal 主链与离线单元测试共用，无串口硬件依赖）
+VisionToGimbal sanitize_tx_packet(VisionToGimbal pkt);
+std::vector<uint8_t> encode_tx_frame(const VisionToGimbal & pkt, GimbalProtocolMode mode);
+bool decode_rx_frame(
+  const uint8_t * frame, size_t len, GimbalProtocolMode mode, GimbalToVision & out);
+// 1 字节滑动窗口帧同步读取器：read_bytes(buf, n) 返回 1=成功, 0=超时, -1=设备异常。
+// 返回值：1=解出合法帧, 0=超时无数据, -1=设备异常, -2=帧校验/CRC/尾字节/有限性失败。
+int read_synced_rx_frame(
+  const std::function<int(uint8_t *, size_t)> & read_bytes,
+  GimbalProtocolMode mode,
+  GimbalToVision & out);
 
 enum class GimbalMode
 {
@@ -105,6 +137,12 @@ public:
 
   void send(io::VisionToGimbal VisionToGimbal);
 
+  /// 连发 mode=0 安全停控帧（须在规划线程退出后或退出前调用，确保下位机释放控制权）
+  void send_safe_stop(int repeat = 3, float hold_yaw = 0.0f, float hold_pitch = 0.0f);
+
+  GimbalStats stats() const;
+  double tx_heartbeat_hz() const { return tx_heartbeat_hz_; }
+
   void push_quaternion(const Eigen::Quaterniond& q, std::chrono::steady_clock::time_point t);
 
   // size_t queue_size() const;
@@ -118,8 +156,16 @@ private:
   std::atomic<bool> quit_ = false;
   mutable std::mutex mutex_;
 
-  GimbalToVision rx_data_;
-  VisionToGimbal tx_data_;
+  GimbalProtocolMode protocol_mode_{GimbalProtocolMode::Legacy};
+  double rx_silence_reconnect_sec_{2.0};
+  double tx_heartbeat_hz_{20.0};
+
+  std::atomic<uint64_t> rx_ok_{0};
+  std::atomic<uint64_t> rx_err_{0};
+  std::atomic<uint64_t> tx_ok_{0};
+  std::atomic<uint64_t> tx_err_{0};
+  std::atomic<uint64_t> reconnect_count_{0};
+  std::atomic<bool> safe_stop_sent_{false};
 
   GimbalMode mode_{GimbalMode::IDLE};
   GimbalState state_{};

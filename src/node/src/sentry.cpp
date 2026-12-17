@@ -1,6 +1,7 @@
 #include "sentry.hpp"
 
 #include <csignal>
+#include <cstdlib>
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -44,6 +45,12 @@ void handle_signal(int)
   g_stop_requested.store(true);
 }
 
+bool has_usable_display()
+{
+  const char * disp = std::getenv("DISPLAY");
+  return disp != nullptr && disp[0] != '\0';
+}
+
 void log_app_config(const std::string & prefix, const app_config::AppConfig & app_config)
 {
   utils::logger()->info("[{}] config.absolute_path = {}", prefix, app_config.source_path);
@@ -66,6 +73,11 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   run_mode_ = parse_run_mode(run_mode_name_);
   enable_visualization_ = ros_node_->declare_parameter<bool>(
     "enable_visualization", false);
+  if (enable_visualization_ && !has_usable_display()) {
+    utils::logger()->warn(
+      "[Pipeline] 未检测到 DISPLAY 环境变量，已自动降级无头模式 (enable_visualization=false)");
+    enable_visualization_ = false;
+  }
   enable_record_stream_ = ros_node_->declare_parameter<bool>(
     "enable_record_stream", false);
   record_trigger_on_engage_ = ros_node_->declare_parameter<bool>(
@@ -158,6 +170,32 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
     "orientation", rclcpp::QoS(10));
   target_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Target>(
     "target", rclcpp::QoS(10));
+
+  DebugStreamConfig dbg_cfg;
+  dbg_cfg.enabled = ros_node_->declare_parameter<bool>("enable_debug_stream", true);
+  dbg_cfg.image_topic =
+    ros_node_->declare_parameter<std::string>("debug_image_topic", "/debug/image/compressed");
+  dbg_cfg.health_topic =
+    ros_node_->declare_parameter<std::string>("health_topic", "/autoaim/health");
+  dbg_cfg.fps = ros_node_->declare_parameter<double>("debug_stream_fps", 15.0);
+  dbg_cfg.scale = ros_node_->declare_parameter<double>("debug_stream_scale", 0.5);
+  dbg_cfg.jpeg_quality = ros_node_->declare_parameter<int>("debug_stream_jpeg_quality", 75);
+  debug_stream_ = std::make_unique<DebugStreamPublisher>(ros_node_, dbg_cfg);
+
+  RingBagConfig rb_cfg;
+  rb_cfg.enabled = ros_node_->declare_parameter<bool>("enable_ring_bag", false);
+  rb_cfg.output_dir = ros_node_->declare_parameter<std::string>("ring_bag_dir", "bags/ring");
+  rb_cfg.pre_buffer_sec = ros_node_->declare_parameter<double>("ring_bag_pre_sec", 3.0);
+  rb_cfg.post_hold_sec = ros_node_->declare_parameter<double>("ring_bag_post_sec", 3.0);
+  rb_cfg.max_pre_buffer_mb = ros_node_->declare_parameter<double>("ring_bag_max_mb", 256.0);
+  rb_cfg.min_free_disk_gb = ros_node_->declare_parameter<double>("ring_bag_min_free_gb", 2.0);
+  rb_cfg.fps = ros_node_->declare_parameter<double>("ring_bag_fps", 30.0);
+  rb_cfg.frame_id = record_frame_id_;
+  if (rb_cfg.enabled && enable_record_stream_) {
+    utils::logger()->warn(
+      "[Pipeline] enable_ring_bag 与 enable_record_stream 同时开启会双倍占用预缓冲内存，建议日常仅开启其一");
+  }
+  ring_bag_ = std::make_unique<RingBagRecorder>(rb_cfg);
 
   camera_ = std::make_unique<camera::Camera>(app_config.camera);
   detector_ = std::make_unique<armor_auto_aim::Detector>(app_config.detector);
@@ -260,8 +298,14 @@ PipelineApp::~PipelineApp()
 
 int PipelineApp::run()
 {
+  if (g_stop_requested.load() || !rclcpp::ok()) {
+    return 0;
+  }
   start_threads();
   std::string last_state = tracker_->state();
+  const bool is_mindvision = (camera_ && camera_->camera_type() == "mindvision");
+  auto detect_fps_tick = std::chrono::steady_clock::now();
+  int detect_fps_frames = 0;
   std::optional<tracker::TargetVariant> latest_roi_target;
   std::chrono::steady_clock::time_point latest_roi_target_time{};
   std::optional<cv::Point2f> last_matched_center;
@@ -362,6 +406,27 @@ int PipelineApp::run()
     auto targets = tracker_->track(armor_list, timestamp, true, track_self_vel);
 
     const std::string post_track_state = tracker_->state();
+    ++detect_fps_frames;
+    {
+      const auto now_fps = std::chrono::steady_clock::now();
+      const double el = std::chrono::duration<double>(now_fps - detect_fps_tick).count();
+      if (el >= 0.5) {
+        detect_fps_.store(static_cast<double>(detect_fps_frames) / el, std::memory_order_relaxed);
+        detect_fps_frames = 0;
+        detect_fps_tick = now_fps;
+      }
+    }
+
+    if (ring_bag_ && ring_bag_->enabled()) {
+      cv::Mat raw_bgr;
+      if (is_mindvision && img.channels() == 3) {
+        cv::cvtColor(img, raw_bgr, cv::COLOR_RGB2BGR);
+      } else {
+        raw_bgr = img;
+      }
+      ring_bag_->push_frame(raw_bgr, timestamp, orientation, post_track_state != "lost");
+    }
+
     if (enable_record_stream_ && record_image_pub_ && record_imu_pub_) {
       bool should_record = true;
       if (record_fps_ > 0.0 && has_record_published_) {
@@ -430,7 +495,10 @@ int PipelineApp::run()
       target_queue.push(std::nullopt);
 
 
-    if (enable_visualization_) {
+    // 无头压缩流模式下提前按目标 fps 节流，跳过 85% 冗余重投影与 HUD 绘制；零订阅时完全零开销
+    const bool need_debug_stream =
+      enable_visualization_ || (debug_stream_ && debug_stream_->should_publish_image_now());
+    if (need_debug_stream) {
       debug_packet.has_state = has_runtime_state();
       if (debug_packet.has_state) {
         debug_packet.bullet_speed = runtime_state().bullet_speed;
@@ -491,8 +559,8 @@ int PipelineApp::run()
     debug_packet.tracker_state = tracker_->state();
     debug_packet.valid = true;
 
-    if (enable_visualization_) {
-      visualization_queue.push(debug_packet);
+    if (need_debug_stream) {
+      visualization_queue.push(std::move(debug_packet));
     }
 
     if (debug_packet.tracker_state != last_state) {
@@ -514,6 +582,9 @@ void PipelineApp::request_stop()
     visualization_queue.shutdown();
     record_queue_.shutdown();
     target_queue.shutdown();
+    if (ring_bag_) {
+      ring_bag_->request_stop();
+    }
 
     // 停止 sentry，唤醒阻塞在 q() 中的主线程
     if (run_mode_ == SentryRunMode::Direct && sentry_) {
@@ -541,7 +612,7 @@ void PipelineApp::start_threads()
   if (planner_) {
     planner_thread_ = std::thread(&PipelineApp::planner_loop, this);
   }
-  if (enable_visualization_) {
+  if (enable_visualization_ || (debug_stream_ && debug_stream_->enabled())) {
     visualization_thread_ = std::thread(&PipelineApp::visualization_loop, this);
   }
   if (enable_record_stream_) {
@@ -552,22 +623,45 @@ void PipelineApp::start_threads()
     bridge_executor_->add_node(ros_node_);
     bridge_executor_has_node_ = true;
     spin_thread_ = std::thread([this]() {
-      // 阻塞式事件驱动 spin（底层 waitset/epoll），消除 1 ms sleep 轮询抖动
-      bridge_executor_->spin();
+      // 有界 waitset 等待 + 显式检查 quit_，兼顾事件驱动低延迟唤醒与 0 死锁退出
+      // （消除 cancel() 早于 spin() 置位 spinning 标志时的永久阻塞竞态）。
+      while (!quit_.load() && !g_stop_requested.load() && rclcpp::ok()) {
+        bridge_executor_->spin_once(std::chrono::milliseconds(50));
+      }
     });
   }
 }
 
 void PipelineApp::join_threads()
 {
-  if (planner_thread_.joinable()) {
+  const bool joined_planner = planner_thread_.joinable();
+  if (joined_planner) {
     planner_thread_.join();
+  }
+  // 规划线程完全退出后发送安全停控包，避免总线上残留最后一帧追踪/开火指令
+  if (joined_planner) {
+    const auto gs = runtime_state();
+    if (run_mode_ == SentryRunMode::Bridge && gimbal_cmd_pub_ && rclcpp::ok()) {
+      plan::Plan hold_plan{};
+      hold_plan.control = false;
+      hold_plan.fire = false;
+      output_control(hold_plan, gs);
+    } else if (run_mode_ == SentryRunMode::Direct && sentry_) {
+      const float hy = std::isfinite(gs.yaw) ? gs.yaw : 0.0f;
+      const float hp = std::isfinite(gs.pitch) ? gs.pitch : 0.0f;
+      for (int i = 0; i < 3; ++i) {
+        sentry_->send(static_cast<uint8_t>(0), hy, hp, 0.0f, 0.0f, 0.0f);
+      }
+    }
   }
   if (visualization_thread_.joinable()) {
     visualization_thread_.join();
   }
   if (record_thread_.joinable()) {
     record_thread_.join();
+  }
+  if (ring_bag_) {
+    ring_bag_->stop_and_join();
   }
   if (spin_thread_.joinable()) {
     spin_thread_.join();
@@ -583,14 +677,18 @@ void PipelineApp::join_threads()
 
 void PipelineApp::visualization_loop()
 {
-  utils::logger()->info("[Pipeline] 可视化线程启动");
+  utils::logger()->info(
+    "[Pipeline] 调试渲染线程启动 (local_window={}, compressed_stream={})",
+    enable_visualization_, debug_stream_ && debug_stream_->enabled());
   bool window_created = false;
-  try {
-    cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
-    window_created = true;
-  } catch (const cv::Exception & e) {
-    utils::logger()->error("[Pipeline] 创建可视化窗口失败: {}", e.what());
-    return;
+  if (enable_visualization_) {
+    try {
+      cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
+      window_created = true;
+    } catch (const cv::Exception & e) {
+      utils::logger()->error("[Pipeline] 创建可视化窗口失败，降级仅保留按需压缩流: {}", e.what());
+      window_created = false;
+    }
   }
 
   auto last_fps_tick = std::chrono::steady_clock::now();
@@ -608,8 +706,12 @@ void PipelineApp::visualization_loop()
     DebugPacket packet;
     visualization_queue.pop(packet);
 
-    if (!packet.valid) {
+    if (!packet.valid || packet.rgb_image.empty()) {
       break;
+    }
+    const bool want_stream = debug_stream_ && debug_stream_->has_image_subscribers();
+    if (!window_created && !want_stream) {
+      continue;
     }
 
     try {
@@ -622,7 +724,9 @@ void PipelineApp::visualization_loop()
         last_fps_tick = now;
       }
 
-      cv::Mat canvas = packet.rgb_image.clone();
+      // 单次 RGB->BGR 转换兼作独立画布拷贝，统一本地窗口与 JPEG 编码的 BGR 通道序
+      cv::Mat canvas;
+      cv::cvtColor(packet.rgb_image, canvas, cv::COLOR_RGB2BGR);
       const int frame_index = visualization_frame_counter_.fetch_add(1) + 1;
       const cv::Point dynamic_center(canvas.cols / 2, canvas.rows / 2);
       detector_->visualize_results(canvas, packet.reprojected_armors, dynamic_center, frame_index);
@@ -675,20 +779,26 @@ void PipelineApp::visualization_loop()
         }
       }
 
-      cv::imshow(visualization_window_name_, canvas);
-      const int key = cv::waitKey(1);
-      if (key == 'q' || key == 'Q' || key == 27) {
-        utils::logger()->info("[Pipeline] 可视化窗口收到退出键，正在停止...");
-        request_stop();
-        break;
+      if (want_stream) {
+        debug_stream_->maybe_publish_bgr(canvas);
       }
-      const double visible = cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE);
-      if (visible >= 1.0) {
-        window_seen_visible = true;
-      } else if (window_seen_visible && visible < 1.0) {
-        utils::logger()->info("[Pipeline] 可视化窗口已关闭，正在停止...");
-        request_stop();
-        break;
+
+      if (window_created) {
+        cv::imshow(visualization_window_name_, canvas);
+        const int key = cv::waitKey(1);
+        if (key == 'q' || key == 'Q' || key == 27) {
+          utils::logger()->info("[Pipeline] 可视化窗口收到退出键，正在停止...");
+          request_stop();
+          break;
+        }
+        const double visible = cv::getWindowProperty(visualization_window_name_, cv::WND_PROP_VISIBLE);
+        if (visible >= 1.0) {
+          window_seen_visible = true;
+        } else if (window_seen_visible && visible < 1.0) {
+          utils::logger()->info("[Pipeline] 可视化窗口已关闭，正在停止...");
+          request_stop();
+          break;
+        }
       }
     } catch (const std::exception & e) {
       utils::logger()->warn("[Pipeline] 可视化帧处理失败: {}", e.what());
@@ -861,6 +971,26 @@ void PipelineApp::planner_loop()
     next_tick += kPlanPeriod;
   };
 
+  auto plan_fps_tick = std::chrono::steady_clock::now();
+  int plan_fps_frames = 0;
+  auto publish_health_if_needed = [this]() {
+    if (!debug_stream_ || !debug_stream_->should_publish_health_now()) return;
+    NodeHealthSnapshot snap;
+    snap.node_name = "sentry_node";
+    snap.detect_fps = detect_fps_.load(std::memory_order_relaxed);
+    snap.plan_fps = plan_fps_.load(std::memory_order_relaxed);
+    if (ring_bag_) {
+      const auto rs = ring_bag_->status();
+      snap.ring_bag_enabled = rs.enabled;
+      snap.ring_bag_recording = rs.recording;
+      snap.ring_bag_total_bags = rs.total_bags;
+      snap.ring_bag_free_gb = rs.free_disk_gb;
+    }
+    snap.serial_present = (run_mode_ == SentryRunMode::Direct);
+    snap.serial_connected = has_runtime_state();
+    debug_stream_->maybe_publish_health(snap);
+  };
+
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
       break;
@@ -871,6 +1001,18 @@ void PipelineApp::planner_loop()
       next_tick = std::chrono::steady_clock::now() + kPlanPeriod;
       continue;
     }
+
+    ++plan_fps_frames;
+    {
+      const auto now_fps = std::chrono::steady_clock::now();
+      const double el = std::chrono::duration<double>(now_fps - plan_fps_tick).count();
+      if (el >= 0.5) {
+        plan_fps_.store(static_cast<double>(plan_fps_frames) / el, std::memory_order_relaxed);
+        plan_fps_frames = 0;
+        plan_fps_tick = now_fps;
+      }
+    }
+    publish_health_if_needed();
 
     if (!has_runtime_state()) {
       // 状态缺失或超时：fail-closed 停止输出追踪与开火，并清空过期目标缓存与选板状态，
@@ -1035,6 +1177,9 @@ void PipelineApp::planner_loop()
         }
       }
       debug_pub_->publish(msg);
+      if (ring_bag_ && ring_bag_->enabled()) {
+        ring_bag_->push_debug(msg);
+      }
     }
 
     // 发布 /target（读取当前激活模型的 ekf_x()，支撑 PlotJuggler 5 姿态法）
@@ -1055,6 +1200,9 @@ void PipelineApp::planner_loop()
       }, target.value());
       if (valid_target_msg) {
         target_pub_->publish(target_msg);
+        if (ring_bag_ && ring_bag_->enabled()) {
+          ring_bag_->push_target(target_msg);
+        }
       }
     }
 

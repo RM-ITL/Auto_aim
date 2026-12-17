@@ -104,6 +104,17 @@ if(BUILD_TESTING)
     yaml-cpp
   )
 
+  add_executable(
+    test_config_layering_and_unknown_keys
+    test/test_config_layering_and_unknown_keys.cpp
+  )
+  target_link_libraries(test_config_layering_and_unknown_keys
+    ${PROJECT_NAME}
+    utils::utils
+    fmt::fmt
+    yaml-cpp
+  )
+
   install(TARGETS test_load
     RUNTIME DESTINATION lib/${PROJECT_NAME}
   )
@@ -123,6 +134,9 @@ if(BUILD_TESTING)
     RUNTIME DESTINATION lib/${PROJECT_NAME}
   )
   install(TARGETS test_phase1_validator
+    RUNTIME DESTINATION lib/${PROJECT_NAME}
+  )
+  install(TARGETS test_config_layering_and_unknown_keys
     RUNTIME DESTINATION lib/${PROJECT_NAME}
   )
 
@@ -154,6 +168,11 @@ if(BUILD_TESTING)
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
   add_test(NAME test_phase1_validator COMMAND test_phase1_validator
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(
+    NAME test_config_layering_and_unknown_keys
+    COMMAND test_config_layering_and_unknown_keys
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
 endif()
 
 # ====================================================================================
