@@ -193,6 +193,7 @@ void validate_planner(ConfigValidator & v, const PlannerConfig & p)
     "planner.bullet_speed_default", p.bullet_speed_default,
     p.bullet_speed_min, p.bullet_speed_max);
   v.check_range("planner.bullet_speed_lpf_alpha", p.bullet_speed_lpf_alpha, 1e-6, 1.0);
+  v.check_range("planner.max_track_spin_omega", p.max_track_spin_omega, 0.0, 50.0);
 }
 
 void validate_aim_planner(ConfigValidator & v, const AimPlannerConfig & p)

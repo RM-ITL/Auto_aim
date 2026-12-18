@@ -15,6 +15,7 @@ OutpostTarget::OutpostTarget(
   Eigen::VectorXd P0_dig)
 : armor_type(armor_pose.type),
   t_(t),
+  observed_at_(t),
   current_id_(0)
 {
   auto r = radius;
@@ -287,6 +288,7 @@ void OutpostTarget::update(const solver::Armor_pose & armor_pose)
   last_id = id;
   current_id_ = id;
   update_count_++;
+  observed_at_ = t_;
 
   // 使用4维观测更新（间接耦合方式）
   update_ypda(armor_pose, id);

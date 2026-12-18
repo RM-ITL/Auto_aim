@@ -246,6 +246,9 @@ Planner:
   # 拨盘发弹延迟：下发fire→弹丸出膛(通信+拨弹+摩擦轮)。高速摄影标定：弹着偏前调小、偏后调大。
   # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
   shoot_delay: 0.0 # s
+  # 超临界中心退化入口显式上限覆写 (rad/s)：0.0=关闭（由 max_yaw_acc 与 high_speed_delay_time 自动决定，48ms 约 8.2 rad/s）。
+  # 电控 Yaw 3.2Hz 阻尼整改前可临时设为 5.5~6.0 避开中速共振，改完电控后设回 0.0。
+  max_track_spin_omega: 0.0
 
 
 # Gimbal通讯参数

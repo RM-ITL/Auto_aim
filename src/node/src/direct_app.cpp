@@ -643,6 +643,49 @@ void DirectAutoAimApp::planner_loop()
     auto target = target_queue_.front();
     auto gs = gimbal_->state();
     const auto plan_now = std::chrono::steady_clock::now();
+
+    // 相机取流超时/管线卡顿防盲推（与 Tracker 的 temp_lost 解耦）：
+    // 1) pipeline_age 基于 max(observed_at, predicted_at)：只要相机正常出帧，Tracker 每帧都会推进 predicted_at()，
+    //    不会误杀前哨站 0.5–0.8 s 背面空窗或高 max_temp_lost_count 正常外推；一旦相机超时/断流超过 0.25 s 立即停控；
+    // 2) obs_age 二级兜底：防连续有效匹配却全被门控拒收的极端僵尸态（前哨站放宽至 1.50 s，普通目标 0.60 s）。
+    constexpr double kPipelineStallTimeoutSec = 0.25;
+    if (target.has_value()) {
+      const bool is_outpost = std::holds_alternative<predict::OutpostTarget>(*target);
+      const double max_obs_stale_sec = is_outpost ? 1.50 : 0.60;
+      const auto obs_t = std::visit([](const auto & t) { return t.observed_at(); }, *target);
+      const auto pred_t = std::visit([](const auto & t) { return t.predicted_at(); }, *target);
+      const auto zero_tp = std::chrono::steady_clock::time_point{};
+      const auto fresh_t = (obs_t != zero_tp && pred_t != zero_tp)
+                             ? std::max(obs_t, pred_t)
+                             : (pred_t != zero_tp ? pred_t : obs_t);
+      const double pipeline_age = (fresh_t != zero_tp) ? utils::delta_time(plan_now, fresh_t) : 0.0;
+      const double obs_age = (obs_t != zero_tp) ? utils::delta_time(plan_now, obs_t) : 0.0;
+      const bool pipeline_stalled = (fresh_t != zero_tp) && (pipeline_age > kPipelineStallTimeoutSec);
+      const bool obs_stalled = (obs_t != zero_tp) && (obs_age > max_obs_stale_sec);
+      if (pipeline_stalled || obs_stalled) {
+        target_queue_.clear();
+        planner_->plan(std::optional<tracker::TargetVariant>{std::nullopt}, 0.0);
+        last_cmd_control_.store(false);
+        last_cmd_fire_.store(false);
+        if (gimbal_) {
+          const float hold_yaw = std::isfinite(gs.yaw) ? gs.yaw : 0.0f;
+          const float hold_pitch = std::isfinite(gs.pitch) ? gs.pitch : 0.0f;
+          gimbal_->send(false, false, hold_yaw, 0.0f, 0.0f, hold_pitch, 0.0f, 0.0f);
+          last_idle_hb = plan_now;
+        }
+        if (
+          last_stale_target_warn_time_ == zero_tp ||
+          utils::delta_time(plan_now, last_stale_target_warn_time_) >= 1.0) {
+          utils::logger()->warn(
+            "[{}] 目标缓存超期 (pipeline_age={:.3f}s>{:.2f}s || obs_age={:.3f}s>{:.2f}s)，fail-closed 停控并清空缓存",
+            app_tag_, pipeline_age, kPipelineStallTimeoutSec, obs_age, max_obs_stale_sec);
+          last_stale_target_warn_time_ = plan_now;
+        }
+        sleep_next_tick();
+        continue;
+      }
+    }
+
     auto plan_result = planner_->plan(target, gs.bullet_speed, plan_now);
 
     const bool mode_allows_aim =

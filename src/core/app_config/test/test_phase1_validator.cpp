@@ -816,6 +816,30 @@ int main()
       })) {
     return ret;
   }
+  if (const int ret = expect_rejects(standard3, "planner.max_track_spin_omega", [](auto & cfg) {
+        cfg.planner.max_track_spin_omega = -0.1;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.max_track_spin_omega", [](auto & cfg) {
+        cfg.planner.max_track_spin_omega = 50.1;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.max_track_spin_omega", [](auto & cfg) {
+        cfg.planner.max_track_spin_omega = std::numeric_limits<double>::quiet_NaN();
+      })) {
+    return ret;
+  }
+  {
+    auto cfg = standard3.cfg;
+    cfg.planner.max_track_spin_omega = 5.5;
+    if (const int ret = assert_empty(
+          app_config::validate_collect_errors(cfg, standard3.root),
+          "planner.max_track_spin_omega valid override positive")) {
+      return ret;
+    }
+  }
 
   std::cout << "[PASS] validator rules and section presence checks passed\n";
   return 0;

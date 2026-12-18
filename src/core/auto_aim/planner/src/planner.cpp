@@ -98,6 +98,7 @@ Planner::Planner(const app_config::PlannerConfig & config)
   decision_speed_ = config.decision_speed;
   high_speed_delay_time_ = config.high_speed_delay_time;
   low_speed_delay_time_ = config.low_speed_delay_time;
+  max_track_spin_omega_ = config.max_track_spin_omega;
   shoot_delay_ = config.shoot_delay;
   air_drag_k_ = config.air_drag_k;
   bullet_speed_min_ = config.bullet_speed_min;
@@ -119,6 +120,7 @@ Planner::Planner(const app_config::PlannerConfig & config)
   utils::logger()->info("[Planner] decision_speed        = {:.3f}", decision_speed_);
   utils::logger()->info("[Planner] high_speed_delay_time = {:.6f}", high_speed_delay_time_);
   utils::logger()->info("[Planner] low_speed_delay_time  = {:.6f}", low_speed_delay_time_);
+  utils::logger()->info("[Planner] max_track_spin_omega  = {:.3f} rad/s (0=auto)", max_track_spin_omega_);
   utils::logger()->info("[Planner] shoot_delay           = {:.6f} s", shoot_delay_);
   utils::logger()->info("[Planner] air_drag_k            = {:.6f} 1/m", air_drag_k_);
   utils::logger()->info(
@@ -577,9 +579,28 @@ double Planner::compute_spin_half_window(const predict::Target & target, bool & 
     return kMaxTrackHalfWindow;
   }
 
-  // 全步距锯齿波 Bang-bang 临界角速度：
-  // omega_crit = phi_half * sqrt(max_yaw_acc_ / stroke)。
-  const double omega_crit = phi_half * std::sqrt(max_yaw_acc_ / stroke);
+  // 1) 全步距锯齿波 Bang-bang 加速度物理临界角速度：
+  //    omega_acc = phi_half * sqrt(max_yaw_acc_ / stroke)。
+  const double omega_acc = phi_half * std::sqrt(max_yaw_acc_ / stroke);
+  double omega_crit = omega_acc;
+
+  // 2) 闭环响应延迟带宽约束（仅当 high_speed_delay_time_ > 1 ms 时启用，sim.yaml 零延迟不受影响）：
+  //    单板切板周期 T_plate = 2 * phi_half / |omega|。当 T_plate <= 4.0 * tau_eff（相移超 ~90°）时，
+  //    纯位置闭环锯齿波追板退化为高滞后/反相甩动，令 1.68 * omega_bw 对应 T_plate = 4.0 * tau_eff，
+  //    即 k_lag = 4.0 * kEnterDegradedRatio = 6.72（例：48 ms 实车入口 ~8.2 rad/s）。
+  constexpr double kLagCyclesPerCrit = 4.0 * kEnterDegradedRatio;  // 6.72
+  if (std::isfinite(high_speed_delay_time_) && high_speed_delay_time_ > 1e-3) {
+    const double omega_bw = (2.0 * phi_half) / (kLagCyclesPerCrit * high_speed_delay_time_);
+    if (std::isfinite(omega_bw) && omega_bw > 1e-6) {
+      omega_crit = std::min(omega_crit, omega_bw);
+    }
+  }
+
+  // 3) 可选显式上限覆写（max_track_spin_omega_ > 0 时，使 CenterDegraded 入口 <= max_track_spin_omega_）
+  if (std::isfinite(max_track_spin_omega_) && max_track_spin_omega_ > 1e-3) {
+    omega_crit = std::min(omega_crit, max_track_spin_omega_ / kEnterDegradedRatio);
+  }
+
   const double omega_ratio = (omega_crit > 1e-6) ? (abs_omega / omega_crit) : 0.0;
 
   // 施密特滞回判定是否进入/维持超临界中心退化模式（仅 |omega| >= 2.0 rad/s 允许维持）

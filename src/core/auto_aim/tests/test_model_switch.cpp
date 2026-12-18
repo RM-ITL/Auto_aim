@@ -1376,6 +1376,129 @@ void single_plate_cold_start_no_phantom_switch_and_pitch_guard(const app_config:
     check(tgt.last_id == 3 && tgt.multi_plate_observed(),
           "genuine plate switch with ~90deg yaw jump must unlock multi_plate_observed");
   }
+
+  // (6) 2026-12-18 实车靶车复现回归：静态起跟未标定名义几何（默认 r=0.240, nominal_valid=false）进入 SingleArmor 后，
+  //     大半径 (r=0.328m) 四板靶车突然满速 (-10.2 rad/s) 起转（双板同框仅短暂出现、中间夹杂单板帧），
+  //     必须经正交双板解析初始化 + 0.30s 预热续跑窗在 < 0.40 s 内恢复至 Vehicle11D，彻底杜绝 0/28 死锁。
+  {
+    const auto t0 = Clock::now();
+    const double true_cx = 2.50, true_cy = 0.0, true_cz = 0.0, true_r = 0.328;
+    auto make_plate = [&](int id, double theta, double t_sec) {
+      const double a = utils::limit_rad(theta + id * (M_PI * 0.5));
+      Eigen::Vector3d pos(true_cx - true_r * std::cos(a), true_cy - true_r * std::sin(a), true_cz);
+      auto p = proj_armor(pos, a);
+      p.timestamp = t_sec;
+      return p;
+    };
+
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(make_plate(0, 0.0, 0.0), t0, 0.24, 4, P0);
+    tgt.single_plate_threshold = 15;
+    tgt.model_switch_debounce_frames = 5;
+    tgt.model_switch_cooldown_frames = 10;
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+
+    // 阶段 1：静止 0.30 s（仅板 0 可见），退入 SingleArmor，此时从未标定 nominal_valid_
+    auto now = t0;
+    double t_sec = 0.0;
+    for (int k = 1; k <= 30; ++k) {
+      t_sec += 0.01;
+      now += std::chrono::milliseconds(10);
+      tgt.predict(now);
+      tgt.update({make_plate(0, 0.0, t_sec)});
+    }
+    check(tgt.active_model() == predict::TrackingModelType::SingleArmor,
+          "stationary single-plate startup must settle into SingleArmor before spin onset");
+
+    // 阶段 2：靶车突然以 -10.2 rad/s 旋转（120 fps，仅当 |delta| < 62 deg 可见，每周期双板仅同框 ~4 帧后穿插单板）
+    double theta = 0.0;
+    const double omega_true = -10.2;
+    const double dt = 1.0 / 120.0;
+    double unlock_elapsed = -1.0;
+    for (int step = 1; step <= 60; ++step) {
+      t_sec += dt;
+      theta = utils::limit_rad(theta + omega_true * dt);
+      now += std::chrono::microseconds(static_cast<int64_t>(std::llround(dt * 1e6)));
+      std::vector<solver::Armor_pose> obs;
+      for (int id = 0; id < 4; ++id) {
+        const double a = utils::limit_rad(theta + id * (M_PI * 0.5));
+        if (std::abs(a) < 62.0 * M_PI / 180.0) {
+          obs.push_back(make_plate(id, theta, t_sec));
+        }
+      }
+      tgt.predict(now);
+      tgt.update(obs);
+      if (tgt.active_model() == predict::TrackingModelType::Vehicle11D) {
+        unlock_elapsed = step * dt;
+        break;
+      }
+    }
+    check(unlock_elapsed > 0.0 && unlock_elapsed < 0.40,
+          "large-radius (0.328m) uncalibrated SingleArmor must recover to Vehicle11D within 0.40s upon -10.2 rad/s spin");
+    check(std::abs(tgt.ekf_x()[8] - true_r) < 0.06,
+          "recovered Vehicle11D radius must converge near true 0.328m instead of stalling at 0.240m");
+    check(tgt.ekf_x()[7] < -5.0,
+          "recovered Vehicle11D omega must track negative high-speed spin direction");
+
+    // 边界回归 A：远处他车伪正交双板（> 0.80 m）绝不能触发 SingleArmor -> Vehicle11D 假恢复
+    predict::Target tgt_far(make_plate(0, 0.0, 0.0), t0, 0.24, 4, P0);
+    tgt_far.dual_model_enabled = true;
+    tgt_far.model_switch_debounce_frames = 5;
+    tgt_far.model_switch_debounce_time = 0.0;
+    tgt_far.model_switch_cooldown_frames = 0;
+    tgt_far.model_switch_cooldown_time = 0.0;
+    tgt_far.single_plate_threshold = 15;
+    tgt_far.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    auto now_far = t0;
+    double tf = 0.0;
+    for (int k = 1; k <= 30; ++k) {
+      tf += 0.01;
+      now_far += std::chrono::milliseconds(10);
+      tgt_far.predict(now_far);
+      tgt_far.update({make_plate(0, 0.0, tf)});
+    }
+    check(tgt_far.active_model() == predict::TrackingModelType::SingleArmor,
+          "tgt_far must settle in SingleArmor");
+    for (int k = 1; k <= 15; ++k) {
+      tf += 0.01;
+      now_far += std::chrono::milliseconds(10);
+      // 伪造远处另一台车（整体平移 +1.5 m，自身构成合法 0.328 m 正交双板），直接覆盖 min(di, dj) > 0.80 m 邻域门控
+      auto p_far0 = make_plate(0, 0.0, tf);
+      auto p_far1 = make_plate(1, 0.0, tf);
+      p_far0.world_position[1] += 1.50;
+      p_far1.world_position[1] += 1.50;
+      p_far0.world_spherical = utils::xyz2ypd(p_far0.world_position);
+      p_far1.world_spherical = utils::xyz2ypd(p_far1.world_position);
+      tgt_far.predict(now_far);
+      tgt_far.update({p_far0, p_far1});
+    }
+    check(tgt_far.active_model() == predict::TrackingModelType::SingleArmor &&
+          !tgt_far.diag().recovering_vehicle,
+          "far-away bogus orthogonal pair (>0.80m) must never trigger Vehicle11D recovery");
+
+    // 边界回归 B：OutpostTarget::observed_at() 仅在有效接受观测时推进，被门控拒收帧不刷新
+    Eigen::VectorXd p0_outpost(11);
+    p0_outpost << 1, 64, 1, 64, 1, 81, 0.4, 100, 1e-4, 0.1, 0.1;
+    auto outpost_p0 = make_plate(0, 0.0, 0.0);
+    outpost_p0.id = armor_auto_aim::ArmorName::outpost;
+    predict::OutpostTarget outpost(outpost_p0, t0, 0.2765, p0_outpost);
+    check(outpost.observed_at() == t0 && outpost.predicted_at() == t0,
+          "OutpostTarget initial observed_at/predicted_at must match t0");
+    const auto t1 = t0 + std::chrono::milliseconds(50);
+    outpost.predict(t1);
+    auto outpost_bad = outpost_p0;
+    outpost_bad.world_position[0] += 5.0;  // 远超马氏门控，必被拒收
+    outpost_bad.world_spherical = utils::xyz2ypd(outpost_bad.world_position);
+    outpost.update(outpost_bad);
+    check(outpost.predicted_at() == t1 && outpost.observed_at() == t0,
+          "OutpostTarget rejected frame must advance predicted_at but NOT observed_at");
+    const auto t2 = t1 + std::chrono::milliseconds(20);
+    outpost.predict(t2);
+    outpost.update(outpost_p0);
+    check(outpost.predicted_at() == t2 && outpost.observed_at() == t2,
+          "OutpostTarget accepted frame must advance observed_at");
+  }
 }
 
 }  // namespace

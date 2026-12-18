@@ -298,6 +298,9 @@ struct PlannerConfig
   double bullet_speed_max = 28.0;       // m/s（较旧硬编码 25.0 留出摩擦轮 25 m/s 上限抖动余量）
   double bullet_speed_default = 22.0;   // m/s，首次缺失/非法弹速兜底值
   double bullet_speed_lpf_alpha = 0.3;  // (0, 1] 变化触发一阶低通系数（1.0=直通）
+  // 超临界中心退化入口显式上限覆写 (rad/s)：0.0=关闭（由加速度与闭环延迟带宽自动决定）；
+  // >0 时使 CenterDegraded 入口 <= max_track_spin_omega（可作电控欠阻尼现场应急护栏）。
+  double max_track_spin_omega = 0.0;
   // setup_yaw_solver 段
   double max_yaw_acc{};                 // required
   std::vector<double> Q_yaw{};          // required

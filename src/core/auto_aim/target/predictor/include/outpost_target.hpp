@@ -55,6 +55,8 @@ public:
   bool checkinit();
 
   const std::set<int> & observed_ids() const { return observed_ids_; }
+  std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
+  std::chrono::steady_clock::time_point predicted_at() const { return t_; }
 
 private:
   static constexpr int ARMOR_NUM = 3;
@@ -72,6 +74,7 @@ private:
 
   motion_model::ExtendedKalmanFilter ekf_;
   std::chrono::steady_clock::time_point t_;
+  std::chrono::steady_clock::time_point observed_at_{};
 
   std::set<int> observed_ids_;  // 已观测到的ID
 

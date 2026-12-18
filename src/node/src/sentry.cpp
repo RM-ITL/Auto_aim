@@ -1040,6 +1040,52 @@ void PipelineApp::planner_loop()
 
     auto gs = runtime_state();
     const auto plan_now = std::chrono::steady_clock::now();
+
+    // 相机取流超时/管线卡顿防盲推（与 Tracker 的 temp_lost 解耦）：
+    // 1) pipeline_age 基于 max(observed_at, predicted_at)：正常出帧期间不误杀前哨站背面空窗或 50 帧 temp_lost，
+    //    一旦相机/检测管线断流超 0.25 s 立即停控（Bridge 与 Direct 模式均发停控包并清零状态位）；
+    // 2) obs_age 二级兜底：前哨站 1.50 s / 普通目标 0.60 s。
+    constexpr double kPipelineStallTimeoutSec = 0.25;
+    if (target.has_value()) {
+      const bool is_outpost = std::holds_alternative<predict::OutpostTarget>(*target);
+      const double max_obs_stale_sec = is_outpost ? 1.50 : 0.60;
+      const auto obs_t = std::visit([](const auto & t) { return t.observed_at(); }, *target);
+      const auto pred_t = std::visit([](const auto & t) { return t.predicted_at(); }, *target);
+      const auto zero_tp = std::chrono::steady_clock::time_point{};
+      const auto fresh_t = (obs_t != zero_tp && pred_t != zero_tp)
+                             ? std::max(obs_t, pred_t)
+                             : (pred_t != zero_tp ? pred_t : obs_t);
+      const double pipeline_age = (fresh_t != zero_tp) ? utils::delta_time(plan_now, fresh_t) : 0.0;
+      const double obs_age = (obs_t != zero_tp) ? utils::delta_time(plan_now, obs_t) : 0.0;
+      const bool pipeline_stalled = (fresh_t != zero_tp) && (pipeline_age > kPipelineStallTimeoutSec);
+      const bool obs_stalled = (obs_t != zero_tp) && (obs_age > max_obs_stale_sec);
+      if (pipeline_stalled || obs_stalled) {
+        target_queue.clear();
+        planner_->plan(std::optional<tracker::TargetVariant>{std::nullopt}, 0.0);
+        plan::Plan hold_plan{};
+        hold_plan.control = false;
+        hold_plan.fire = false;
+        if (
+          (run_mode_ == SentryRunMode::Bridge && gimbal_cmd_pub_) ||
+          (run_mode_ == SentryRunMode::Direct && sentry_)) {
+          output_control(hold_plan, gs);
+        } else {
+          last_cmd_control_.store(false);
+          last_cmd_fire_.store(false);
+        }
+        if (
+          last_stale_target_warn_time_ == zero_tp ||
+          utils::delta_time(plan_now, last_stale_target_warn_time_) >= 1.0) {
+          utils::logger()->warn(
+            "[Pipeline] 目标缓存超期 (pipeline_age={:.3f}s>{:.2f}s || obs_age={:.3f}s>{:.2f}s)，fail-closed 停控并清空缓存",
+            pipeline_age, kPipelineStallTimeoutSec, obs_age, max_obs_stale_sec);
+          last_stale_target_warn_time_ = plan_now;
+        }
+        sleep_next_tick();
+        continue;
+      }
+    }
+
     Eigen::Vector3d plan_self_vel =
       (enable_self_vel_comp_ && self_vel_estimator_)
         ? self_vel_estimator_->velocity(plan_now)

@@ -200,6 +200,7 @@ private:
   mutable std::chrono::steady_clock::time_point bridge_last_interp_warn_{};
   std::chrono::steady_clock::time_point bridge_last_invalid_warn_{};
   std::chrono::steady_clock::time_point odom_last_invalid_warn_{};
+  std::chrono::steady_clock::time_point last_stale_target_warn_time_{};
 
   // 自车速度前馈补偿（边走边打）：默认关闭，显式开启后订阅 /odom 并经安全门控注入 Tracker/Planner
   bool enable_self_vel_comp_{false};

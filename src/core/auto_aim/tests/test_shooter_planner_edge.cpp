@@ -1179,6 +1179,61 @@ void test_tinympc_projected_solution_and_pre_aim_boundary(const std::string & co
       std::optional<plan::TargetVariant>(tg_dm), 22.0, t0 + std::chrono::milliseconds(20));
     check(dm1.control, "delay=0.10s 距离裕度切板同钟域规划应正常");
   }
+
+  // 6) 2026-12-18 闭环响应延迟带宽约束 + max_track_spin_omega 显式覆写回归：
+  //    实车参数 max_yaw_acc=20, high_speed_delay_time=0.048s, d=2.5m, r=0.328m：
+  //    仅靠加速度上限原入口约 13.1 rad/s；引入延迟带宽 (k_lag=6.72) 后入口收至 ~8.2 rad/s，
+  //    -10.24 rad/s 必须切入 CenterDegraded 稳瞄中心，而 5.0 rad/s 仍维持 NormalPlate 追板；
+  //    当显式配置 max_track_spin_omega=5.5 时，6.0 rad/s 应切入 CenterDegraded。
+  {
+    auto bw_cfg = cfg;
+    bw_cfg.max_yaw_acc = 20.0;
+    bw_cfg.high_speed_delay_time = 0.048;
+    bw_cfg.low_speed_delay_time = 0.048;
+    bw_cfg.plate_switch_hold_time = 0.0;
+    bw_cfg.max_track_spin_omega = 0.0;
+    plan::Planner pl_bw(bw_cfg);
+    pl_bw.set_compensate_compute_time(false);
+
+    auto make_target_25 = [&](double theta, double omega) {
+      predict::Target t = make_static_target(2.5);
+      t.dual_model_enabled = false;
+      auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
+      ekf.x << 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, theta, omega, 0.328, 0.0, 0.0;
+      t.predict(0.0);
+      return t;
+    };
+
+    // 5.0 rad/s (< 8.2 rad/s)：追板模式，侧偏板产生明显非零 target_yaw
+    const auto p_mid = pl_bw.plan(make_target_25(0.45 - 5.0 * 0.10, 5.0), 22.0);
+    check(p_mid.control && std::abs(p_mid.target_yaw) > 0.03f,
+          "48ms 延迟下 5.0 rad/s 应保持追板而非过早退化中心");
+
+    // -10.24 rad/s (> 8.2 rad/s)：受闭环延迟带宽约束切入 CenterDegraded，稳瞄中心 (target_yaw ≈ 0)
+    const auto p_fast = pl_bw.plan(make_target_25(0.45 + 10.24 * 0.10, -10.24), 22.0);
+    check(p_fast.control && std::abs(p_fast.target_yaw) < 0.005f,
+          "48ms 延迟下 -10.24 rad/s 必须切入 CenterDegraded 稳锁中心前缘");
+
+    // 显式上限覆写 max_track_spin_omega = 5.5 rad/s：6.0 rad/s 应切入 CenterDegraded
+    auto ov_cfg = bw_cfg;
+    ov_cfg.max_track_spin_omega = 5.5;
+    plan::Planner pl_ov(ov_cfg);
+    pl_ov.set_compensate_compute_time(false);
+    const auto p_ov = pl_ov.plan(make_target_25(0.45 - 6.0 * 0.10, 6.0), 22.0);
+    check(p_ov.control && std::abs(p_ov.target_yaw) < 0.005f,
+          "配置 max_track_spin_omega=5.5 时 6.0 rad/s 应按覆写切入 CenterDegraded");
+
+    // 零延迟仿真配置 (sim.yaml: high_speed_delay_time=0.0, max_track_spin_omega=0.0)：
+    // 延迟带宽不启用，-10.24 rad/s 在 max_yaw_acc=20 下仍维持 NormalPlate 追板
+    auto sim_cfg = bw_cfg;
+    sim_cfg.high_speed_delay_time = 0.0;
+    sim_cfg.low_speed_delay_time = 0.0;
+    plan::Planner pl_sim(sim_cfg);
+    pl_sim.set_compensate_compute_time(false);
+    const auto p_sim = pl_sim.plan(make_target_25(0.45 + 10.24 * 0.10, -10.24), 22.0);
+    check(p_sim.control && std::abs(p_sim.target_yaw) > 0.03f,
+          "零延迟 (sim.yaml) 下不应被延迟带宽误触发 CenterDegraded");
+  }
 }
 
 }  // namespace

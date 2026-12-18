@@ -328,7 +328,15 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
   if (observation_dt_ > 0.1) {
     single_obs_frames_ = both_seen_frames_ = low_omega_frames_ = high_omega_frames_ = 0;
     single_obs_time_ = both_seen_time_ = low_omega_time_ = high_omega_time_ = 0.0;
-    recovering_vehicle_ = false;
+    // both_seen 候选在高速起转下由其自身 last_recovery_dual_t_ (0.30s) 管理超时，
+    // 避免 SingleArmor 自身因高速拉偏拒收观测导致 observed_at_ 停滞而误杀正在收敛的 Vehicle11D 候选。
+    if (recovery_reason_ != "both_seen") {
+      recovering_vehicle_ = false;
+      recovery_steps_ = 0;
+      recovery_good_frames_ = 0;
+      recovery_good_time_ = 0.0;
+      last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
+    }
   }
   std::vector<solver::Armor_pose> valid;
   for (const auto & pose : armor_poses) {
@@ -547,6 +555,9 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
     frame_slots_ = {last_id};
     recovery_observations_.push_back({best, last_id});
     const auto synth = raw_output_for_model(TrackingModelType::SingleArmor);
+    const bool has_calibrated_geom =
+      (armor_num_ == 4) ? (nominal_valid_[0] && nominal_valid_[1] && nominal_valid_[2])
+                        : nominal_valid_[0];
     for (std::size_t i = 0; i < armor_poses.size(); ++i) {
       if (static_cast<int>(i) == best) continue;
       const int k = slot_offset(armor_poses[i], main_pose.world_orientation.yaw);
@@ -555,11 +566,26 @@ void Target::update_single(const std::vector<solver::Armor_pose> & armor_poses)
         armor_poses[i].world_orientation.yaw - main_pose.world_orientation.yaw - k * slot_angle));
       if (k == 0 || yaw_error > single_assoc_max_yaw ||
           std::find(frame_slots_.begin(), frame_slots_.end(), slot) != frame_slots_.end()) continue;
-      // A second classification alone is not geometric evidence for vehicle recovery.
-      if ((synth.armor_xyza[slot].head<2>() - armor_poses[i].world_position.head<2>()).norm() >
-            2.0 * switch_max_xy_jump ||
-          std::abs(synth.armor_xyza[slot][2] - armor_poses[i].world_position[2]) >
-            2.0 * switch_max_z_jump) continue;
+      if (has_calibrated_geom) {
+        // 已标定名义几何：严格沿用缓存几何校验，防误配他车。
+        if ((synth.armor_xyza[slot].head<2>() - armor_poses[i].world_position.head<2>()).norm() >
+              2.0 * switch_max_xy_jump ||
+            std::abs(synth.armor_xyza[slot][2] - armor_poses[i].world_position[2]) >
+              2.0 * switch_max_z_jump) continue;
+      } else if (armor_num_ == 4 && (last_id % 2) != (slot % 2)) {
+        // 未标定名义几何（如静止起转）：改用正交双板解析半径区间检验，避免默认 nominal_r=0.240m 误杀大半径靶车。
+        double r_e = 0.0, r_o = 0.0, base_th = 0.0, h_val = 0.0;
+        Eigen::Vector2d c_xy = Eigen::Vector2d::Zero();
+        if (!solve_orthogonal_pair_radii(
+              main_pose, last_id, armor_poses[i], slot, r_e, r_o, c_xy, base_th, h_val)) {
+          continue;
+        }
+      } else {
+        if ((synth.armor_xyza[slot].head<2>() - armor_poses[i].world_position.head<2>()).norm() >
+              2.0 * switch_max_xy_jump ||
+            std::abs(synth.armor_xyza[slot][2] - armor_poses[i].world_position[2]) >
+              2.0 * switch_max_z_jump) continue;
+      }
       frame_slots_.push_back(slot);
       recovery_observations_.push_back({static_cast<int>(i), slot});
     }
@@ -1037,11 +1063,12 @@ void Target::disambiguate_pi()
 }
 
 std::vector<int> Target::uv_associate(
-  const std::vector<solver::Armor_pose> & poses, int & primary_id) const
+  const std::vector<solver::Armor_pose> & poses, int & primary_id, int ref_slot) const
 {
   // §9-D 索引递推关联：锚点(最小重投影误差) + 按检测中心像素横坐标排序 + ±1 mod armor_num_ 递推。
   const int n = static_cast<int>(poses.size());
   std::vector<int> slot(std::max(1, n), 0);
+  const int anchor_ref = (ref_slot >= 0 && ref_slot < armor_num_) ? ref_slot : last_id;
   if (n == 0) { primary_id = 0; return slot; }
 
   // 0. 可见性掩码：只让朝向相机的槽位参与关联（对标 rmcs_auto_aim_v2 robot.cpp visible 掩码），
@@ -1053,9 +1080,9 @@ std::vector<int> Target::uv_associate(
     any_visible = any_visible || visible[s];
   }
   if (!any_visible) std::fill(visible.begin(), visible.end(), 1);
-  // 离开 last_id 的像素滞回：last_id 可见且误差不比最优槽位差超过该值时保持不切。
+  // 离开参考槽位的像素滞回：anchor_ref 可见且误差不比最优槽位差超过该值时保持不切。
   constexpr double kKeepLastIdPx = 4.0;
-  const bool last_id_visible = last_id >= 0 && last_id < armor_num_ && visible[last_id];
+  const bool ref_visible = anchor_ref >= 0 && anchor_ref < armor_num_ && visible[anchor_ref];
   const double slot_angle = 2.0 * CV_PI / std::max(1, armor_num_);
   // 朝向一致性门控：排除与观测 PnP 朝向相差 > 0.60*slot_angle（4 板约 54°）的假想侧板，
   // 防止单板横向平移进相邻虚构槽位投影区域时被纯 2D 重投影误吸到擦边侧板；全槽超限时回退全部可见槽位。
@@ -1088,9 +1115,9 @@ std::vector<int> Target::uv_associate(
         if (e < best_err[i]) { best_err[i] = e; best_slot[i] = s; }
       }
     }
-    if (last_id_visible && best_slot[i] != last_id && (!any_ori_ok || slot_ori_ok(poses[i], last_id))) {
-      const double e_last = uv_reproj_error(poses[i], last_id);
-      if (e_last <= best_err[i] + kKeepLastIdPx) { best_err[i] = e_last; best_slot[i] = last_id; }
+    if (ref_visible && best_slot[i] != anchor_ref && (!any_ori_ok || slot_ori_ok(poses[i], anchor_ref))) {
+      const double e_ref = uv_reproj_error(poses[i], anchor_ref);
+      if (e_ref <= best_err[i] + kKeepLastIdPx) { best_err[i] = e_ref; best_slot[i] = anchor_ref; }
     }
     if (best_err[i] < anchor_err) { anchor_err = best_err[i]; anchor = i; }
   }
@@ -1123,9 +1150,9 @@ std::vector<int> Target::uv_associate(
     }
   }
 
-  // primary：优先命中 last_id（视为未切换），否则锚点槽位。
+  // primary：优先命中参考槽位（视为未切换），否则锚点槽位。
   primary_id = slot[anchor];
-  for (int i = 0; i < n; ++i) if (slot[i] == last_id) { primary_id = last_id; break; }
+  for (int i = 0; i < n; ++i) if (slot[i] == anchor_ref) { primary_id = anchor_ref; break; }
   return slot;
 }
 
@@ -1507,6 +1534,101 @@ void Target::resync_vehicle_model_from_armor()
   utils::logger()->debug("[Target] resync Vehicle11D from SingleArmor, id={}", last_id);
 }
 
+bool Target::solve_orthogonal_pair_radii(
+  const solver::Armor_pose & pose_a, int slot_a,
+  const solver::Armor_pose & pose_b, int slot_b,
+  double & out_r_even, double & out_r_odd,
+  Eigen::Vector2d & out_center_xy, double & out_base_theta, double & out_h) const
+{
+  if (armor_num_ != 4) return false;
+  if ((slot_a % 2) == (slot_b % 2)) return false;
+
+  // 统一把偶数槽记为 e，奇数槽记为 o
+  const solver::Armor_pose & pe = (slot_a % 2 == 0) ? pose_a : pose_b;
+  const solver::Armor_pose & po = (slot_a % 2 == 0) ? pose_b : pose_a;
+  const int se = (slot_a % 2 == 0) ? slot_a : slot_b;
+  const int so = (slot_a % 2 == 0) ? slot_b : slot_a;
+
+  // 高度差物理合理性检查
+  const double dh = po.world_position[2] - pe.world_position[2];
+  if (!std::isfinite(dh) || std::abs(dh) > 0.20) return false;
+
+  // 确定 o 相对 e 的有向正交角 (+π/2 或 -π/2)
+  const int diff = ((so - se) % 4 + 4) % 4;
+  if (diff != 1 && diff != 3) return false;
+  const double sgn = (diff == 1) ? 1.0 : -1.0;
+  const double expected_dyaw = sgn * (CV_PI * 0.5);
+  const double yaw_residual =
+    utils::limit_rad(po.world_orientation.yaw - pe.world_orientation.yaw - expected_dyaw);
+  if (!std::isfinite(yaw_residual) || std::abs(yaw_residual) > single_assoc_max_yaw) return false;
+
+  // 取平均正交基 (u_e ⊥ u_o)，u_i = (cos α_i, sin α_i) 由装甲板指向车心：
+  // p_o - p_e = r_e * u_e - r_o * u_o  =>  r_e = Δp·u_e, r_o = -Δp·u_o。
+  const double alpha_e = utils::limit_rad(pe.world_orientation.yaw + 0.5 * yaw_residual);
+  const double alpha_o = utils::limit_rad(alpha_e + expected_dyaw);
+  const Eigen::Vector2d ue(std::cos(alpha_e), std::sin(alpha_e));
+  const Eigen::Vector2d uo(std::cos(alpha_o), std::sin(alpha_o));
+  const Eigen::Vector2d dp = po.world_position.head<2>() - pe.world_position.head<2>();
+
+  const double r_e = dp.dot(ue);
+  const double r_o = -dp.dot(uo);
+  const double lo = std::max(0.05, radius_min_ - 0.05);
+  const double hi = std::min(0.50, radius_max_ + 0.05);
+  if (!std::isfinite(r_e) || !std::isfinite(r_o) || r_e < lo || r_e > hi || r_o < lo || r_o > hi) {
+    return false;
+  }
+
+  const double safe_lo = use_uv_ ? (radius_min_ + 0.02) : (kMinArmorRadius + radius_margin + 0.01);
+  const double safe_hi = use_uv_ ? (radius_max_ - 0.02) : (kMaxArmorRadius - radius_margin - 0.01);
+  if (!std::isfinite(safe_lo) || !std::isfinite(safe_hi) || safe_lo >= safe_hi) {
+    return false;
+  }
+  out_r_even = std::clamp(r_e, safe_lo, safe_hi);
+  out_r_odd = std::clamp(r_o, safe_lo, safe_hi);
+  const Eigen::Vector2d c_e = pe.world_position.head<2>() + out_r_even * ue;
+  const Eigen::Vector2d c_o = po.world_position.head<2>() + out_r_odd * uo;
+  out_center_xy = 0.5 * (c_e + c_o);
+  out_base_theta = utils::limit_rad(alpha_e - se * (CV_PI * 0.5));
+  out_h = std::clamp(dh, -0.15, 0.15);
+  return out_center_xy.allFinite() && std::isfinite(out_base_theta) && std::isfinite(out_h);
+}
+
+bool Target::resync_vehicle_model_from_dual_obs(
+  const solver::Armor_pose & pose_a, int slot_a,
+  const solver::Armor_pose & pose_b, int slot_b)
+{
+  double r_e = 0.0, r_o = 0.0, base_theta = 0.0, h_val = 0.0;
+  Eigen::Vector2d center_xy = Eigen::Vector2d::Zero();
+  if (!solve_orthogonal_pair_radii(
+        pose_a, slot_a, pose_b, slot_b, r_e, r_o, center_xy, base_theta, h_val)) {
+    return false;
+  }
+
+  const solver::Armor_pose & pe = (slot_a % 2 == 0) ? pose_a : pose_b;
+  const double l_val = r_o - r_e;
+  const double cz = pe.world_position[2];
+
+  // 车心位置与几何由当帧正交双板直接解析初算，平移速度置零防单板拉扯脏速度污染；
+  // 角速度承接单板当前角速率初值（限幅至 ±12 rad/s）并给充足先验方差，避免高速起转下第 2 帧相位落后爆 NIS。
+  const double init_omega =
+    (armor_model_.initialized() && std::isfinite(armor_model_.yaw_rate()))
+      ? std::clamp(armor_model_.yaw_rate(), -12.0, 12.0)
+      : 0.0;
+  Eigen::VectorXd x0(11);
+  x0 << center_xy[0], 0.0, center_xy[1], 0.0, cz, 0.0,
+        base_theta, init_omega, r_e, l_val, h_val;
+  if (!x0.allFinite()) return false;
+
+  Eigen::VectorXd P0_dig(11);
+  P0_dig << 0.02, 9.0, 0.02, 9.0, 0.02, 1.0, 0.06, 36.0, 0.04, 0.04, std::min(0.01, max_var_h);
+  vehicle_ekf_ = make_vehicle_ekf(x0, P0_dig.asDiagonal());
+
+  utils::logger()->debug(
+    "[Target] resync Vehicle11D from dual orthogonal obs: r={:.3f} l={:.3f} h={:.3f} slots=({},{})",
+    r_e, l_val, h_val, slot_a, slot_b);
+  return true;
+}
+
 void Target::switch_active_model(TrackingModelType next_model, const std::string & reason, bool blend)
 {
   if (active_model_ == next_model) return;
@@ -1534,7 +1656,10 @@ void Target::switch_active_model(TrackingModelType next_model, const std::string
   }
   recovering_vehicle_ = false;
   recovery_good_frames_ = 0;
+  recovery_steps_ = 0;
   recovery_good_time_ = 0.0;
+  last_recovery_dual_t_ = std::chrono::steady_clock::time_point{};
+  last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
   last_switch_t_ = t_;
   blend_elapsed_ = 0.0;
   single_obs_frames_ = 0;
@@ -1649,6 +1774,44 @@ bool Target::observation_matches_vehicle(const solver::Armor_pose & pose, int sl
 
 void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & poses)
 {
+  // 检查当前帧 poses 是否包含物理正交双板（即便 SingleArmor 预测飘出门限未收录进 recovery_observations_，
+  // 只要同帧检测到满足正交几何且归属当前目标的两块装甲板，就构成确凿双板证据，单板物理上永不可伪造）。
+  int dual_idx_a = -1, dual_idx_b = -1, dual_slot_a = -1, dual_slot_b = -1;
+  bool dual_pair_found = false;
+  if (armor_num_ == 4 && poses.size() >= 2 && armor_model_.initialized()) {
+    const Eigen::Vector4d prior = armor_model_.xyza();
+    const double slot_angle = CV_PI * 0.5;
+    auto wrap_slot = [](int s) { return ((s % 4) + 4) % 4; };
+    for (std::size_t i = 0; i < poses.size() && !dual_pair_found; ++i) {
+      for (std::size_t j = i + 1; j < poses.size(); ++j) {
+        // 至少一块板位于当前单板模型 0.80 m 邻域内，防误拼远处另一台敌车。
+        const double di = (poses[i].world_position.head<2>() - prior.head<2>()).norm();
+        const double dj = (poses[j].world_position.head<2>() - prior.head<2>()).norm();
+        if (std::min(di, dj) > 0.80) continue;
+        const int ki = static_cast<int>(
+          std::lround(utils::limit_rad(poses[j].world_orientation.yaw - poses[i].world_orientation.yaw) / slot_angle));
+        if (std::abs(ki) != 1) continue;
+        const int sa = last_id;
+        const int sb = wrap_slot(sa + ki);
+        double r_e = 0.0, r_o = 0.0, base_th = 0.0, h_val = 0.0;
+        Eigen::Vector2d c_xy = Eigen::Vector2d::Zero();
+        if (solve_orthogonal_pair_radii(poses[i], sa, poses[j], sb, r_e, r_o, c_xy, base_th, h_val)) {
+          dual_idx_a = static_cast<int>(i);
+          dual_idx_b = static_cast<int>(j);
+          dual_slot_a = sa;
+          dual_slot_b = sb;
+          dual_pair_found = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const bool has_dual_evidence = frame_both_classes_ || dual_pair_found;
+  if (has_dual_evidence) {
+    last_recovery_dual_t_ = t_;
+  }
+
   std::string evidence;
   // 仅靠单板角速度 (high_omega) 无法从零观测四板车的 r/l/h：
   // 若此前从未在多板观测中标定过可信名义几何，严禁仅凭单板晃动强行恢复 Vehicle11D（防止奇数槽 1/3
@@ -1656,7 +1819,7 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
   const bool has_calibrated_geom =
     (armor_num_ == 4) ? (nominal_valid_[0] && nominal_valid_[1] && nominal_valid_[2])
                       : nominal_valid_[0];
-  if (frame_both_classes_) evidence = "both_seen";
+  if (has_dual_evidence) evidence = "both_seen";
   else if (
     adjacent_match_ &&
     (has_calibrated_geom || std::abs(armor_model_.yaw_rate()) > model_switch_high_omega))
@@ -1666,42 +1829,165 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
     std::abs(armor_model_.yaw_rate()) > model_switch_high_omega)
     evidence = "high_omega";
 
-  if (recovery_observations_.empty() || (!recovering_vehicle_ && evidence.empty())) {
+  constexpr double kDualRecoveryHoldSec = 0.30;
+  if (poses.empty()) {
+    // both_seen 预热期间偶发 1~2 帧漏检 (temp_lost)：只要仍在 0.30s 保持窗内（且未超 observation_dt_>0.1），
+    // 保留候选 EKF 进度，不因单帧空检一刀清零导致起转死锁。
+    if (recovering_vehicle_ && recovery_reason_ == "both_seen") {
+      const double dual_age = (last_recovery_dual_t_ == std::chrono::steady_clock::time_point{})
+                                ? 1e9
+                                : utils::delta_time(t_, last_recovery_dual_t_);
+      if (dual_age <= kDualRecoveryHoldSec) {
+        return;
+      }
+    }
     recovering_vehicle_ = false;
     recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
     recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
     return;
   }
+  if (!recovering_vehicle_ && evidence.empty()) {
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
+    recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
+    return;
+  }
+
+  // 构建本帧供候选 Vehicle11D 更新的 (pose_idx, slot) 列表：
+  // - 新启动 both_seen 恢复：优先用物理正交双板解析初始化（摆脱默认 nominal_r=0.240m 绑架）；
+  // - both_seen 续跑阶段 (recovery_steps_ >= 1)：直接用候选 vehicle_ekf_ 自身做关联，
+  //   摆脱 SingleArmor 在高速旋转下失真的 last_id 干扰；
+  // - 其余路径 (adjacent_match / high_omega)：沿用 recovery_observations_。
+  std::vector<std::pair<int, int>> cand_obs;
+  int cand_primary_slot = last_id;
+  bool just_started = false;
+
   if (!recovering_vehicle_) {
     const bool retry = model_switch_cooldown_time > 0.0 ? t_ >= recovery_retry_after_ :
       recovery_retry_frames_ == 0;
     if (!retry) return;
-    resync_vehicle_model_from_armor();
+    bool dual_inited = false;
+    if (evidence == "both_seen" && !has_calibrated_geom) {
+      if (recovery_observations_.size() >= 2 &&
+          (recovery_observations_[0].second % 2) != (recovery_observations_[1].second % 2)) {
+        const auto & o0 = recovery_observations_[0];
+        const auto & o1 = recovery_observations_[1];
+        dual_inited = resync_vehicle_model_from_dual_obs(poses[o0.first], o0.second, poses[o1.first], o1.second);
+        if (dual_inited) {
+          cand_obs = recovery_observations_;
+          cand_primary_slot = o0.second;
+        }
+      }
+      if (!dual_inited && dual_pair_found) {
+        dual_inited = resync_vehicle_model_from_dual_obs(
+          poses[dual_idx_a], dual_slot_a, poses[dual_idx_b], dual_slot_b);
+        if (dual_inited) {
+          cand_obs = {{dual_idx_a, dual_slot_a}, {dual_idx_b, dual_slot_b}};
+          cand_primary_slot = dual_slot_a;
+        }
+      }
+    }
+    if (!dual_inited) {
+      if (recovery_observations_.empty()) return;
+      resync_vehicle_model_from_armor();
+      cand_obs = recovery_observations_;
+      cand_primary_slot = recovery_observations_.front().second;
+    }
     recovering_vehicle_ = true;
     recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
     recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
     recovery_reason_ = evidence;
+    recovery_primary_slot_ = cand_primary_slot;
+    just_started = true;
   }
-  // Stop a dual-plate recovery if its complementary-class evidence disappears.
-  if (recovery_reason_ == "both_seen" && !frame_both_classes_) {
-    recovering_vehicle_ = false;
-    recovery_good_frames_ = 0;
-    recovery_good_time_ = 0.0;
-    return;
+
+  // Stop a dual-plate recovery if dual-plate evidence disappears for too long (> 0.30 s).
+  // 允许高速小陀螺在双板窗口间穿插单板帧继续更新候选 EKF，避免逐帧清零死锁。
+  if (recovery_reason_ == "both_seen") {
+    const double dual_age = (last_recovery_dual_t_ == std::chrono::steady_clock::time_point{})
+                              ? 1e9
+                              : utils::delta_time(t_, last_recovery_dual_t_);
+    if (!has_dual_evidence && dual_age > kDualRecoveryHoldSec) {
+      recovering_vehicle_ = false;
+      recovery_good_frames_ = 0;
+      recovery_steps_ = 0;
+      recovery_good_time_ = 0.0;
+      last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
+      return;
+    }
   }
   if (
     recovery_reason_ == "high_omega" &&
     (!armor_obs_valid_ || std::abs(armor_model_.yaw_rate()) < model_switch_low_omega)) {
     recovering_vehicle_ = false;
     recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
     recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
+    return;
+  }
+
+  if (!just_started) {
+    if (recovery_reason_ == "both_seen") {
+      // 使用候选 vehicle_ekf_ 自身做观测关联，滞回锚点传候选 recovery_primary_slot_ 而非失真的 last_id，按每槽位最优去重
+      if (use_uv_ && solver_ != nullptr) {
+        int primary_slot = recovery_primary_slot_;
+        const std::vector<int> slots = uv_associate(poses, primary_slot, recovery_primary_slot_);
+        struct CandAssoc { int idx; int slot; double err; };
+        std::vector<CandAssoc> list;
+        list.reserve(poses.size());
+        for (std::size_t i = 0; i < poses.size(); ++i) {
+          if (slots[i] < 0 || slots[i] >= armor_num_) continue;
+          const double e = uv_reproj_error(poses[i], slots[i]);
+          const double safe_err = std::isfinite(e) ? e : 1e18;
+          list.push_back({static_cast<int>(i), slots[i], safe_err});
+        }
+        std::sort(list.begin(), list.end(), [](const CandAssoc & a, const CandAssoc & b) {
+          return a.err < b.err;
+        });
+        std::vector<int> used;
+        for (const auto & item : list) {
+          if (std::find(used.begin(), used.end(), item.slot) != used.end()) continue;
+          used.push_back(item.slot);
+          cand_obs.push_back({item.idx, item.slot});
+        }
+        cand_primary_slot = primary_slot;
+      } else {
+        std::vector<int> used;
+        for (std::size_t i = 0; i < poses.size(); ++i) {
+          const int s = match_armor_id(poses[i]);
+          if (s < 0 || s >= armor_num_) continue;
+          if (std::find(used.begin(), used.end(), s) != used.end()) continue;
+          used.push_back(s);
+          cand_obs.push_back({static_cast<int>(i), s});
+        }
+        if (!cand_obs.empty()) cand_primary_slot = cand_obs.front().second;
+      }
+    } else {
+      cand_obs = recovery_observations_;
+      if (!cand_obs.empty()) cand_primary_slot = cand_obs.front().second;
+    }
+  }
+
+  if (cand_obs.empty()) {
+    recovering_vehicle_ = false;
+    recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
+    recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
     return;
   }
 
   const auto before = vehicle_ekf_;
   bool accepted = true;
-  const bool single_recovery_plate = (recovery_observations_.size() == 1);
-  for (const auto & assoc : recovery_observations_) {
+  const bool single_recovery_plate = (cand_obs.size() == 1);
+  for (const auto & assoc : cand_obs) {
     const auto & pose = poses[assoc.first];
     const int total_before = vehicle_ekf_.update_count();
     const bool use_uv_step =
@@ -1721,25 +2007,53 @@ void Target::update_vehicle_candidate(const std::vector<solver::Armor_pose> & po
   }
   update_model_health();
   accepted = accepted && vehicle_ready() && !vehicle_geometry_near_bound();
-  for (const auto & assoc : recovery_observations_)
-    accepted = accepted && observation_matches_vehicle(poses[assoc.first], assoc.second);
+  // both_seen 冷预热前 2 步允许角速度与中心从零收敛，仅在非 UV 模式下跳过静态 0.15 m 硬卡；
+  // UV 模式下全过程改用像素重投影误差 (<=20 px) 替代易被 55° 斜角 IPPE 深度噪声误杀的 0.15 m 单帧 PnP 位置校验。
+  const bool skip_warmup_pos_check = (recovery_reason_ == "both_seen") && (recovery_steps_ < 2);
+  for (const auto & assoc : cand_obs) {
+    const auto & pose = poses[assoc.first];
+    if (
+      recovery_reason_ == "both_seen" && use_uv_ && solver_ != nullptr &&
+      pose.detected_corners.size() >= 4) {
+      accepted = accepted && (uv_reproj_error(pose, assoc.second) <= 20.0);
+    } else if (!skip_warmup_pos_check) {
+      accepted = accepted && observation_matches_vehicle(pose, assoc.second);
+    }
+  }
   if (!accepted) {
     vehicle_ekf_ = before;
     recovering_vehicle_ = false;
     recovery_good_frames_ = 0;
+    recovery_steps_ = 0;
     recovery_good_time_ = 0.0;
+    last_recovery_step_t_ = std::chrono::steady_clock::time_point{};
     recovery_retry_frames_ = model_switch_cooldown_frames;
     recovery_retry_after_ = t_ + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
       std::chrono::duration<double>(model_switch_cooldown_time));
     return;
   }
+  const double recovery_step_dt =
+    (last_recovery_step_t_ != std::chrono::steady_clock::time_point{})
+      ? std::clamp(utils::delta_time(t_, last_recovery_step_t_), 0.0, 0.10)
+      : std::clamp(observation_dt_, 0.0, 0.10);
+  last_recovery_step_t_ = t_;
+  recovery_steps_++;
+  recovery_primary_slot_ = cand_primary_slot;
+
   bool geometry_ready = vehicle_ekf_.P(8, 8) <= geom_var_threshold;
   if (armor_num_ == 4) geometry_ready = geometry_ready &&
     vehicle_ekf_.P(9, 9) <= geom_var_threshold && vehicle_ekf_.P(10, 10) <= max_var_h;
-  if (geometry_ready && switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D)) {
+  // both_seen 场景下 SingleArmor 在高速起转时可能已被拉偏（与真实板差 >0.15m），
+  // 此时以候选整车模型自身通过上述严格 NIS + 重投影/位置贴合校验为准，避免被烂掉的 SingleArmor 反过来卡死切换；
+  // 其余路径仍严格要求与 SingleArmor 连续（switch_jump_ok）。
+  const bool continuity_ok =
+    (recovery_reason_ == "both_seen")
+      ? true
+      : switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D);
+  if (geometry_ready && continuity_ok) {
     recovery_good_frames_++;
-    recovery_good_time_ += observation_dt_;
-  } else {
+    recovery_good_time_ += recovery_step_dt;
+  } else if (recovery_reason_ != "both_seen") {
     recovery_good_frames_ = 0;
     recovery_good_time_ = 0.0;
   }
@@ -1823,9 +2137,16 @@ void Target::evaluate_model_switch()
     }
   } else {
     // Promotion uses a warmed, validated candidate, never a freshly reset EKF.
+    const bool jump_gate_ok =
+      (recovery_reason_ == "both_seen") ||
+      switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D);
     if (recovering_vehicle_ && !recovery_reason_.empty() && cooldown_ready() &&
         debounce_ready(recovery_good_frames_, recovery_good_time_) && vehicle_ready() &&
-        switch_jump_ok(TrackingModelType::SingleArmor, TrackingModelType::Vehicle11D)) {
+        jump_gate_ok) {
+      if (recovery_reason_ == "both_seen" &&
+          recovery_primary_slot_ >= 0 && recovery_primary_slot_ < armor_num_) {
+        last_id = recovery_primary_slot_;
+      }
       switch_active_model(TrackingModelType::Vehicle11D, recovery_reason_, true);
     }
   }

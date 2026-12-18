@@ -125,6 +125,7 @@ private:
 
   std::chrono::steady_clock::time_point start_time_;
   std::chrono::steady_clock::time_point last_state_wait_log_time_{};
+  std::chrono::steady_clock::time_point last_stale_target_warn_time_{};
   bool camera_uncalibrated_{false};
 };
 

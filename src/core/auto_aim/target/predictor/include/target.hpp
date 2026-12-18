@@ -206,7 +206,11 @@ private:
   bool forced_single_ = false;
   bool recovering_vehicle_ = false;
   int recovery_good_frames_ = 0, recovery_retry_frames_ = 0;
+  int recovery_steps_ = 0;
+  int recovery_primary_slot_ = 0;
   double recovery_good_time_ = 0.0;
+  std::chrono::steady_clock::time_point last_recovery_dual_t_{};
+  std::chrono::steady_clock::time_point last_recovery_step_t_{};
   std::chrono::steady_clock::time_point recovery_retry_after_{};
   std::string recovery_reason_;
   Eigen::Vector3d nominal_variances_ = Eigen::Vector3d::Ones();
@@ -260,7 +264,9 @@ private:
   // §9-C 混合解析雅可比：单角点 ∂世界角点/∂状态 (3×11)，θ 数值中心差分、其余解析。
   Eigen::Matrix<double, 3, 11> uv_corner_state_jacobian(int id, int k) const;
   // §9-D 索引递推关联：观测→槽位（锚点 + 像素横坐标排序 + ±1 mod armor_num_）。返回每个 pose 的 slot。
-  std::vector<int> uv_associate(const std::vector<solver::Armor_pose> & poses, int & primary_id) const;
+  // ref_slot >= 0 时用其作为滞回/优先参考槽位（候选恢复阶段传 recovery_primary_slot_），默认 -1 沿用 last_id。
+  std::vector<int> uv_associate(
+    const std::vector<solver::Armor_pose> & poses, int & primary_id, int ref_slot = -1) const;
   double uv_reproj_error(const solver::Armor_pose & pose, int id) const;  // 四角重投影误差(px)
 
   // uv 观测上下文（由 set_uv_context 注入）
@@ -301,6 +307,17 @@ private:
   void switch_active_model(TrackingModelType next_model, const std::string & reason, bool blend);
   void resync_armor_model_from_vehicle(int observed_id, double timestamp);
   void resync_vehicle_model_from_armor();
+  // 同帧正交双板解析初始化整车 EKF：直接由两块正交板位姿反推车心 (cx,cy,cz)、朝向 θ 与 (r,l,h)，
+  // 摆脱静态未标定时默认 nominal_r=0.240m 导致的 0/28 恢复死锁；若输入不满足物理几何约束返回 false。
+  bool resync_vehicle_model_from_dual_obs(
+    const solver::Armor_pose & pose_a, int slot_a,
+    const solver::Armor_pose & pose_b, int slot_b);
+  // 校验两块观测板是否构成合法的同车正交相邻板（4 板车），并输出解析半径 r_e(偶槽), r_o(奇槽)。
+  bool solve_orthogonal_pair_radii(
+    const solver::Armor_pose & pose_a, int slot_a,
+    const solver::Armor_pose & pose_b, int slot_b,
+    double & out_r_even, double & out_r_odd,
+    Eigen::Vector2d & out_center_xy, double & out_base_theta, double & out_h) const;
 
   bool vehicle_geometry_diverged() const;
   bool vehicle_geometry_near_bound() const;

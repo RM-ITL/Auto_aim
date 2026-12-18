@@ -135,6 +135,7 @@ private:
   double pitch_offset_;
   double fire_thresh_;
   double low_speed_delay_time_, high_speed_delay_time_, decision_speed_;  // 系统延迟时间的补偿
+  double max_track_spin_omega_ = 0.0;  // 可选超临界中心退化入口上限覆写 (rad/s)，0=纯物理公式自动决定
   double shoot_delay_;  // 拨盘发弹延迟(通信+拨弹+摩擦轮出膛)，与ω无关的物理常量
   double air_drag_k_ = 0.0;  // 单位质量二次空气阻力系数 (1/m)，0 走真空闭式解
   double bullet_speed_min_ = 10.0;
