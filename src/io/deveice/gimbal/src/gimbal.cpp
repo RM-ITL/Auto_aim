@@ -151,15 +151,22 @@ int read_synced_rx_frame(
       continue;
     }
     if (buf[frame_size - 1] == 'G') {
-      uint8_t next_b = 0;
-      const int r_next = read_bytes(&next_b, 1);
-      if (r_next <= 0) return (r_next < 0) ? -1 : -2;
-      if (next_b == 'V') {
-        buf[0] = 'G';
-        buf[1] = 'V';
-        filled = 2;
-        continue;
+      // 处理末尾连续 'G','G','V' 边界，防止吞掉紧随其后合法帧的首字节 'G'。
+      bool found_gv = false;
+      for (int g_run = 0; g_run < 8; ++g_run) {
+        uint8_t next_b = 0;
+        const int r_next = read_bytes(&next_b, 1);
+        if (r_next <= 0) return (r_next < 0) ? -1 : -2;
+        if (next_b == 'V') {
+          buf[0] = 'G';
+          buf[1] = 'V';
+          filled = 2;
+          found_gv = true;
+          break;
+        }
+        if (next_b != 'G') break;
       }
+      if (found_gv) continue;
     }
     return -2;
   }

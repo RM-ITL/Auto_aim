@@ -169,6 +169,25 @@ void test_single_byte_sliding_sync_resyncs_odd_offset_and_fake_g()
       io::read_synced_rx_frame(reader2, mode, dec2) == 1 && std::abs(dec2.yaw - rx_src.yaw) < 1e-6f,
       "fake 'G','V' truncated prefix must resync onto immediately following valid frame without swallowing it");
 
+    // 伪帧头 'G','V' 填充恰好 (frame_size - 1) 字节且尾字节为 'G'，紧跟真实帧 'G','V'...（即连续 'G','G','V' 边界）
+    const size_t fsz = (mode == io::GimbalProtocolMode::Crc16) ? 44u : 42u;
+    std::vector<uint8_t> fake_tail_g(fsz, 0x11);
+    fake_tail_g[0] = 'G';
+    fake_tail_g[1] = 'V';
+    fake_tail_g[fsz - 1] = 'G';
+    fake_tail_g.insert(fake_tail_g.end(), frame.begin(), frame.end());
+    size_t pos3 = 0;
+    auto reader3 = [&](uint8_t * buf, size_t n) -> int {
+      if (pos3 + n > fake_tail_g.size()) return 0;
+      std::memcpy(buf, fake_tail_g.data() + pos3, n);
+      pos3 += n;
+      return 1;
+    };
+    io::GimbalToVision dec3{};
+    check(
+      io::read_synced_rx_frame(reader3, mode, dec3) == 1 && std::abs(dec3.yaw - rx_src.yaw) < 1e-6f,
+      "tail 'G' immediately followed by valid frame 'G','V' must resync without swallowing frame");
+
     // RX 含 NaN / 零四元数拒收且不得污染输出参数 out
     auto bad_rx = rx_src;
     bad_rx.q[0] = bad_rx.q[1] = bad_rx.q[2] = bad_rx.q[3] = 0.0f;

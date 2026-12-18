@@ -949,7 +949,8 @@ void Planner::select_plate(const predict::Target & target)
           spin_aim_mode_ = SpinAimMode::PreAimBoundary;
           const double enter_delta = (raw_omega >= 0.0) ? -enter_half : +enter_half;
           pre_aim_plate_id_ = pick_incoming_plate(target, center_yaw, enter_delta, raw_omega);
-          pre_aim_half_window_ = half_window;
+          // 停靠角直接对齐入窗门槛 enter_half，消除 (-half_window, -enter_half) 0.1*hw 死区台阶。
+          pre_aim_half_window_ = enter_half;
           next = (pre_aim_plate_id_ >= 0) ? pre_aim_plate_id_ : ((best_facing >= 0) ? best_facing : best);
         }
       }

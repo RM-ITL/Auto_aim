@@ -324,9 +324,8 @@ void test_planner_spin_adaptive_plate_switch()
   predict::Target t = make_static_target(4.0);
   t.dual_model_enabled = false;
   auto step_target = [&](double dt, double angle, double omega) {
-    t.predict(t.observed_at() + std::chrono::duration_cast<Clock::duration>(
+    t.predict(t.predicted_at() + std::chrono::duration_cast<Clock::duration>(
       std::chrono::duration<double>(dt)));
-    t.update(std::vector<solver::Armor_pose>{});
     auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
     ekf.x << 4.0, 0, 0, 0, 0.10, 0, angle, omega, 0.24, 0, 0;
     t.predict(0.0);
@@ -664,9 +663,8 @@ void test_planner_high_spin_center_degraded()
   t.dual_model_enabled = false;
   auto eval_state = [&](double dt, double angle, double omega, double vy = 0.0, double h_diff = 0.0,
                         const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero()) {
-    t.predict(t.observed_at() + std::chrono::duration_cast<Clock::duration>(
+    t.predict(t.predicted_at() + std::chrono::duration_cast<Clock::duration>(
       std::chrono::duration<double>(dt)));
-    t.update(std::vector<solver::Armor_pose>{});
     auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
     ekf.x << 2.5, 0.0, 0.0, vy, 0.15, 0.0, angle, omega, 0.24, 0.0, h_diff;
     t.predict(0.0);

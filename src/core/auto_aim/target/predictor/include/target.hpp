@@ -185,6 +185,11 @@ private:
 
   bool is_switch_ = false, is_converged_ = false;
   bool multi_plate_observed_ = false;
+  // 本帧 Vehicle11D 槽位切换是否通过「观测朝向同步跳变约 ±slot_angle」物理校验（真实换板证据）。
+  bool switch_verified_ = false;
+  bool prev_primary_obs_valid_ = false;
+  double prev_primary_obs_yaw_ = 0.0;
+  std::chrono::steady_clock::time_point prev_primary_obs_t_{};
 
   motion_model::ExtendedKalmanFilter vehicle_ekf_;
   std::chrono::steady_clock::time_point t_;
@@ -275,6 +280,9 @@ private:
   void update_frame_bookkeeping(int primary_id);
   // 记录本帧看到的槽位类别（0/2 主板、1/3 侧板）与是否只看到一个槽位。
   void mark_slots_seen(const std::vector<int> & slots);
+  // 校验本帧 Vehicle11D 槽位切换是否为真实换板（观测板世界朝向须同步跳变约 d·slot_angle），结果写入 switch_verified_。
+  void verify_vehicle_switch(
+    const std::vector<solver::Armor_pose> & poses, int primary_idx, int last_id_before);
 
   // 整车模型激活：原关联 + 序贯 EKF；返回主观测在 poses 中的下标（无则 -1）。
   int update_vehicle(const std::vector<solver::Armor_pose> & armor_poses);

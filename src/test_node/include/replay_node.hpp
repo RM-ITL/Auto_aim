@@ -80,6 +80,7 @@ private:
   cv::Mat last_bgr_;
   double last_ts_sec_{0.0};
   bool has_image_{false};
+  std::uint64_t unpaired_imu_{0};  // 无新图像可配对而丢弃的 IMU 帧数
 
   // 用首帧 stamp 作零点，得到相对、单调递增的秒时间戳喂给 solver。
   std::int64_t first_stamp_ns_{0};

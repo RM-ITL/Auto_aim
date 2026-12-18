@@ -78,6 +78,9 @@ Target::Target(
   p0_diag_ = P0_dig;
 
   started_at_ = observed_at_ = t;
+  prev_primary_obs_yaw_ = yaw;
+  prev_primary_obs_t_ = t;
+  prev_primary_obs_valid_ = true;
   nominal_geometry_t_ = t;
   nominal_r_ = radius;
   nominal_l_ = 0.0;
@@ -314,8 +317,9 @@ void Target::update(const solver::Armor_pose & armor_pose)
 void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
 {
   observation_dt_ = std::max(0.0, utils::delta_time(t_, observed_at_));
-  observed_at_ = t_;
+  const int last_id_before = last_id;
   is_switch_ = false;
+  switch_verified_ = false;
   armor_obs_valid_ = false;
   adjacent_match_ = false;
   frame_slots_.clear();
@@ -333,12 +337,20 @@ void Target::update(const std::vector<solver::Armor_pose> & armor_poses)
         std::isfinite(pose.world_spherical.yaw) && std::isfinite(pose.world_spherical.pitch) &&
         std::isfinite(pose.world_spherical.distance)) valid.push_back(pose);
   }
+  int vehicle_primary_idx = -1;
   if (active_model_ == TrackingModelType::SingleArmor) update_single(valid);
-  else if (!valid.empty()) update_vehicle(valid);
+  else if (!valid.empty()) vehicle_primary_idx = update_vehicle(valid);
+  verify_vehicle_switch(valid, vehicle_primary_idx, last_id_before);
+  // 仅在至少接受 1 块有效观测时推进 observed_at_（2026-12-17 审查 P1-2），
+  // 避免连续野点全拒帧伪刷新观测时间戳、破坏 observation_dt_>0.1 清零与 Planner settling 判定。
+  const bool obs_accepted = !frame_slots_.empty() || armor_obs_valid_;
+  if (obs_accepted) {
+    observed_at_ = t_;
+  }
   mark_slots_seen(frame_slots_);
 
   if (blend_remaining_frames_ > 0) blend_remaining_frames_--;
-  blend_elapsed_ += observation_dt_;
+  if (obs_accepted) blend_elapsed_ += observation_dt_;
   if (recovery_retry_frames_ > 0) recovery_retry_frames_--;
   if (active_model_ == TrackingModelType::SingleArmor && dual_model_enabled && !forced_single_ && !transitioning()) {
     update_vehicle_candidate(valid);
@@ -658,16 +670,41 @@ void Target::mark_slots_seen(const std::vector<int> & slots)
   single_obs_frames_ = single ? single_obs_frames_ + 1 : 0;
   single_obs_time_ = single ? single_obs_time_ + observation_dt_ : 0.0;
   frame_both_classes_ = armor_num_ == 4 ? main_seen && side_seen : distinct.size() >= 2;
-  if (
-    distinct.size() >= 2 ||
-    (!distinct.empty() && is_switch_ && active_model_ == TrackingModelType::Vehicle11D))
-  {
+  // 多板证据只认：同帧 >=2 块不同槽位板，或通过物理朝向校验的 Vehicle11D 真实换板。
+  // 单板被 uv_associate 错配到假想邻板（is_switch_ 但观测朝向连续）不得解锁，否则 Planner
+  // unverified_single_plate 防线被一次误关联永久击穿（2026-12-17 审查 P1-1，1643 全包 9.4% 帧甩飞）。
+  if (distinct.size() >= 2 || (!distinct.empty() && switch_verified_)) {
     multi_plate_observed_ = true;
   }
   const bool both = active_model_ == TrackingModelType::SingleArmor && frame_both_classes_;
   both_seen_frames_ = both ? both_seen_frames_ + 1 : 0;
   both_seen_time_ = both ? both_seen_time_ + observation_dt_ : 0.0;
 
+}
+
+void Target::verify_vehicle_switch(
+  const std::vector<solver::Armor_pose> & poses, int primary_idx, int last_id_before)
+{
+  // 真实换板时观测板（PnP）世界朝向会同步跳变约 d·slot_angle（4 板 ±90°）；单板平移/遮挡后被错配到
+  // 假想邻板时观测朝向是连续的（Δyaw≈0）。全拒帧（primary_idx<0）不刷新参考，靠 0.2 s 时间窗防陈旧。
+  switch_verified_ = false;
+  if (active_model_ != TrackingModelType::Vehicle11D || primary_idx < 0 ||
+      primary_idx >= static_cast<int>(poses.size()) || armor_num_ <= 0) {
+    return;
+  }
+  const double obs_yaw = poses[primary_idx].world_orientation.yaw;
+  if (is_switch_ && prev_primary_obs_valid_ &&
+      utils::delta_time(t_, prev_primary_obs_t_) <= 0.2) {
+    const double slot_angle = 2.0 * CV_PI / armor_num_;
+    int d = ((last_id - last_id_before) % armor_num_ + armor_num_) % armor_num_;
+    if (d > armor_num_ / 2) d -= armor_num_;
+    const double dyaw = utils::limit_rad(obs_yaw - prev_primary_obs_yaw_);
+    switch_verified_ = d != 0 && std::abs(dyaw) >= 0.5 * slot_angle &&
+                       std::abs(utils::limit_rad(dyaw - d * slot_angle)) <= 0.4 * slot_angle;
+  }
+  prev_primary_obs_yaw_ = obs_yaw;
+  prev_primary_obs_t_ = t_;
+  prev_primary_obs_valid_ = true;
 }
 
 double Target::update_uv(const solver::Armor_pose & armor_pose, int id, bool single_plate_obs)
@@ -1007,15 +1044,53 @@ std::vector<int> Target::uv_associate(
   std::vector<int> slot(std::max(1, n), 0);
   if (n == 0) { primary_id = 0; return slot; }
 
+  // 0. 可见性掩码：只让朝向相机的槽位参与关联（对标 rmcs_auto_aim_v2 robot.cpp visible 掩码），
+  //    背向槽位的重投影可能碰巧贴近单板角点而被误选；全部不可见时（几何发散）兜底全槽位。
+  std::vector<char> visible(std::max(1, armor_num_), 0);
+  bool any_visible = false;
+  for (int s = 0; s < armor_num_; ++s) {
+    visible[s] = uv_slot_faces_camera(s) ? 1 : 0;
+    any_visible = any_visible || visible[s];
+  }
+  if (!any_visible) std::fill(visible.begin(), visible.end(), 1);
+  // 离开 last_id 的像素滞回：last_id 可见且误差不比最优槽位差超过该值时保持不切。
+  constexpr double kKeepLastIdPx = 4.0;
+  const bool last_id_visible = last_id >= 0 && last_id < armor_num_ && visible[last_id];
+  const double slot_angle = 2.0 * CV_PI / std::max(1, armor_num_);
+  // 朝向一致性门控：排除与观测 PnP 朝向相差 > 0.60*slot_angle（4 板约 54°）的假想侧板，
+  // 防止单板横向平移进相邻虚构槽位投影区域时被纯 2D 重投影误吸到擦边侧板；全槽超限时回退全部可见槽位。
+  const double max_ori_err = 0.60 * slot_angle;
+  auto slot_ori_ok = [&](const solver::Armor_pose & pose, int s) -> bool {
+    if (!std::isfinite(pose.world_orientation.yaw)) return true;
+    const double slot_yaw = utils::limit_rad(vehicle_ekf_.x[6] + s * slot_angle);
+    return std::abs(utils::limit_rad(pose.world_orientation.yaw - slot_yaw)) <= max_ori_err;
+  };
+
   // 1. 每个观测的最优槽位与误差；全局最小者为锚点。
   std::vector<int> best_slot(n, 0);
   std::vector<double> best_err(n, 1e18);
+  std::vector<char> ori_gated(n, 0);
   int anchor = 0;
   double anchor_err = 1e18;
   for (int i = 0; i < n; ++i) {
+    bool any_ori_ok = false;
     for (int s = 0; s < armor_num_; ++s) {
+      if (!visible[s] || !slot_ori_ok(poses[i], s)) continue;
+      any_ori_ok = true;
       const double e = uv_reproj_error(poses[i], s);
       if (e < best_err[i]) { best_err[i] = e; best_slot[i] = s; }
+    }
+    ori_gated[i] = any_ori_ok ? 1 : 0;
+    if (!any_ori_ok) {
+      for (int s = 0; s < armor_num_; ++s) {
+        if (!visible[s]) continue;
+        const double e = uv_reproj_error(poses[i], s);
+        if (e < best_err[i]) { best_err[i] = e; best_slot[i] = s; }
+      }
+    }
+    if (last_id_visible && best_slot[i] != last_id && (!any_ori_ok || slot_ori_ok(poses[i], last_id))) {
+      const double e_last = uv_reproj_error(poses[i], last_id);
+      if (e_last <= best_err[i] + kKeepLastIdPx) { best_err[i] = e_last; best_slot[i] = last_id; }
     }
     if (best_err[i] < anchor_err) { anchor_err = best_err[i]; anchor = i; }
   }
@@ -1040,9 +1115,13 @@ std::vector<int> Target::uv_associate(
   for (int k = anchor_pos; k > 0; --k)
     slot[order[k - 1]] = ((slot[order[k]] - 1) % armor_num_ + armor_num_) % armor_num_;
 
-  // 4. 兜底：递推槽位若明显劣于该观测自身最优（递推方向/锚点误判），退回最优槽位。
-  for (int i = 0; i < n; ++i)
-    if (uv_reproj_error(poses[i], slot[i]) > best_err[i] + 5.0) slot[i] = best_slot[i];
+  // 4. 兜底：递推槽位若不可见、朝向失配或明显劣于自身最优（递推方向/锚点误判），退回最优槽位。
+  for (int i = 0; i < n; ++i) {
+    if (!visible[slot[i]] || (ori_gated[i] && !slot_ori_ok(poses[i], slot[i])) ||
+        uv_reproj_error(poses[i], slot[i]) > best_err[i] + 5.0) {
+      slot[i] = best_slot[i];
+    }
+  }
 
   // primary：优先命中 last_id（视为未切换），否则锚点槽位。
   primary_id = slot[anchor];

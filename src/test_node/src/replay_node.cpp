@@ -155,8 +155,14 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
   // Orienta 无 header/stamp，靠 record 端「先 image 后 imu」的 1:1 顺序配对：
   // 此刻 last_bgr_ 即本帧图像。首个 imu 若早于任何 image 则跳过。
   if (!has_image_ || last_bgr_.empty()) {
+    ++unpaired_imu_;
+    if (unpaired_imu_ == 1 || unpaired_imu_ % 100 == 0) {
+      utils::logger()->warn("[Replay] IMU 无新图像配对已丢弃 {} 次（DDS 丢图/乱序，回放可降速）", unpaired_imu_);
+    }
     return;
   }
+  // 每帧图像只消费一次：防止 DDS 丢图/大图晚到时后续 IMU 重复消费旧图，喂入「旧图像 + 新姿态」错配。
+  has_image_ = false;
 
   const Eigen::Quaterniond q_raw(msg->w, msg->x, msg->y, msg->z);  // wxyz
   const double q_norm = q_raw.norm();

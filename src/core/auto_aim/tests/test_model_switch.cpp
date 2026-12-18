@@ -369,7 +369,9 @@ void selection_hysteresis()
   // 预热跨过前 3 帧冷启动锁板期（BL-14），验证稳态多板滞回切换逻辑
   for (int i = 0; i < 4; ++i) f.step(dual(), 0.02);
   auto sample = [&](double angle, double omega = 0.0) {
-    f.step({}, 0.02);
+    // 喂入有效观测以推进 observed_at_（空观测/全拒帧按 P1-2 契约不得伪刷新 observed_at_），随后注入受控几何。
+    f.step(dual(), 0.02);
+    f.target.single_plate_mode = false;
     auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(f.target.ekf());
     ekf.x << 3.0, 0, 0, 0, 0.10, 0, angle, omega, 0.24, 0, 0;
     f.target.predict(0.0);  // Refresh the output after controlled geometry injection.
@@ -1334,6 +1336,45 @@ void single_plate_cold_start_no_phantom_switch_and_pitch_guard(const app_config:
     check(tgt.diag().valid_slot_count == 0, "rejected UV outlier must report valid_slot_count == 0");
     check(tgt.last_id == lid_before && tgt.update_count() == uc_before && !tgt.multi_plate_observed(),
           "rejected UV outlier must NOT mutate last_id, update_count, or multi_plate_observed");
+    check(tgt.observed_at() == t1,
+          "rejected UV outlier must NOT advance observed_at()");
+  }
+
+  // (5) 审查 P1-1 回归：单板横向偏移+小幅偏航抖动下，uv_associate 不得匹配到背向槽位或因单板误切解锁 multi_plate_observed；
+  //     而真实单板换板（观测朝向同步跳变 ~+90°）须通过 verify_vehicle_switch 正确解锁。
+  {
+    const auto t0 = Clock::now();
+    auto p0 = proj_armor({2.2, 0.0, 0.0}, 0.0);
+    p0.timestamp = 0.0;
+    Eigen::VectorXd P0(11);
+    P0 << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1;
+    predict::Target tgt(p0, t0, 0.24, 4, P0);
+    tgt.single_plate_threshold = 20;
+    tgt.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+
+    // 先喂 2 帧正面微扰（无朝向 90° 跳变）
+    for (int k = 1; k <= 2; ++k) {
+      const auto tk = t0 + std::chrono::milliseconds(10 * k);
+      auto pk = proj_armor({2.2, 0.05 * k, 0.0}, 0.12 * k);
+      pk.timestamp = 0.01 * k;
+      tgt.predict(tk);
+      tgt.update({pk});
+      check(tgt.last_id == 0 && !tgt.multi_plate_observed(),
+            "single plate lateral/yaw jitter must stay on slot 0 without unlocking multi_plate_observed");
+    }
+
+    // 接着构造真实换板（车体右转，slot 3 转到正面附近，观测板朝向相对前一帧跳变 ~-90°）
+    const auto t3 = t0 + std::chrono::milliseconds(80);
+    tgt.predict(t3);
+    const auto plates = tgt.armor_xyza_list();
+    // 令车体已旋转使 slot 3 朝向相机（yaw_slot3 ≈ -0.65 rad，与前一帧 0.24 rad 差 ~-0.89 rad > 45°）
+    const_cast<motion_model::ExtendedKalmanFilter &>(tgt.ekf()).x[6] = 0.95;  // slot0=+0.95, slot3=-0.62
+    const auto rot_plates = tgt.armor_xyza_list();
+    auto p_sw = proj_armor(rot_plates[3].head<3>(), rot_plates[3][3]);
+    p_sw.timestamp = 0.08;
+    tgt.update({p_sw});
+    check(tgt.last_id == 3 && tgt.multi_plate_observed(),
+          "genuine plate switch with ~90deg yaw jump must unlock multi_plate_observed");
   }
 }
 
