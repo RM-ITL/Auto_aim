@@ -155,8 +155,8 @@ Tracker:
   min_detect_count: 3              # 最小检测次数
   max_temp_lost_count: 15          # 普通目标的最大临时丢失容忍度
   outpost_max_temp_lost_count: 30  # 前哨站的最大临时丢失容忍度
-  # 前哨站特化参数
-  outpost_min_detect_count: 3      # 前哨站的最小检测次数（更快进入tracking）
+  # 前哨站特化参数（120 fps 下 6 帧约 50 ms，既远短于 600–800 ms 前哨站可见窗又抑制 3 帧模糊误分类）
+  outpost_min_detect_count: 6      # 前哨站的最小检测次数
   outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
   # 单板观测模式参数
   single_plate_threshold: 20       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
@@ -165,7 +165,7 @@ Tracker:
   use_uv_observation: true        # 打开切到 uv 观测（单灯条 4 维）
   uv_pixel_std: 6.0                # uv 观测噪声标准差(px)，R = uv_pixel_std²·I₄
   radius_min: 0.10                 # 状态 clamp：半径下界(m)
-  radius_max: 0.40                 # 状态 clamp：半径上界(m)
+  radius_max: 0.45                 # 状态 clamp：半径上界(m)（内缩 0.02m 后红线 0.43m，给 0.33m 靶车留足 10cm 裕量）
   uv_jacobian_analytic: true       # uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍)
   single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
   # 双模型目标跟踪参数
@@ -247,7 +247,7 @@ Planner:
   # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
   shoot_delay: 0.0 # s
   # 超临界中心退化入口显式上限覆写 (rad/s)：0.0=关闭（由 max_yaw_acc 与 high_speed_delay_time 自动决定，48ms 约 8.2 rad/s）。
-  # 电控 Yaw 3.2Hz 阻尼整改前可临时设为 5.5~6.0 避开中速共振，改完电控后设回 0.0。
+  # 电控 Yaw BL-13 整改前若需在 5.0 rad/s 档应急稳瞄，可临时设为 4.5（5.5 滞回仅覆 10–30% 拦不住暴走）；改完电控后设回 0.0。
   max_track_spin_omega: 0.0
 
 

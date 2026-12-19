@@ -195,7 +195,8 @@ private:
     std::chrono::steady_clock::time_point t,
     bool read_only = false,
     const TrackSlot * exclude_slot = nullptr,
-    std::optional<SolvedRecord> * out_last_solved = nullptr);
+    std::optional<SolvedRecord> * out_last_solved = nullptr,
+    bool disallow_outpost = false);
   bool update_target(
     TrackSlot & slot,
     std::list<Armors> & armors,

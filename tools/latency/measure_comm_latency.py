@@ -120,6 +120,7 @@ class SampleBuffer:
     cmd_yaw_vel: List[float] = field(default_factory=list)
     cmd_yaw_acc: List[float] = field(default_factory=list)
     fb_yaw_vel: List[float] = field(default_factory=list)
+    fb_yaw_acc: List[float] = field(default_factory=list)
     fb_pitch_vel: List[float] = field(default_factory=list)
     raw_gimbal_yaw: List[float] = field(default_factory=list)
     single_plate: List[bool] = field(default_factory=list)
@@ -145,6 +146,7 @@ class SampleBuffer:
         self.cmd_yaw_vel.append(float(getattr(m, "yaw_vel", float("nan"))))
         self.cmd_yaw_acc.append(float(getattr(m, "yaw_acc", float("nan"))))
         self.fb_yaw_vel.append(float(getattr(m, "yaw_vel_gimbal", float("nan"))))
+        self.fb_yaw_acc.append(float(getattr(m, "yaw_acc_gimbal", float("nan"))))
         self.fb_pitch_vel.append(float(getattr(m, "pitch_vel_gimbal", float("nan"))))
         self.raw_gimbal_yaw.append(float(getattr(m, "raw_gimbal_yaw", float("nan"))))
         self.single_plate.append(bool(getattr(m, "single_plate", False)))
@@ -163,7 +165,7 @@ class SampleBuffer:
                 "t", "cmd_yaw", "fb_yaw", "cmd_pitch", "fb_pitch", "fire", "bullet_speed",
                 "tgt_yaw", "omega", "radius", "enable_control", "target_valid",
                 "raw_armor_yaw", "raw_armor_valid",
-                "cmd_yaw_vel", "cmd_yaw_acc", "fb_yaw_vel", "fb_pitch_vel",
+                "cmd_yaw_vel", "cmd_yaw_acc", "fb_yaw_vel", "fb_yaw_acc", "fb_pitch_vel",
                 "raw_gimbal_yaw", "single_plate",
             ):
                 seq = getattr(self, attr)
@@ -904,6 +906,201 @@ def _detect_pitch_oscillation(
     return best
 
 
+def _detect_yaw_wrong_way_runaway(
+    t: np.ndarray,
+    cmd_y: np.ndarray,
+    fb_y: np.ndarray,
+    yv: np.ndarray,
+    ya: np.ndarray,
+    ctrl: np.ndarray,
+):
+    """基于原始采样（禁平滑）检出 Yaw「已越界 >3° 仍维持同向满力矩加速」硬异常（BL-13 非线性锁死特征）。"""
+    n = len(t)
+    if n < 30 or len(cmd_y) != n or len(fb_y) != n or len(yv) != n or len(ctrl) != n:
+        return None
+    dts = np.diff(t)
+    pos_dts = dts[np.isfinite(dts) & (dts > 1e-4) & (dts < 0.1)]
+    if len(pos_dts) < 10:
+        return None
+    med_dt = float(np.median(pos_dts))
+
+    # 优先用 /debug.yaw_acc_gimbal（只要字段有效且存在非零值即直用）；缺失/全 NaN/全 0 时回退至原始 (t, fb_yaw_vel) 一阶差分
+    ya_use = None
+    if len(ya) == n:
+        ya_fin = np.isfinite(ya)
+        if np.sum(ya_fin) >= 20 and np.any(np.abs(ya[ya_fin]) > 1e-4):
+            ya_use = ya
+    if ya_use is None:
+        yv_fin = np.isfinite(yv)
+        if np.sum(yv_fin) < 20 or not np.any(np.abs(yv[yv_fin]) > 1e-4):
+            return None
+        ya_use = np.full(n, np.nan, dtype=float)
+        dt_step = np.diff(t)
+        valid_step = np.isfinite(dt_step) & (dt_step >= 0.003) & (dt_step <= 0.030)
+        dyv = np.diff(yv)
+        ok_d = valid_step & np.isfinite(dyv)
+        ya_use[1:][ok_d] = dyv[ok_d] / dt_step[ok_d]
+
+    err_deg = np.rad2deg(_wrap(cmd_y - fb_y))
+    # 物理传输滞后护栏：要求瞬时误差 cmd(t)-fb(t) 与 30ms 前指令误差 cmd(t-30ms)-fb(t) 同时 >3° 反向，
+    # 且 t-30ms 时刻同样处于控制态（防刚使能切入 20–30ms 通信滞后窗误报），排除正常高频锯齿波滞后假阳性。
+    ok_cy = np.isfinite(cmd_y) & np.isfinite(t)
+    if np.sum(ok_cy) < 20:
+        return None
+    cy_u = _unwrap(cmd_y[ok_cy])
+    t_cy = t[ok_cy]
+    tq = t - 0.030
+    in_delay = (tq >= t_cy[0]) & (tq <= t_cy[-1])
+    cmd_y_d30 = np.full(n, np.nan, dtype=float)
+    cmd_y_d30[in_delay] = np.interp(tq[in_delay], t_cy, cy_u)
+    ctrl_d30 = np.zeros(n, dtype=bool)
+    ctrl_d30[in_delay] = np.interp(tq[in_delay], t, ctrl.astype(float)) > 0.99
+    err_d30_deg = np.rad2deg(_wrap(cmd_y_d30 - fb_y))
+
+    ok = ctrl & ctrl_d30 & np.isfinite(err_deg) & np.isfinite(err_d30_deg) & np.isfinite(yv) & np.isfinite(ya_use)
+    wrong_neg = ok & (err_deg > 3.0) & (err_d30_deg > 3.0) & (yv < -2.0) & (ya_use < -20.0)
+    wrong_pos = ok & (err_deg < -3.0) & (err_d30_deg < -3.0) & (yv > 2.0) & (ya_use > 20.0)
+    idx = np.where(wrong_neg | wrong_pos)[0]
+    if len(idx) == 0:
+        return None
+
+    # 仅合并同向且近连续帧（间隔 <= max(25ms, 2.5*med_dt)），杜绝相隔 40ms 的两帧孤立毛刺拼成伪 >=30ms 硬锁死
+    merge_gap_s = max(0.025, 2.5 * med_dt)
+    episodes = []
+    cur = [int(idx[0])]
+    cur_neg = bool(wrong_neg[cur[0]])
+    for k in idx[1:]:
+        ki = int(k)
+        k_neg = bool(wrong_neg[ki])
+        if k_neg == cur_neg and (t[ki] - t[cur[-1]]) <= merge_gap_s:
+            cur.append(ki)
+        else:
+            episodes.append(cur)
+            cur = [ki]
+            cur_neg = k_neg
+    episodes.append(cur)
+
+    t0 = float(t[0])
+    n_hard = 0
+    max_dur_ms = 0.0
+    worst_err = 0.0
+    worst_yv = 0.0
+    worst_t = 0.0
+    for ep in episodes:
+        # 基于实际命中帧累计时长判定硬锁死（至少 2 帧且累计时长 >= 29 ms），防低频单帧或稀疏毛刺误报
+        dur_ms = float(len(ep) * med_dt * 1e3)
+        if len(ep) >= 2 and dur_ms >= 29.0:
+            n_hard += 1
+        ahead = (t >= t[ep[0]]) & (t <= t[ep[-1]] + 0.15) & ctrl & np.isfinite(err_deg)
+        pk_err = float(np.max(np.abs(err_deg[ahead]))) if np.any(ahead) else float(np.max(np.abs(err_deg[ep])))
+        pk_yv = float(np.max(np.abs(yv[ep])))
+        if dur_ms > max_dur_ms:
+            max_dur_ms = dur_ms
+        if pk_err > worst_err:
+            worst_err = pk_err
+            worst_yv = pk_yv
+            worst_t = float(t[ep[0]] - t0)
+
+    return {
+        "n_episodes": len(episodes),
+        "n_hard_30ms": n_hard,
+        "max_dur_ms": max_dur_ms,
+        "worst_err_deg": worst_err,
+        "worst_peak_yv": worst_yv,
+        "worst_t_s": worst_t,
+    }
+
+
+def _detect_pitch_drive_loss(
+    grid: np.ndarray,
+    cmd_p_g: np.ndarray,
+    fb_p_g: np.ndarray,
+    ctrl_g: np.ndarray,
+    cp_ok_g: np.ndarray,
+    fp_ok_g: np.ndarray,
+    dt: float,
+):
+    """滑动 5 s 窗口检出 Pitch 轴中途掉驱/卡死（指令持续变化但反馈纹丝不动且滞后对齐相关性崩塌）。"""
+    ng = len(grid)
+    win_n = max(50, int(round(5.0 / dt)))
+    step_n = max(10, int(round(1.0 / dt)))
+    max_lag_n = max(1, int(round(0.08 / dt)))
+    if ng < win_n:
+        return None
+
+    valid_all = ctrl_g & cp_ok_g & fp_ok_g
+    t0 = float(grid[0])
+    flagged_wins = []
+    for s in range(0, ng - win_n + 1, step_n):
+        e = s + win_n
+        vm = valid_all[s:e]
+        if int(vm.sum()) < int(0.80 * win_n):
+            continue
+        c_deg = np.rad2deg(cmd_p_g[s:e])
+        f_deg = np.rad2deg(fb_p_g[s:e])
+        c_std = float(np.std(c_deg[vm]))
+        f_std = float(np.std(f_deg[vm]))
+        if c_std < 0.45 or f_std > 0.15 or (f_std / c_std) > 0.25:
+            continue
+        err_abs = np.abs(np.rad2deg(_wrap(cmd_p_g[s:e][vm] - fb_p_g[s:e][vm])))
+        med_err = float(np.median(err_abs))
+        p90_err = float(np.percentile(err_abs, 90))
+        if p90_err < 0.80:
+            continue
+
+        # 0..80 ms 滞后对齐最大相关系数，防止正常大相位滞后云台被误报
+        best_corr = -1.0
+        for lag in range(0, min(max_lag_n + 1, win_n // 4)):
+            cs = c_deg[: win_n - lag]
+            fs = f_deg[lag:]
+            ms = vm[: win_n - lag] & vm[lag:]
+            if int(ms.sum()) < 30:
+                continue
+            cv = cs[ms]
+            fv = fs[ms]
+            sc = float(np.std(cv))
+            sf = float(np.std(fv))
+            if sc < 1e-4 or sf < 1e-4:
+                corr = 0.0
+            else:
+                corr = float(np.mean((cv - np.mean(cv)) * (fv - np.mean(fv))) / (sc * sf))
+            if corr > best_corr:
+                best_corr = corr
+        if best_corr <= 0.25:
+            flagged_wins.append({
+                "t_start_s": float(grid[s] - t0),
+                "t_end_s": float(grid[e - 1] - t0),
+                "cmd_std_deg": c_std,
+                "fb_std_deg": f_std,
+                "max_corr": best_corr,
+                "med_err_deg": med_err,
+                "p90_err_deg": p90_err,
+            })
+
+    if not flagged_wins:
+        return None
+
+    # 合并重叠/相邻窗口为连续时段，返回最长掉驱时段
+    merged = []
+    cur = dict(flagged_wins[0])
+    for w in flagged_wins[1:]:
+        if w["t_start_s"] <= cur["t_end_s"] + 0.5:
+            cur["t_end_s"] = max(cur["t_end_s"], w["t_end_s"])
+            cur["cmd_std_deg"] = max(cur["cmd_std_deg"], w["cmd_std_deg"])
+            cur["fb_std_deg"] = min(cur["fb_std_deg"], w["fb_std_deg"])
+            cur["max_corr"] = min(cur["max_corr"], w["max_corr"])
+            cur["med_err_deg"] = max(cur["med_err_deg"], w["med_err_deg"])
+            cur["p90_err_deg"] = max(cur["p90_err_deg"], w["p90_err_deg"])
+        else:
+            merged.append(cur)
+            cur = dict(w)
+    merged.append(cur)
+
+    best = max(merged, key=lambda x: (x["t_end_s"] - x["t_start_s"], x["p90_err_deg"]))
+    best["duration_s"] = best["t_end_s"] - best["t_start_s"]
+    return best
+
+
 def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
     """输出与硬件/电控/调参强相关的体检摘要，单人离线即可识别常见异常。"""
     n = len(t)
@@ -918,10 +1115,12 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
         "pitch_p99_err_deg": None,
         "pitch_runaway": False,
         "pitch_dead": False,
+        "pitch_drive_loss": None,
         "pitch_cmd_span_deg": None,
         "pitch_fb_span_deg": None,
         "pitch_osc": None,
         "yaw_step": None,
+        "yaw_wrong_way": None,
         "bullet_zero_on_fire": False,
     }
     if n < 2 or not (np.isfinite(t[0]) and np.isfinite(t[-1])) or t[-1] <= t[0]:
@@ -1079,6 +1278,10 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
             out["pitch_osc"] = _detect_pitch_oscillation(
                 grid, cmd_p_g, fb_p_g, ctrl_g, cp_ok_g, fp_ok_g, dt
             )
+            # 3b-2) Pitch 轴中途掉驱/卡死滑动窗检测（覆盖平地窄幅指令 + 前半段正常后半段失能场景）
+            out["pitch_drive_loss"] = _detect_pitch_drive_loss(
+                grid, cmd_p_g, fb_p_g, ctrl_g, cp_ok_g, fp_ok_g, dt
+            )
 
         # 3c) Yaw 干净阶跃欠阻尼超调检测
         cy_arr = np.asarray(buf.cmd_yaw, dtype=float)
@@ -1093,6 +1296,17 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
             out["yaw_step"] = _detect_yaw_step_overshoot(
                 grid, cmd_y_g, fb_u, ctrl_g, cy_ok_g, fb_ok_g, dt
             )
+
+    # 3d) Yaw 越界满力矩锁死检测（必须在原始采样上评估，禁经平滑削平急刹拐点）
+    if len(buf.fb_yaw_vel) == n:
+        out["yaw_wrong_way"] = _detect_yaw_wrong_way_runaway(
+            t,
+            np.asarray(buf.cmd_yaw, dtype=float),
+            fb_y_arr,
+            np.asarray(buf.fb_yaw_vel, dtype=float),
+            np.asarray(buf.fb_yaw_acc, dtype=float) if len(buf.fb_yaw_acc) == n else np.empty(0),
+            ctrl,
+        )
 
     # 4) 下位机字段误复用检测：pitch_vel_gimbal == yaw_vel_gimbal
     if len(buf.fb_yaw_vel) == n and len(buf.fb_pitch_vel) == n:
@@ -1165,6 +1379,14 @@ def _report_health(h):
                 f"t≈{osc['t_start_s']:.1f}~{osc['t_end_s']:.1f}s），"
                 "请在 PlotJuggler 放大该时段查看 /debug/pitch vs pitch_gimbal 并交电控调阻尼"
             )
+        pdl = h.get("pitch_drive_loss")
+        if pdl is not None:
+            flags.append(
+                f"[WARN] Pitch 轴疑似中途掉驱/卡死（t≈{pdl['t_start_s']:.1f}~{pdl['t_end_s']:.1f}s，"
+                f"持续 {pdl['duration_s']:.1f}s：指令 std={pdl['cmd_std_deg']:.2f}° 但反馈仅 "
+                f"std={pdl['fb_std_deg']:.2f}°、滞后对齐相关={pdl['max_corr']:+.2f}、P90误差={pdl['p90_err_deg']:.2f}°），"
+                "请急查 Pitch 电机过热/过流/CAN 掉线或机械卡阻"
+            )
     yst = h.get("yaw_step")
     if yst is not None and yst["n_flagged"] > 0:
         reb_s = f"，回弹 {yst['worst_rebound_deg']:+.1f}°" if yst["worst_rebound_deg"] <= -1.0 else ""
@@ -1172,6 +1394,14 @@ def _report_health(h):
             f"[WARN] Yaw 轴阶跃欠阻尼超调（{yst['n_flagged']}/{yst['n_steps']} 次干净阶跃超标，"
             f"最大超调 +{yst['max_os_deg']:.1f}° / +{yst['max_os_pct']:.0f}%{reb_s}，"
             f"发生在 t≈{yst['worst_t_s']:.1f}s），建议电控查 Yaw PID 阻尼并核对 PlotJuggler"
+        )
+    yww = h.get("yaw_wrong_way")
+    if yww is not None and (yww["n_hard_30ms"] >= 1 or yww["n_episodes"] >= 3):
+        flags.append(
+            f"[WARN] Yaw 轴检出越界满力矩锁死/刹车失灵（共 {yww['n_episodes']} 次，其中 >=30ms 硬锁死 "
+            f"{yww['n_hard_30ms']} 次，最长 {yww['max_dur_ms']:.0f}ms，最坏误差 {yww['worst_err_deg']:.1f}°、"
+            f"峰值 |yv|={yww['worst_peak_yv']:.2f} rad/s，发生在 t≈{yww['worst_t_s']:.1f}s），"
+            "建议电控查下位机位置/速度环抗饱和、外环/CAN 任务抢占与非线性控制项"
         )
     if h.get("bullet_zero_on_fire"):
         flags.append(

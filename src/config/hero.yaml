@@ -146,7 +146,7 @@ Tracker:
   max_temp_lost_count: 10          # 普通目标的最大临时丢失容忍度
   outpost_max_temp_lost_count: 30  # 前哨站的最大临时丢失容忍度
   # 前哨站特化参数
-  outpost_min_detect_count: 3      # 前哨站的最小检测次数（更快进入tracking）
+  outpost_min_detect_count: 6      # 前哨站的最小检测次数（抑制 3 帧运动模糊误分类）
   outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
   # 单板观测模式参数
   single_plate_threshold: 50       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数

@@ -1574,17 +1574,30 @@ bool Target::solve_orthogonal_pair_radii(
   const double r_o = -dp.dot(uo);
   const double lo = std::max(0.05, radius_min_ - 0.05);
   const double hi = std::min(0.50, radius_max_ + 0.05);
-  if (!std::isfinite(r_e) || !std::isfinite(r_o) || r_e < lo || r_e > hi || r_o < lo || r_o > hi) {
+  // 拒收单帧斜角 PnP 畸变解：必须在 clamp 之前校验 |r_e - r_o| <= 0.15 m
+  // （RM 常规长方形底盘差值 <= 0.12 m；17:28 实包单帧畸变解达 0.19~0.24 m 会反复重启预热窗）。
+  constexpr double kMaxDualRadiusAsymmetry = 0.15;
+  if (!std::isfinite(r_e) || !std::isfinite(r_o) ||
+      r_e < lo || r_e > hi || r_o < lo || r_o > hi ||
+      std::abs(r_e - r_o) > kMaxDualRadiusAsymmetry) {
     return false;
   }
 
-  const double safe_lo = use_uv_ ? (radius_min_ + 0.02) : (kMinArmorRadius + radius_margin + 0.01);
-  const double safe_hi = use_uv_ ? (radius_max_ - 0.02) : (kMaxArmorRadius - radius_margin - 0.01);
+  // 与 vehicle_geometry_near_bound() 保持单一真源：先取物理发散安全界与 UV clamp 内缩界的交集，
+  // 再统一向内留出 0.01 m 缓冲（避免非 UV 重复内缩或 radius_margin>0.07 时初值压线被当帧踢回单板）。
+  double safe_lo = kMinArmorRadius + radius_margin;
+  double safe_hi = kMaxArmorRadius - radius_margin;
+  if (use_uv_) {
+    safe_lo = std::max(safe_lo, radius_min_ + 0.02);
+    safe_hi = std::min(safe_hi, radius_max_ - 0.02);
+  }
   if (!std::isfinite(safe_lo) || !std::isfinite(safe_hi) || safe_lo >= safe_hi) {
     return false;
   }
-  out_r_even = std::clamp(r_e, safe_lo, safe_hi);
-  out_r_odd = std::clamp(r_o, safe_lo, safe_hi);
+  const double inner_lo = (safe_lo + 0.02 < safe_hi) ? (safe_lo + 0.01) : safe_lo;
+  const double inner_hi = (safe_lo + 0.02 < safe_hi) ? (safe_hi - 0.01) : safe_hi;
+  out_r_even = std::clamp(r_e, inner_lo, inner_hi);
+  out_r_odd = std::clamp(r_o, inner_lo, inner_hi);
   const Eigen::Vector2d c_e = pe.world_position.head<2>() + out_r_even * ue;
   const Eigen::Vector2d c_o = po.world_position.head<2>() + out_r_odd * uo;
   out_center_xy = 0.5 * (c_e + c_o);

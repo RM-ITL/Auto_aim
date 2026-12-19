@@ -23,6 +23,8 @@ find_package(auto_buff REQUIRED)
 find_package(auto_base REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
+find_package(rosbag2_cpp REQUIRED)
+find_package(rosbag2_storage REQUIRED)
 find_package(Ceres 2.0 QUIET)
 
 add_executable(deep_node
@@ -238,6 +240,8 @@ ament_target_dependencies(replay_node
   autoaim_msgs
   sensor_msgs
   cv_bridge
+  rosbag2_cpp
+  rosbag2_storage
 )
 
 target_link_libraries(deep_node

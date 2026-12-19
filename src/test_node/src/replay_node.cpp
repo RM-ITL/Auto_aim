@@ -16,6 +16,11 @@
 #include <cv_bridge/cv_bridge.h>
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
+#include <rclcpp/serialization.hpp>
+#include <rclcpp/serialized_message.hpp>
+#include <rosbag2_cpp/reader.hpp>
+#include <rosbag2_storage/storage_filter.hpp>
+#include <rosbag2_storage/storage_options.hpp>
 
 #include "app_config/app_config.hpp"
 #include "armor.hpp"
@@ -47,6 +52,7 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
 
   image_topic_ = ros_node_->declare_parameter<std::string>("image_topic", image_topic_);
   imu_topic_ = ros_node_->declare_parameter<std::string>("imu_topic", imu_topic_);
+  bag_path_ = ros_node_->declare_parameter<std::string>("bag_path", "");
   use_dynamic_roi_ = ros_node_->declare_parameter<bool>("use_dynamic_roi", true);
   // 兼容历史录包开关：2026-12-17 修正 HikCamera Bayer 映射前录制的包在 bgr8 话题里实际存的是 RGB，
   // 回放此类旧包时传 -p legacy_rgb_bag:=true 自动翻回真实 BGR；新录包默认 false 零拷贝直通 BGR。
@@ -84,14 +90,17 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
   debug_pub_ = ros_node_->create_publisher<autoaim_msgs::msg::Debug>(
     "debug", rclcpp::QoS(10));
 
-  // 与 record_node 一致：可靠 QoS + 深队列，避免回放丢帧。
-  auto qos = rclcpp::QoS(rclcpp::KeepLast(50)).reliable();
-  image_sub_ = ros_node_->create_subscription<sensor_msgs::msg::Image>(
-    image_topic_, qos,
-    [this](const sensor_msgs::msg::Image::ConstSharedPtr msg) { image_callback(msg); });
-  imu_sub_ = ros_node_->create_subscription<autoaim_msgs::msg::Orienta>(
-    imu_topic_, qos,
-    [this](const autoaim_msgs::msg::Orienta::ConstSharedPtr msg) { imu_callback(msg); });
+  // 直读 bag_path 模式下不创建 DDS 订阅，避免同域其他节点话题串扰；仅订阅模式才挂载 DDS 回调。
+  if (bag_path_.empty()) {
+    // 与 record_node 一致：可靠 QoS + 深队列，避免回放丢帧。
+    auto qos = rclcpp::QoS(rclcpp::KeepLast(50)).reliable();
+    image_sub_ = ros_node_->create_subscription<sensor_msgs::msg::Image>(
+      image_topic_, qos,
+      [this](const sensor_msgs::msg::Image::ConstSharedPtr msg) { image_callback(msg); });
+    imu_sub_ = ros_node_->create_subscription<autoaim_msgs::msg::Orienta>(
+      imu_topic_, qos,
+      [this](const autoaim_msgs::msg::Orienta::ConstSharedPtr msg) { imu_callback(msg); });
+  }
 
   const char * display = std::getenv("DISPLAY");
   if (display != nullptr && display[0] != '\0') {
@@ -106,8 +115,11 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
   }
 
   utils::logger()->info(
-    "[Replay] 全链路模块初始化完成 (dynamic_roi={}, legacy_rgb_bag={}, bullet_speed={:.1f}m/s)",
-    use_dynamic_roi_, legacy_rgb_bag_, replay_bullet_speed_);
+    "[Replay] 全链路模块初始化完成 (mode={}, dynamic_roi={}, legacy_rgb_bag={}, bullet_speed={:.1f}m/s)",
+    bag_path_.empty() ? "dds" : "direct_bag", use_dynamic_roi_, legacy_rgb_bag_, replay_bullet_speed_);
+  if (!bag_path_.empty()) {
+    utils::logger()->info("[Replay] 直读录包路径: {}", bag_path_);
+  }
   utils::logger()->info("[Replay] 图像话题: {}", image_topic_);
   utils::logger()->info("[Replay] 四元数话题: {}", imu_topic_);
   utils::logger()->info("[Replay] 检测+解算+Tracker+Planner+Shooter 全链路离线回放，输出 /debug 与 [NIS-STAT]");
@@ -144,7 +156,16 @@ void ReplayApp::image_callback(const sensor_msgs::msg::Image::ConstSharedPtr & m
   const std::int64_t stamp_ns = rclcpp::Time(msg->header.stamp).nanoseconds();
   if (!first_stamp_set_) {
     first_stamp_ns_ = stamp_ns;
+    last_stamp_ns_ = stamp_ns;
     first_stamp_set_ = true;
+  } else if (stamp_ns < last_stamp_ns_) {
+    utils::logger()->warn(
+      "[Replay] 检测到非单调回退图像时间戳 (dt={:.4f}s)，跳过本帧防污染 Tracker 时钟",
+      static_cast<double>(stamp_ns - last_stamp_ns_) / 1e9);
+    has_image_ = false;
+    return;
+  } else {
+    last_stamp_ns_ = stamp_ns;
   }
   last_ts_sec_ = static_cast<double>(stamp_ns - first_stamp_ns_) / 1e9;
   has_image_ = true;
@@ -360,18 +381,19 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
       "[Replay] {:.1f} fps | 本窗口装甲板 {} 个，PnP 成功 {} ({:.0f}%)",
       fps, armor_count_window_, pnp_success_window_, pnp_rate);
 
-    // NIS 一致性聚合：一致时 nis_mean≈4、over9.488≈5%、各维 nres_rms≈1。
+    // NIS 一致性聚合：一致时 nis_mean≈4(YPDA)/8(UV)、超 χ² 95% 分位约 5%、各维 nres_rms≈1。
     // 逐维标签随观测模式切换：YPDA=[yaw,pitch,dist,angle]；uv=[u_up,v_up,u_lo,v_lo]（灯条上/下端点像素）。
     if (nis_frames_window_ > 0) {
       const double n = static_cast<double>(nis_frames_window_);
+      const double nis_thresh_label = uv_mode_ ? 15.507 : 9.488;
       const char * l0 = uv_mode_ ? "u_up" : "yaw";
       const char * l1 = uv_mode_ ? "v_up" : "pitch";
       const char * l2 = uv_mode_ ? "u_lo" : "dist";
       const char * l3 = uv_mode_ ? "v_lo" : "angle";
       utils::logger()->info(
-        "[NIS-STAT] frames={} nis_mean={:.2f} nis_max={:.2f} over9.488={:.1f}% "
+        "[NIS-STAT] frames={} nis_mean={:.2f} nis_max={:.2f} over{:.3f}={:.1f}% "
         "nres_rms {}={:.2f} {}={:.2f} {}={:.2f} {}={:.2f}",
-        nis_frames_window_, nis_sum_window_ / n, nis_max_window_,
+        nis_frames_window_, nis_sum_window_ / n, nis_max_window_, nis_thresh_label,
         100.0 * static_cast<double>(nis_over_window_) / n,
         l0, std::sqrt(nres_sq_sum_[0] / n), l1, std::sqrt(nres_sq_sum_[1] / n),
         l2, std::sqrt(nres_sq_sum_[2] / n), l3, std::sqrt(nres_sq_sum_[3] / n));
@@ -433,8 +455,90 @@ void ReplayApp::write_diag_row(
     plan_result.yaw, plan_result.pitch);
 }
 
+int ReplayApp::run_direct_bag()
+{
+  const std::filesystem::path raw_path(bag_path_);
+  if (!std::filesystem::exists(raw_path)) {
+    utils::logger()->error("[Replay] bag_path 不存在: {}", bag_path_);
+    return 1;
+  }
+
+  auto normalize_topic = [](const std::string & t) -> std::string {
+    if (!t.empty() && t.front() != '/') {
+      return "/" + t;
+    }
+    return t;
+  };
+  const std::string img_topic = normalize_topic(image_topic_);
+  const std::string imu_topic = normalize_topic(imu_topic_);
+
+  rosbag2_storage::StorageOptions storage_options;
+  storage_options.uri = raw_path.string();
+  // 传入单个 .db3 文件时严格仅打开该文件（不静默重定向到父目录，防止相对路径空 URI 或多片分包串读）；
+  // 传入 bag 目录时由 rosbag2 自动按 metadata.yaml 读取完整分片。
+  if (std::filesystem::is_regular_file(raw_path) && raw_path.extension() == ".db3") {
+    storage_options.storage_id = "sqlite3";
+  }
+
+  rosbag2_cpp::Reader reader;
+  reader.open(storage_options);
+
+  rosbag2_storage::StorageFilter filter;
+  filter.topics = {img_topic, imu_topic};
+  reader.set_filter(filter);
+
+  rclcpp::Serialization<sensor_msgs::msg::Image> image_ser;
+  rclcpp::Serialization<autoaim_msgs::msg::Orienta> imu_ser;
+
+  std::uint64_t total_images = 0;
+  std::uint64_t total_imus = 0;
+  utils::logger()->info("[Replay] 开始直读录包零丢帧离线回放: {}", storage_options.uri);
+
+  while (rclcpp::ok() && !quit_.load() && !g_stop_requested.load() && reader.has_next()) {
+    auto bag_msg = reader.read_next();
+    if (!bag_msg || !bag_msg->serialized_data) {
+      continue;
+    }
+    rclcpp::SerializedMessage serialized_msg(*bag_msg->serialized_data);
+    if (bag_msg->topic_name == img_topic) {
+      auto msg = std::make_shared<sensor_msgs::msg::Image>();
+      image_ser.deserialize_message(&serialized_msg, msg.get());
+      ++total_images;
+      image_callback(msg);
+    } else if (bag_msg->topic_name == imu_topic) {
+      auto msg = std::make_shared<autoaim_msgs::msg::Orienta>();
+      imu_ser.deserialize_message(&serialized_msg, msg.get());
+      ++total_imus;
+      imu_callback(msg);
+    }
+  }
+
+  if (diag_csv_.is_open()) {
+    diag_csv_.flush();
+  }
+  utils::logger()->info(
+    "[Replay] 直读回放完成: images={}, imus={}, unpaired_imu={}",
+    total_images, total_imus, unpaired_imu_);
+
+  if (!quit_.load() && !g_stop_requested.load() && (total_images == 0 || total_imus == 0)) {
+    std::string avail;
+    for (const auto & tm : reader.get_all_topics_and_types()) {
+      if (!avail.empty()) avail += ", ";
+      avail += tm.name;
+    }
+    utils::logger()->error(
+      "[Replay] 录包缺少有效图像/姿态帧 (images={}, imus={}, 期望话题: {} & {}, 包内话题: [{}])",
+      total_images, total_imus, img_topic, imu_topic, avail);
+    return 1;
+  }
+  return 0;
+}
+
 int ReplayApp::run()
 {
+  if (!bag_path_.empty()) {
+    return run_direct_bag();
+  }
   utils::logger()->info("[Replay] 开始回放，等待 `ros2 bag play` 数据；Ctrl-C 停止");
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(ros_node_);
@@ -476,9 +580,11 @@ int main(int argc, char ** argv)
       << "用法: ros2 run test_pipeline replay_node [config-path] [--ros-args -p key:=val ...]\n"
       << "默认 config-path: src/config/standard3.yaml\n\n"
       << "ROS 参数（通过 --ros-args -p key:=val 传入）:\n"
+      << "  bag_path        : 直读 rosbag2 目录或 .db3 文件零丢帧离线回放 (默认空=DDS 订阅)\n"
       << "  image_topic     : 图像话题 (默认 /image_raw)\n"
       << "  imu_topic       : 四元数话题 (默认 /imu/quaternion)\n"
       << "  use_dynamic_roi : 启用 EKF 重投影动态 ROI (默认 true)\n"
+      << "  legacy_rgb_bag  : 兼容 BGR8 修复前旧录包的 RGB->BGR 翻转 (默认 false)\n"
       << "  bullet_speed    : 回放 Planner/Shooter 使用弹速 m/s (默认 23.0)\n"
       << "  diag_csv        : 逐帧全链路诊断 CSV 输出路径 (默认空=关闭)\n";
     rclcpp::shutdown();

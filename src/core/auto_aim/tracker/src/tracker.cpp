@@ -267,11 +267,14 @@ std::list<TargetVariant> Tracker::track(
         standby_.reset_to_lost();
       }
     } else {
+      // 对称防篡位：非前哨站主槽处于短暂 temp_lost 时，禁止 standby 备槽用误分类的 outpost 预热并热接管车辆目标
+      // （战场物理上车辆绝不会在 125 ms 遮挡内变成前哨站；若真切打前哨站，待主槽 lost 后正常建轨）。
       std::optional<SolvedRecord> standby_solved;
       bool standby_found = false;
       if (standby_.state == "lost") {
         standby_found = set_target(
-          standby_, armors, t, /*read_only=*/true, /*exclude_slot=*/&cur_, &standby_solved);
+          standby_, armors, t, /*read_only=*/true, /*exclude_slot=*/&cur_, &standby_solved,
+          /*disallow_outpost=*/true);
       } else {
         standby_found = update_target(
           standby_, armors, t, self_vel, /*allow_mislabel_fallback=*/false,
@@ -281,7 +284,7 @@ std::list<TargetVariant> Tracker::track(
       if (!check_slot_health(standby_, "standby")) {
         standby_.reset_to_lost();
       }
-      if (standby_.state == "tracking") {
+      if (standby_.state == "tracking" && !standby_.is_tracking_outpost) {
         const auto new_name =
           std::visit([](const auto & target) { return target.name; }, standby_.target);
         const int cur_temp_lost_now = cur_.temp_lost_count;
@@ -309,7 +312,8 @@ std::list<TargetVariant> Tracker::track(
     if (!check_slot_health(standby_, "standby")) {
       standby_.reset_to_lost();
     }
-    if (standby_.state == "tracking" || (standby_.state == "detecting" && standby_found)) {
+    if (!standby_.is_tracking_outpost &&
+        (standby_.state == "tracking" || (standby_.state == "detecting" && standby_found))) {
       const auto new_name =
         std::visit([](const auto & target) { return target.name; }, standby_.target);
       const std::string promoted_state = standby_.state;
@@ -443,7 +447,8 @@ bool Tracker::set_target(
   std::chrono::steady_clock::time_point t,
   bool read_only,
   const TrackSlot * exclude_slot,
-  std::optional<SolvedRecord> * out_last_solved)
+  std::optional<SolvedRecord> * out_last_solved,
+  bool disallow_outpost)
 {
   if (armors.empty()) {
     return false;
@@ -465,6 +470,9 @@ bool Tracker::set_target(
   bool solved = false;
 
   for (auto & armor : armors) {
+    if (disallow_outpost && armor.name == armor_auto_aim::ArmorName::outpost) {
+      continue;
+    }
     if (has_exclude && armor.name == exclude_name && armor.type == exclude_type) {
       continue;
     }

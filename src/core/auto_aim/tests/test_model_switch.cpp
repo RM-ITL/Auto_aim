@@ -1498,6 +1498,198 @@ void single_plate_cold_start_no_phantom_switch_and_pitch_guard(const app_config:
     outpost.update(outpost_p0);
     check(outpost.predicted_at() == t2 && outpost.observed_at() == t2,
           "OutpostTarget accepted frame must advance observed_at");
+
+    // 边界回归 C：正交双板极端不对称 PnP 畸变解（|r_e - r_o| > 0.15 m）须在 clamp 前被拒收；
+    // 合法长方形不对称车（0.34 m x 0.22 m, 差 0.12 m）须正常恢复。
+    auto make_asym_plate = [&](int id, double th, double ts, double r_even, double r_odd) {
+      const double a = utils::limit_rad(th + id * (M_PI * 0.5));
+      const double r_use = (id % 2 == 0) ? r_even : r_odd;
+      const Eigen::Vector3d pos(
+        true_cx - r_use * std::cos(a),
+        true_cy - r_use * std::sin(a),
+        true_cz);
+      auto p = proj_armor(pos, a);
+      p.timestamp = ts;
+      return p;
+    };
+
+    // C1: 畸变双板 r_e=0.38, r_o=0.14 (diff=0.24 > 0.15) 不应触发恢复
+    predict::Target tgt_distorted(make_asym_plate(0, 0.0, 0.0, 0.38, 0.14), t0, 0.24, 4, P0);
+    tgt_distorted.dual_model_enabled = true;
+    tgt_distorted.model_switch_debounce_frames = 5;
+    tgt_distorted.model_switch_debounce_time = 0.0;
+    tgt_distorted.model_switch_cooldown_frames = 0;
+    tgt_distorted.model_switch_cooldown_time = 0.0;
+    tgt_distorted.single_plate_threshold = 15;
+    tgt_distorted.set_uv_context(&solver, true, 6.0, 0.10, 0.45);
+    auto now_d = t0;
+    double td = 0.0;
+    for (int k = 1; k <= 30; ++k) {
+      td += 0.01;
+      now_d += std::chrono::milliseconds(10);
+      tgt_distorted.predict(now_d);
+      tgt_distorted.update({make_asym_plate(0, 0.0, td, 0.38, 0.14)});
+    }
+    check(tgt_distorted.active_model() == predict::TrackingModelType::SingleArmor,
+          "tgt_distorted must settle in SingleArmor");
+    for (int k = 1; k <= 10; ++k) {
+      td += 0.01;
+      now_d += std::chrono::milliseconds(10);
+      tgt_distorted.predict(now_d);
+      tgt_distorted.update({
+        make_asym_plate(0, -0.7, td, 0.38, 0.14),
+        make_asym_plate(1, -0.7, td, 0.38, 0.14)});
+    }
+    check(tgt_distorted.active_model() == predict::TrackingModelType::SingleArmor &&
+          !tgt_distorted.diag().recovering_vehicle,
+          "distorted orthogonal PnP pair (|r_e-r_o|=0.24m > 0.15m) must be rejected before clamp");
+
+    // C1b: clamp 前超限、clamp 后看似合法（r_e=0.47, r_o=0.30, diff=0.17 > 0.15; 若先 clamp 到 0.42 则 diff=0.12 漏网）
+    for (int k = 1; k <= 10; ++k) {
+      td += 0.01;
+      now_d += std::chrono::milliseconds(10);
+      tgt_distorted.predict(now_d);
+      tgt_distorted.update({
+        make_asym_plate(0, -0.7, td, 0.47, 0.30),
+        make_asym_plate(1, -0.7, td, 0.47, 0.30)});
+    }
+    check(tgt_distorted.active_model() == predict::TrackingModelType::SingleArmor &&
+          !tgt_distorted.diag().recovering_vehicle,
+          "distorted pair that looks valid only after clamp (0.47 vs 0.30) must be rejected before clamp");
+
+    // C2: 合法不对称车 r_e=0.34, r_o=0.22 (diff=0.12 <= 0.15) 起转须正常恢复至 Vehicle11D
+    predict::Target tgt_asym(make_asym_plate(0, 0.0, 0.0, 0.34, 0.22), t0, 0.24, 4, P0);
+    tgt_asym.dual_model_enabled = true;
+    tgt_asym.model_switch_debounce_frames = 5;
+    tgt_asym.model_switch_debounce_time = 0.0;
+    tgt_asym.model_switch_cooldown_frames = 0;
+    tgt_asym.model_switch_cooldown_time = 0.0;
+    tgt_asym.single_plate_threshold = 15;
+    tgt_asym.set_uv_context(&solver, true, 6.0, 0.10, 0.45);
+    auto now_a = t0;
+    double ta = 0.0;
+    for (int k = 1; k <= 30; ++k) {
+      ta += 0.01;
+      now_a += std::chrono::milliseconds(10);
+      tgt_asym.predict(now_a);
+      tgt_asym.update({make_asym_plate(0, 0.0, ta, 0.34, 0.22)});
+    }
+    check(tgt_asym.active_model() == predict::TrackingModelType::SingleArmor,
+          "tgt_asym must settle in SingleArmor");
+    double th_a = 0.0;
+    bool asym_recovered = false;
+    for (int step = 1; step <= 80; ++step) {
+      ta += dt;
+      th_a = utils::limit_rad(th_a - 6.0 * dt);
+      now_a += std::chrono::microseconds(static_cast<int64_t>(std::llround(dt * 1e6)));
+      std::vector<solver::Armor_pose> obs;
+      for (int id = 0; id < 4; ++id) {
+        const double a = utils::limit_rad(th_a + id * (M_PI * 0.5));
+        if (std::abs(a) < 62.0 * M_PI / 180.0) {
+          obs.push_back(make_asym_plate(id, th_a, ta, 0.34, 0.22));
+        }
+      }
+      tgt_asym.predict(now_a);
+      tgt_asym.update(obs);
+      if (tgt_asym.active_model() == predict::TrackingModelType::Vehicle11D) {
+        asym_recovered = true;
+        break;
+      }
+    }
+    check(asym_recovered,
+          "valid asymmetric vehicle (0.34m x 0.22m, diff=0.12m) must recover cleanly to Vehicle11D");
+  }
+}
+
+void tracker_vehicle_temp_lost_blocks_outpost_standby_takeover(const app_config::AppConfig & cfg)
+{
+  solver::Solver solver(cfg.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto * yaw_opt = solver.getYawOptimizer();
+  check(yaw_opt != nullptr, "YawOptimizer must be available");
+
+  const auto enemy_color = (cfg.tracker.enemy_color == "red")
+                             ? armor_auto_aim::Color::red
+                             : armor_auto_aim::Color::blue;
+  auto make_armor = [&](const Eigen::Vector3d & world_pos, double yaw,
+                        armor_auto_aim::ArmorName name, armor_auto_aim::ArmorType type) {
+    auto pts = yaw_opt->reproject_armor_out(world_pos, yaw, type, name);
+    check(pts.size() == 4, "synthetic armor projection must yield 4 corners");
+    armor_auto_aim::Armor a;
+    a.color = enemy_color;
+    a.name = name;
+    a.type = type;
+    a.rank = armor_auto_aim::Armor::getRankFromName(name);
+    a.points = pts;
+    a.center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+    a.center_norm = {a.center.x / 1440.0f, a.center.y / 1080.0f};
+    a.confidence = 0.95f;
+    a.is_valid = true;
+    return a;
+  };
+  auto target_name_of = [](const tracker::TargetVariant & tv) {
+    return std::visit([](const auto & t) { return t.name; }, tv);
+  };
+
+  auto tcfg = cfg.tracker;
+  tcfg.min_detect_count = 3;
+  tcfg.max_temp_lost_count = 6;
+  tcfg.outpost_min_detect_count = 6;
+  tracker::Tracker trk(tcfg, solver);
+
+  auto now = Clock::now();
+  const Eigen::Vector3d pos_v(3.2, 0.0, 0.0);
+  const Eigen::Vector3d pos_op(3.2, 0.45, 0.0);
+
+  // 1. 步兵 2 号稳定进入 tracking
+  for (int i = 0; i < 4; ++i) {
+    now += std::chrono::milliseconds(15);
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_v, 0.0, armor_auto_aim::two, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    if (i >= 2) {
+      check(trk.state() == "tracking" && !res.empty() &&
+            target_name_of(res.front()) == armor_auto_aim::two,
+            "vehicle two must enter tracking");
+    }
+  }
+
+  // 2. 步兵 2 号进入 temp_lost（连续 6 帧），期间持续喂入误分类的 outpost：
+  //    禁止 standby 预热或热接管 outpost（主槽须保持 two，第 7 帧超限后干净退回 lost 而非被 outpost 篡位）
+  for (int f = 0; f < 6; ++f) {
+    now += std::chrono::milliseconds(15);
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_op, 0.0, armor_auto_aim::outpost, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    check(trk.state() == "temp_lost" && !res.empty() &&
+          target_name_of(res.front()) == armor_auto_aim::two,
+          "standby must NOT promote outpost while vehicle primary slot is in temp_lost");
+  }
+  // 第 7 帧：主槽 temp_lost 超限转 lost，且不得发生 two -> outpost 热接管
+  {
+    now += std::chrono::milliseconds(15);
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_op, 0.0, armor_auto_aim::outpost, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    check(trk.state() == "lost" && res.empty(),
+          "on vehicle primary slot expiry, outpost standby takeover must remain blocked");
+  }
+
+  // 3. 主槽真正处于 lost 后，真前哨站连续 6 帧应正常由主槽建轨进入 tracking（前 5 帧保持 detecting）
+  for (int f = 1; f <= 6; ++f) {
+    now += std::chrono::milliseconds(15);
+    std::list<armor_auto_aim::Armor> dets = {
+      make_armor(pos_op, 0.0, armor_auto_aim::outpost, armor_auto_aim::small)};
+    auto res = trk.track(dets, now, true);
+    if (f < 6) {
+      check(trk.state() == "detecting" && !res.empty() &&
+            std::holds_alternative<predict::OutpostTarget>(res.front()),
+            "outpost from lost must stay detecting before outpost_min_detect_count=6");
+    } else {
+      check(trk.state() == "tracking" && !res.empty() &&
+            std::holds_alternative<predict::OutpostTarget>(res.front()),
+            "outpost from lost must enter tracking cleanly on frame 6");
+    }
   }
 }
 
@@ -1517,6 +1709,7 @@ int main(int argc, char ** argv)
     uv_duplicate_slot_dedup(cfg);
     tracker_mislabel_tolerance(cfg);
     tracker_double_buffer_smooth_switch(cfg);
+    tracker_vehicle_temp_lost_blocks_outpost_standby_takeover(cfg);
     roi_hint_negative_k3_foldback_guard(cfg);
     single_armor_brisk_reversal_and_no_false_uv_promotion(cfg);
     uv_cold_start_smooth_and_convergent(cfg);

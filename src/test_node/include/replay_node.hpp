@@ -47,6 +47,7 @@ public:
   void request_stop();
 
 private:
+  int run_direct_bag();
   void image_callback(const sensor_msgs::msg::Image::ConstSharedPtr & msg);
   void imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & msg);
 
@@ -66,6 +67,7 @@ private:
 
   std::string image_topic_{"/image_raw"};
   std::string imu_topic_{"/imu/quaternion"};
+  std::string bag_path_;  // 非空时直读 rosbag2 零丢帧离线回放（不创建 DDS 订阅，避免同域串扰）
   bool use_dynamic_roi_{true};
   bool legacy_rgb_bag_{false};
   double replay_bullet_speed_{23.0};
@@ -84,6 +86,7 @@ private:
 
   // 用首帧 stamp 作零点，得到相对、单调递增的秒时间戳喂给 solver。
   std::int64_t first_stamp_ns_{0};
+  std::int64_t last_stamp_ns_{0};
   bool first_stamp_set_{false};
 
   // 可视化
