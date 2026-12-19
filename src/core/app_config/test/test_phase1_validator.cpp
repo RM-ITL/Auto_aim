@@ -840,6 +840,36 @@ int main()
       return ret;
     }
   }
+  if (const int ret = expect_rejects(standard3, "planner.max_yaw_vel", [](auto & cfg) {
+        cfg.planner.max_yaw_vel = 0.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.max_yaw_vel", [](auto & cfg) {
+        cfg.planner.max_yaw_vel = 50.5;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.max_pitch_vel", [](auto & cfg) {
+        cfg.planner.max_pitch_vel = -1.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.vel_ff_ramp_time", [](auto & cfg) {
+        cfg.planner.vel_ff_ramp_time = -0.01;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.vel_ff_ramp_time", [](auto & cfg) {
+        cfg.planner.vel_ff_ramp_time = 1.5;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "planner.vel_ff_ramp_time", [](auto & cfg) {
+        cfg.planner.vel_ff_ramp_time = std::numeric_limits<double>::quiet_NaN();
+      })) {
+    return ret;
+  }
 
   std::cout << "[PASS] validator rules and section presence checks passed\n";
   return 0;

@@ -350,6 +350,9 @@ void load_planner(PlannerConfig & out, const YAML::Node & root)
   out.bullet_speed_default = pl["bullet_speed_default"].as<double>(out.bullet_speed_default);
   out.bullet_speed_lpf_alpha = pl["bullet_speed_lpf_alpha"].as<double>(out.bullet_speed_lpf_alpha);
   out.max_track_spin_omega = pl["max_track_spin_omega"].as<double>(out.max_track_spin_omega);
+  out.max_yaw_vel = pl["max_yaw_vel"].as<double>(out.max_yaw_vel);
+  out.max_pitch_vel = pl["max_pitch_vel"].as<double>(out.max_pitch_vel);
+  out.vel_ff_ramp_time = pl["vel_ff_ramp_time"].as<double>(out.vel_ff_ramp_time);
   out.plate_switch_margin = pl["plate_switch_margin"].as<double>(out.plate_switch_margin);
   out.plate_switch_hold_time = pl["plate_switch_hold_time"].as<double>(out.plate_switch_hold_time);
   out.max_fire_aim_jump = pl["max_fire_aim_jump"].as<double>(out.max_fire_aim_jump);
@@ -843,7 +846,7 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
       "yaw_offset", "pitch_offset", "fire_thresh", "decision_speed",
       "high_speed_delay_time", "low_speed_delay_time", "shoot_delay", "air_drag_k",
       "bullet_speed_min", "bullet_speed_max", "bullet_speed_default", "bullet_speed_lpf_alpha",
-      "max_track_spin_omega",
+      "max_track_spin_omega", "max_yaw_vel", "max_pitch_vel", "vel_ff_ramp_time",
       "plate_switch_margin", "plate_switch_hold_time", "max_fire_aim_jump",
       "max_yaw_acc", "Q_yaw", "R_yaw", "max_pitch_acc", "Q_pitch", "R_pitch",
       // AimPlanner 与历史兼容键

@@ -55,6 +55,8 @@ public:
   bool checkinit();
 
   const std::set<int> & observed_ids() const { return observed_ids_; }
+  std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
+  bool has_track_timestamp() const { return has_track_timestamp_; }
   std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
   std::chrono::steady_clock::time_point predicted_at() const { return t_; }
 
@@ -73,6 +75,8 @@ private:
   bool is_h_converged_ = false;  // h1/h2收敛标志
 
   motion_model::ExtendedKalmanFilter ekf_;
+  std::chrono::steady_clock::time_point started_at_{};
+  bool has_track_timestamp_ = false;
   std::chrono::steady_clock::time_point t_;
   std::chrono::steady_clock::time_point observed_at_{};
 

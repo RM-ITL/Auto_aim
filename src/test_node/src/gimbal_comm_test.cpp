@@ -1,12 +1,19 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <fstream>
+#include <iomanip>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "logger.hpp"
@@ -15,11 +22,63 @@
 namespace
 {
 
+std::atomic<bool> g_stop_requested{false};
+
+void handle_signal(int)
+{
+  g_stop_requested.store(true);
+}
+
+enum class RunMode
+{
+  Comm,
+  Sine
+};
+
+enum class SineAxis
+{
+  Yaw,
+  Pitch
+};
+
 enum class Protocol
 {
   V1,
   V2
 };
+
+// 实车现役 legacy 协议（与 src/io/deveice/gimbal/include/gimbal.hpp 逐字节一致：42B RX / 28B TX）
+struct __attribute__((packed)) LegacyGimbalFeedback
+{
+  uint8_t head[2] = {'G', 'V'};
+  uint8_t mode = 0;
+  float q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  float yaw = 0.0f;
+  float yaw_vel = 0.0f;
+  float pitch = 0.0f;
+  float pitch_vel = 0.0f;
+  float bullet_speed = 0.0f;
+  uint16_t bullet_count = 0;
+  uint8_t tail = 'G';
+};
+
+struct __attribute__((packed)) LegacyGimbalCommand
+{
+  uint8_t head[2] = {'V', 'G'};
+  uint8_t mode = 0;
+  float yaw = 0.0f;
+  float yaw_vel = 0.0f;
+  float yaw_acc = 0.0f;
+  float pitch = 0.0f;
+  float pitch_vel = 0.0f;
+  float pitch_acc = 0.0f;
+  uint8_t tail = 'V';
+};
+
+static_assert(sizeof(LegacyGimbalFeedback) == 42);
+static_assert(offsetof(LegacyGimbalFeedback, tail) == 41);
+static_assert(sizeof(LegacyGimbalCommand) == 28);
+static_assert(offsetof(LegacyGimbalCommand, tail) == 27);
 
 struct __attribute__((packed)) GimbalFeedbackV1
 {
@@ -85,12 +144,22 @@ static_assert(offsetof(GimbalFeedbackV2, tail) == 55);
 
 struct Options
 {
+  RunMode mode = RunMode::Comm;
   std::string port = "/dev/gimbal";
   uint32_t baud = 115200;
+  bool baud_explicit = false;
   double duration_sec = 30.0;
   double log_period_sec = 1.0;
   Protocol protocol = Protocol::V1;
   double tx_rate_hz = 100.0;
+  // --mode sine 前馈 A/B 验收参数（严格使用实车 legacy 42B/28B 协议）
+  SineAxis sine_axis = SineAxis::Yaw;
+  double amp_deg = 10.0;
+  double freq_hz = 0.5;
+  std::optional<double> center_yaw_deg;
+  std::optional<double> center_pitch_deg;
+  bool ff_vel = true;
+  std::string csv_path;
 };
 
 struct FeedbackStats
@@ -182,9 +251,20 @@ bool parse_options(int argc, char ** argv, Options & options)
     if (arg == "--port") {
       if (!parse_arg_value(argc, argv, i, value)) return false;
       options.port = value;
+    } else if (arg == "--mode") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      if (value == "comm") {
+        options.mode = RunMode::Comm;
+      } else if (value == "sine") {
+        options.mode = RunMode::Sine;
+      } else {
+        utils::logger()->error("Invalid --mode '{}', expected comm or sine", value);
+        return false;
+      }
     } else if (arg == "--baud") {
       if (!parse_arg_value(argc, argv, i, value)) return false;
       options.baud = static_cast<uint32_t>(std::stoul(value));
+      options.baud_explicit = true;
     } else if (arg == "--duration") {
       if (!parse_arg_value(argc, argv, i, value)) return false;
       options.duration_sec = std::stod(value);
@@ -200,16 +280,96 @@ bool parse_options(int argc, char ** argv, Options & options)
     } else if (arg == "--tx-rate") {
       if (!parse_arg_value(argc, argv, i, value)) return false;
       options.tx_rate_hz = std::stod(value);
+    } else if (arg == "--axis") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      if (value == "yaw") {
+        options.sine_axis = SineAxis::Yaw;
+      } else if (value == "pitch") {
+        options.sine_axis = SineAxis::Pitch;
+      } else {
+        utils::logger()->error("Invalid --axis '{}', expected yaw or pitch", value);
+        return false;
+      }
+    } else if (arg == "--amp-deg") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      options.amp_deg = std::stod(value);
+    } else if (arg == "--freq-hz") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      options.freq_hz = std::stod(value);
+    } else if (arg == "--center-yaw-deg") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      options.center_yaw_deg = std::stod(value);
+    } else if (arg == "--center-pitch-deg") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      options.center_pitch_deg = std::stod(value);
+    } else if (arg == "--ff-vel") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      if (value == "1" || value == "true") {
+        options.ff_vel = true;
+      } else if (value == "0" || value == "false") {
+        options.ff_vel = false;
+      } else {
+        utils::logger()->error("Invalid --ff-vel '{}', expected 0 or 1", value);
+        return false;
+      }
+    } else if (arg == "--csv") {
+      if (!parse_arg_value(argc, argv, i, value)) return false;
+      options.csv_path = value;
     } else {
       utils::logger()->error("Unknown argument: {}", arg);
       return false;
     }
   }
 
-  if (options.duration_sec <= 0.0 || options.log_period_sec <= 0.0) {
+  if (!std::isfinite(options.duration_sec) || options.duration_sec <= 0.0 ||
+      !std::isfinite(options.log_period_sec) || options.log_period_sec <= 0.0) {
     return false;
   }
-  if (options.protocol == Protocol::V2 && options.tx_rate_hz <= 0.0) {
+  if (options.mode == RunMode::Sine) {
+    if (!options.baud_explicit) {
+      options.baud = 921600;
+    }
+    if (!std::isfinite(options.tx_rate_hz) || options.tx_rate_hz <= 0.0 || options.tx_rate_hz > 500.0) {
+      utils::logger()->error("--tx-rate must be in (0, 500] in sine mode");
+      return false;
+    }
+    constexpr double kMaxAmpDeg = 30.0;
+    constexpr double kMaxFreqHz = 2.0;
+    constexpr double kMaxPeakVelRadS = 8.0;
+    if (!std::isfinite(options.amp_deg) || options.amp_deg < 0.0 || options.amp_deg > kMaxAmpDeg) {
+      utils::logger()->error("--amp-deg must be in [0, {}] for hardware safety", kMaxAmpDeg);
+      return false;
+    }
+    if (!std::isfinite(options.freq_hz) || options.freq_hz <= 0.0 || options.freq_hz > kMaxFreqHz) {
+      utils::logger()->error("--freq-hz must be in (0, {}] for hardware safety", kMaxFreqHz);
+      return false;
+    }
+    if (options.center_yaw_deg.has_value() && !std::isfinite(*options.center_yaw_deg)) {
+      utils::logger()->error("--center-yaw-deg must be finite");
+      return false;
+    }
+    if (options.center_pitch_deg.has_value() &&
+        (!std::isfinite(*options.center_pitch_deg) || std::abs(*options.center_pitch_deg) > 25.0)) {
+      utils::logger()->error("--center-pitch-deg must be finite and within [-25, 25] deg");
+      return false;
+    }
+    if (options.sine_axis == SineAxis::Pitch && options.center_pitch_deg.has_value() &&
+        std::abs(*options.center_pitch_deg) + options.amp_deg > 35.0) {
+      utils::logger()->error(
+        "Pitch excursion |center|+amp = {:.1f} deg exceeds 35 deg safety limit",
+        std::abs(*options.center_pitch_deg) + options.amp_deg);
+      return false;
+    }
+    const double peak_vel =
+      (options.amp_deg * M_PI / 180.0) * (2.0 * M_PI * options.freq_hz);
+    if (peak_vel > kMaxPeakVelRadS) {
+      utils::logger()->error(
+        "Peak sine velocity A*w = {:.2f} rad/s exceeds hardware safety limit {:.1f} rad/s",
+        peak_vel, kMaxPeakVelRadS);
+      return false;
+    }
+  } else if (options.protocol == Protocol::V2 &&
+             (!std::isfinite(options.tx_rate_hz) || options.tx_rate_hz <= 0.0)) {
     utils::logger()->error("--tx-rate must be > 0 in protocol v2");
     return false;
   }
@@ -219,9 +379,14 @@ bool parse_options(int argc, char ** argv, Options & options)
 void print_usage()
 {
   utils::logger()->info(
-    "Usage: ros2 run test_pipeline gimbal_comm_test "
-    "[--port /dev/gimbal] [--baud 115200] [--duration 30] [--log-period 1] "
-    "[--protocol v1|v2] [--tx-rate 100]");
+    "Usage:\n"
+    "  Comm throughput mode (default):\n"
+    "    ros2 run test_pipeline gimbal_comm_test [--mode comm] [--port /dev/gimbal] [--baud 115200]\n"
+    "      [--duration 30] [--log-period 1] [--protocol v1|v2] [--tx-rate 100]\n"
+    "  Feedforward sine A/B mode (legacy 42B RX / 28B TX, default baud 921600):\n"
+    "    ros2 run test_pipeline gimbal_comm_test --mode sine [--port /dev/gimbal] [--baud 921600]\n"
+    "      [--axis yaw|pitch] [--amp-deg 10] [--freq-hz 0.5] [--center-yaw-deg 0] [--center-pitch-deg 0]\n"
+    "      [--ff-vel 1|0] [--tx-rate 100] [--duration 15] [--csv /tmp/ff_ab.csv]");
 }
 
 bool read_exact(serial::Serial & port, uint8_t * buffer, size_t size)
@@ -599,7 +764,7 @@ bool run_rx_loop(serial::Serial & port, const Options & options)
   FrameT frame{};
   const auto start_time = std::chrono::steady_clock::now();
 
-  while (true) {
+  while (!g_stop_requested.load()) {
     const auto now = std::chrono::steady_clock::now();
     const double elapsed_sec = std::chrono::duration<double>(now - start_time).count();
     if (elapsed_sec >= options.duration_sec) {
@@ -652,7 +817,7 @@ bool run_v2_loop(serial::Serial & port, const Options & options)
   }
   const auto tx_period = std::chrono::duration<double>(1.0 / options.tx_rate_hz);
 
-  while (true) {
+  while (!g_stop_requested.load()) {
     const auto now = std::chrono::steady_clock::now();
     const double elapsed_sec = std::chrono::duration<double>(now - start_time).count();
     if (elapsed_sec >= options.duration_sec) {
@@ -734,10 +899,290 @@ bool run_v2_loop(serial::Serial & port, const Options & options)
   return true;
 }
 
+bool send_legacy_stop_burst(serial::Serial & port, float hold_yaw, float hold_pitch)
+{
+  LegacyGimbalCommand stop_pkt{};
+  stop_pkt.mode = 0;
+  stop_pkt.yaw = std::isfinite(hold_yaw) ? hold_yaw : 0.0f;
+  stop_pkt.pitch = std::isfinite(hold_pitch) ? hold_pitch : 0.0f;
+  stop_pkt.yaw_vel = 0.0f;
+  stop_pkt.yaw_acc = 0.0f;
+  stop_pkt.pitch_vel = 0.0f;
+  stop_pkt.pitch_acc = 0.0f;
+  bool all_ok = true;
+  for (int i = 0; i < 5; ++i) {
+    try {
+      const size_t n = port.write(reinterpret_cast<const uint8_t *>(&stop_pkt), sizeof(stop_pkt));
+      if (n != sizeof(stop_pkt)) all_ok = false;
+    } catch (const std::exception &) {
+      all_ok = false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return all_ok;
+}
+
+bool valid_legacy_feedback_angles(const LegacyGimbalFeedback & fb)
+{
+  constexpr double kMaxPitchRad = 35.0 * M_PI / 180.0;
+  return std::isfinite(fb.yaw) && std::isfinite(fb.pitch) &&
+         std::isfinite(fb.yaw_vel) && std::isfinite(fb.pitch_vel) &&
+         std::abs(fb.yaw) <= 2.0 * M_PI + 0.1 &&
+         std::abs(fb.pitch) <= kMaxPitchRad;
+}
+
+bool run_sine_ab_loop(serial::Serial & port, const Options & options)
+{
+  std::ofstream csv;
+  if (!options.csv_path.empty()) {
+    csv.open(options.csv_path);
+    if (!csv.is_open()) {
+      utils::logger()->error("[GimbalCommTest] Failed to open CSV output: {}", options.csv_path);
+      return false;
+    }
+    csv << "t,cmd_yaw,cmd_yaw_vel,fb_yaw,fb_yaw_vel,cmd_pitch,cmd_pitch_vel,fb_pitch,fb_pitch_vel\n";
+    csv << std::fixed << std::setprecision(6);
+  }
+
+  constexpr double kDeg2Rad = M_PI / 180.0;
+  constexpr double kRampSec = 0.5;
+  constexpr double kAnchorTimeoutSec = 2.0;
+  constexpr double kMaxPeakVelRadS = 8.0;
+  const double amp_rad = options.amp_deg * kDeg2Rad;
+  const double omega = 2.0 * M_PI * options.freq_hz;
+
+  FeedbackStats fb_stats{};
+  LegacyGimbalFeedback rx_frame{};
+  bool have_fb = false;
+  uint64_t tx_ok = 0;
+  uint64_t tx_fail = 0;
+  uint64_t rx_ok = 0;
+
+  // 若未显式指定 center，则先等待连续 2 帧一致且在物理合法区间内的云台反馈作为零跳变中心锚点
+  double c_yaw = options.center_yaw_deg.has_value() ? (*options.center_yaw_deg * kDeg2Rad) : 0.0;
+  double c_pitch = options.center_pitch_deg.has_value() ? (*options.center_pitch_deg * kDeg2Rad) : 0.0;
+  const bool need_anchor =
+    !options.center_yaw_deg.has_value() || !options.center_pitch_deg.has_value();
+  if (need_anchor) {
+    try {
+      port.flushInput();
+    } catch (const std::exception &) {
+    }
+    const auto wait_t0 = std::chrono::steady_clock::now();
+    bool have_first = false;
+    double prev_yaw = 0.0;
+    double prev_pitch = 0.0;
+    while (!g_stop_requested.load() && !have_fb) {
+      if (std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_t0).count() >
+          kAnchorTimeoutSec) {
+        utils::logger()->error(
+          "[GimbalCommTest][SINE] Timed out waiting {:.1f}s for consistent legacy 42B feedback to anchor center angle.",
+          kAnchorTimeoutSec);
+        return false;
+      }
+      size_t avail = 0;
+      try {
+        avail = port.available();
+      } catch (const std::exception & e) {
+        utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
+        return false;
+      }
+      if (avail >= sizeof(LegacyGimbalFeedback)) {
+        if (read_frame(port, rx_frame, fb_stats) && valid_legacy_feedback_angles(rx_frame)) {
+          if (have_first &&
+              std::abs(std::remainder(rx_frame.yaw - prev_yaw, 2.0 * M_PI)) < 0.15 &&
+              std::abs(rx_frame.pitch - prev_pitch) < 0.15) {
+            have_fb = true;
+            ++rx_ok;
+            if (!options.center_yaw_deg.has_value()) c_yaw = rx_frame.yaw;
+            if (!options.center_pitch_deg.has_value()) c_pitch = rx_frame.pitch;
+          } else {
+            have_first = true;
+            prev_yaw = rx_frame.yaw;
+            prev_pitch = rx_frame.pitch;
+          }
+        }
+      } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    }
+    if (g_stop_requested.load()) {
+      return false;
+    }
+    if (std::abs(c_pitch / kDeg2Rad) > 35.0) {
+      utils::logger()->error(
+        "[GimbalCommTest][SINE] Anchored pitch {:.2f} deg exceeds 35 deg safety limit; aborting.",
+        c_pitch / kDeg2Rad);
+      return false;
+    }
+    if (options.sine_axis == SineAxis::Pitch &&
+        std::abs(c_pitch / kDeg2Rad) + options.amp_deg > 35.0) {
+      utils::logger()->error(
+        "[GimbalCommTest][SINE] Anchored pitch {:.2f} deg + amp {:.2f} deg exceeds 35 deg limit; aborting.",
+        c_pitch / kDeg2Rad, options.amp_deg);
+      return false;
+    }
+    utils::logger()->info(
+      "[GimbalCommTest][SINE] Anchored center=(yaw={:.2f}deg, pitch={:.2f}deg)",
+      c_yaw / kDeg2Rad, c_pitch / kDeg2Rad);
+  }
+
+  double last_cmd_yaw = c_yaw;
+  double last_cmd_pitch = c_pitch;
+  bool stop_burst_sent = false;
+  bool stop_burst_ok = true;
+
+  // RAII 停控守卫：无论正常结束、SIGINT/SIGTERM 还是串口异常，只要发过 mode=1 必补发 mode=0 停控尾包
+  struct SafeStopGuard
+  {
+    serial::Serial & port;
+    const uint64_t & tx_ok_ref;
+    const double & yaw_ref;
+    const double & pitch_ref;
+    bool & sent_ref;
+    bool & ok_ref;
+    ~SafeStopGuard()
+    {
+      if (!sent_ref && tx_ok_ref > 0 && port.isOpen()) {
+        ok_ref = send_legacy_stop_burst(
+          port, static_cast<float>(yaw_ref), static_cast<float>(pitch_ref));
+        sent_ref = true;
+      }
+    }
+  } stop_guard{port, tx_ok, last_cmd_yaw, last_cmd_pitch, stop_burst_sent, stop_burst_ok};
+
+  const auto start_time = std::chrono::steady_clock::now();
+  auto next_tx = start_time;
+  auto last_log = start_time;
+  const auto tx_period = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+    std::chrono::duration<double>(1.0 / options.tx_rate_hz));
+
+  while (!g_stop_requested.load()) {
+    const auto now = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(now - start_time).count();
+    if (t >= options.duration_sec) {
+      break;
+    }
+
+    if (now >= next_tx) {
+      // 0.5 s 余弦平方软启动包络 e(t) = 0.5*(1 - cos(pi*u))，严格求导保证速度连续零跳变
+      double env = 1.0;
+      double env_dot = 0.0;
+      if (t < kRampSec) {
+        const double u = std::clamp(t / kRampSec, 0.0, 1.0);
+        env = 0.5 * (1.0 - std::cos(M_PI * u));
+        env_dot = 0.5 * (M_PI / kRampSec) * std::sin(M_PI * u);
+      }
+      const double s = std::sin(omega * t);
+      const double c = std::cos(omega * t);
+      const double pos_off = amp_rad * env * s;
+      const double raw_vel_off = amp_rad * (env_dot * s + env * omega * c);
+      const double vel_off = std::isfinite(raw_vel_off)
+        ? std::clamp(raw_vel_off, -kMaxPeakVelRadS, kMaxPeakVelRadS)
+        : 0.0;
+
+      LegacyGimbalCommand cmd{};
+      cmd.mode = 1;  // TRACK_ANGLE, no fire
+      cmd.yaw = static_cast<float>(
+        std::remainder(c_yaw + (options.sine_axis == SineAxis::Yaw ? pos_off : 0.0), 2.0 * M_PI));
+      cmd.pitch = static_cast<float>(std::clamp(
+        c_pitch + (options.sine_axis == SineAxis::Pitch ? pos_off : 0.0),
+        -35.0 * kDeg2Rad, 35.0 * kDeg2Rad));
+      cmd.yaw_vel = static_cast<float>(
+        (options.ff_vel && options.sine_axis == SineAxis::Yaw) ? vel_off : 0.0);
+      cmd.pitch_vel = static_cast<float>(
+        (options.ff_vel && options.sine_axis == SineAxis::Pitch) ? vel_off : 0.0);
+      cmd.yaw_acc = 0.0f;    // BL-16 明确不送加速度前馈
+      cmd.pitch_acc = 0.0f;
+
+      last_cmd_yaw = cmd.yaw;
+      last_cmd_pitch = cmd.pitch;
+
+      try {
+        const size_t w = port.write(reinterpret_cast<const uint8_t *>(&cmd), sizeof(cmd));
+        if (w == sizeof(cmd)) {
+          ++tx_ok;
+        } else {
+          ++tx_fail;
+        }
+      } catch (const std::exception & e) {
+        utils::logger()->error("[GimbalCommTest] Sine TX failed: {}", e.what());
+        ++tx_fail;
+      }
+
+      if (csv.is_open() && have_fb) {
+        csv << t << "," << cmd.yaw << "," << cmd.yaw_vel << ","
+            << rx_frame.yaw << "," << rx_frame.yaw_vel << ","
+            << cmd.pitch << "," << cmd.pitch_vel << ","
+            << rx_frame.pitch << "," << rx_frame.pitch_vel << "\n";
+      }
+
+      next_tx += tx_period;
+      if (next_tx < now) {
+        next_tx = now + tx_period;
+      }
+    }
+
+    int drained = 0;
+    const auto drain_t0 = std::chrono::steady_clock::now();
+    while (!g_stop_requested.load() && drained < 16) {
+      if (std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - drain_t0).count() > 5.0) {
+        break;
+      }
+      size_t avail = 0;
+      try {
+        avail = port.available();
+      } catch (const std::exception & e) {
+        utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
+        return false;
+      }
+      if (avail < sizeof(LegacyGimbalFeedback)) {
+        break;
+      }
+      if (read_frame(port, rx_frame, fb_stats) && valid_legacy_feedback_angles(rx_frame)) {
+        have_fb = true;
+        ++rx_ok;
+      }
+      ++drained;
+    }
+    if (drained == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    if (std::chrono::duration<double>(now - last_log).count() >= options.log_period_sec) {
+      utils::logger()->info(
+        "[GimbalCommTest][SINE] t={:.1f}s axis={} ff_vel={} tx_ok={} rx_ok={} parse_err={} "
+        "cmd=({:.2f}deg,{:.2f}deg) fb=({:.2f}deg,{:.2f}deg)",
+        t, options.sine_axis == SineAxis::Yaw ? "yaw" : "pitch",
+        options.ff_vel ? 1 : 0, tx_ok, rx_ok, fb_stats.parse_error_total,
+        last_cmd_yaw / kDeg2Rad, last_cmd_pitch / kDeg2Rad,
+        have_fb ? rx_frame.yaw / kDeg2Rad : 0.0,
+        have_fb ? rx_frame.pitch / kDeg2Rad : 0.0);
+      last_log = now;
+    }
+  }
+
+  // 正常/信号结束立即发送 mode=0 保持当前角 + 零速停控尾包，避免重复触发 RAII 守卫
+  stop_burst_ok = send_legacy_stop_burst(
+    port, static_cast<float>(last_cmd_yaw), static_cast<float>(last_cmd_pitch));
+  stop_burst_sent = true;
+  if (csv.is_open()) {
+    csv.flush();
+  }
+  utils::logger()->info(
+    "[GimbalCommTest][SINE] FINAL tx_ok={}, tx_fail={}, rx_ok={}, parse_err={}, stop_burst_ok={}",
+    tx_ok, tx_fail, rx_ok, fb_stats.parse_error_total, stop_burst_ok);
+  return tx_ok > 0 && tx_fail == 0 && rx_ok > 0 && stop_burst_ok;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
 {
+  std::signal(SIGINT, handle_signal);
+  std::signal(SIGTERM, handle_signal);
+
   Options options;
   try {
     if (!parse_options(argc, argv, options)) {
@@ -748,6 +1193,37 @@ int main(int argc, char ** argv)
     utils::logger()->error("[GimbalCommTest] Invalid argument: {}", e.what());
     print_usage();
     return 1;
+  }
+
+  if (options.mode == RunMode::Sine) {
+    utils::logger()->info(
+      "[GimbalCommTest][SINE] port={}, baud={}, axis={}, amp={:.2f}deg, freq={:.2f}Hz, "
+      "center=({},{})deg, ff_vel={}, tx_rate={:.1f}Hz, duration={:.1f}s, "
+      "legacy_rx={}B, legacy_tx={}B",
+      options.port, options.baud,
+      options.sine_axis == SineAxis::Yaw ? "yaw" : "pitch",
+      options.amp_deg, options.freq_hz,
+      options.center_yaw_deg.has_value() ? fmt::format("{:.2f}", *options.center_yaw_deg) : "auto",
+      options.center_pitch_deg.has_value() ? fmt::format("{:.2f}", *options.center_pitch_deg) : "auto",
+      options.ff_vel ? 1 : 0, options.tx_rate_hz, options.duration_sec,
+      sizeof(LegacyGimbalFeedback), sizeof(LegacyGimbalCommand));
+    utils::logger()->warn(
+      "[GimbalCommTest][SINE] 云台将主动按正弦波运动（mode=1, 不开火），请确认周界安全！Ctrl+C 会自动发 mode=0 停控尾包。");
+    serial::Serial port;
+    if (!open_serial(port, options)) {
+      return 1;
+    }
+    bool ok = false;
+    try {
+      ok = run_sine_ab_loop(port, options);
+    } catch (const std::exception & e) {
+      utils::logger()->error("[GimbalCommTest][SINE] Unhandled exception: {}", e.what());
+      ok = false;
+    }
+    if (port.isOpen()) {
+      port.close();
+    }
+    return ok ? 0 : 2;
   }
 
   utils::logger()->info(

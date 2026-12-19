@@ -111,8 +111,14 @@ Planner::Planner(const app_config::PlannerConfig & config)
   max_fire_aim_jump_ = config.max_fire_aim_jump;
   max_yaw_acc_ = config.max_yaw_acc;
   max_pitch_acc_ = config.max_pitch_acc;
+  max_yaw_vel_ = config.max_yaw_vel;
+  max_pitch_vel_ = config.max_pitch_vel;
+  vel_ff_ramp_time_ = config.vel_ff_ramp_time;
   utils::logger()->info("[Planner] plate selection margin={:.3f}m hold={:.3f}s fire_jump={:.3f}rad",
     plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_);
+  utils::logger()->info(
+    "[Planner] vel_ff guard          = max_yaw_vel={:.2f} max_pitch_vel={:.2f} rad/s ramp={:.3f} s",
+    max_yaw_vel_, max_pitch_vel_, vel_ff_ramp_time_);
 
   utils::logger()->info("[Planner] yaw_offset            = {:.3f} deg ({:.6f} rad)", yaw_offset_ * 57.3, yaw_offset_);
   utils::logger()->info("[Planner] pitch_offset          = {:.3f} deg ({:.6f} rad)", pitch_offset_ * 57.3, pitch_offset_);
@@ -225,6 +231,69 @@ void Planner::fill_check_angles(
   }
 }
 
+void Planner::reset_ff_ramp()
+{
+  ff_ramp_active_ = false;
+  ff_ramp_completed_ = false;
+  ff_ramp_is_outpost_ = false;
+  ff_ramp_track_ = {};
+  ff_ramp_start_ = {};
+}
+
+void Planner::apply_vel_ff_guard(
+  Plan & plan,
+  bool is_outpost,
+  bool bypass_ramp,
+  std::chrono::steady_clock::time_point track_id,
+  std::chrono::steady_clock::time_point eval_stamp)
+{
+  auto clamp_axis = [](float v, double lim) -> double {
+    const double d = static_cast<double>(v);
+    if (!std::isfinite(d)) return 0.0;
+    if (!std::isfinite(lim) || lim <= 0.0) return d;
+    return std::clamp(d, -lim, lim);
+  };
+
+  double yv = clamp_axis(plan.yaw_vel, max_yaw_vel_);
+  double pv = clamp_axis(plan.pitch_vel, max_pitch_vel_);
+
+  if (bypass_ramp) {
+    // 合成夹具（无真实轨时戳）仅执行硬限幅并清理渐入态，防止状态跨混用调用泄漏
+    reset_ff_ramp();
+  } else if (std::isfinite(vel_ff_ramp_time_) && vel_ff_ramp_time_ > 1e-6) {
+    const auto clock_stamp = active_plan_now_.value_or(eval_stamp);
+    const bool need_new_ramp =
+      !ff_ramp_active_ || (ff_ramp_is_outpost_ != is_outpost) || (track_id != ff_ramp_track_);
+    if (need_new_ramp) {
+      ff_ramp_active_ = true;
+      ff_ramp_completed_ = false;
+      ff_ramp_is_outpost_ = is_outpost;
+      ff_ramp_track_ = track_id;
+      ff_ramp_start_ = clock_stamp;
+    }
+    double elapsed = utils::delta_time(clock_stamp, ff_ramp_start_);
+    if (elapsed < -0.5) {
+      // 大幅时钟回拨（如离线多包切换）重新锚定渐入起点
+      ff_ramp_start_ = clock_stamp;
+      ff_ramp_completed_ = false;
+      elapsed = 0.0;
+    }
+    double alpha = 1.0;
+    if (!ff_ramp_completed_) {
+      alpha = std::clamp(elapsed / vel_ff_ramp_time_, 0.0, 1.0);
+      if (alpha >= 1.0 - 1e-9) {
+        ff_ramp_completed_ = true;
+        alpha = 1.0;
+      }
+    }
+    yv *= alpha;
+    pv *= alpha;
+  }
+
+  plan.yaw_vel = static_cast<float>(yv);
+  plan.pitch_vel = static_cast<float>(pv);
+}
+
 // 子弹飞行时间补偿（含可选自车世界系速度 self_vel：弹丸出膛继承 v_self，
 // d_eff(t_f) = r(t_0) + (v_enemy - v_self)*t_f + delta_plate(theta_0 + omega*t_f)）
 Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vector3d & self_vel)
@@ -252,6 +321,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     }
     if (!std::isfinite(min_dist) || min_dist <= kMinPlanDistance || min_dist >= 1e10 || !xyz.allFinite()) {
       reset_selection();
+      reset_ff_ramp();
       return {false};
     }
     auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z(), air_drag_k_);
@@ -260,6 +330,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
       !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
       bullet_traj.fly_time > kMaxFlyTime) {
       reset_selection();
+      reset_ff_ramp();
       return {false};
     }
     const double next_fly_time = bullet_traj.fly_time;
@@ -335,12 +406,14 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
     reset_selection();
+    reset_ff_ramp();
     return {false};
   }
 
   if (!traj.allFinite()) {
     utils::logger()->warn("[Planner] Trajectory non-finite on Target, fail-closed");
     reset_selection();
+    reset_ff_ramp();
     return {false};
   }
 
@@ -357,6 +430,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     reset_mpc_workspace(yaw_solver_);
     reset_mpc_workspace(pitch_solver_);
     reset_selection();
+    reset_ff_ramp();
     return {false};
   }
 
@@ -405,6 +479,11 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   // 使用 max(observed_at, predicted_at) 计时：TEMP_LOST 外推切板后允许 settling 正常流逝，
   // 不因 observed_at 冻结而永久锁死禁火；正常帧中 predicted_at == observed_at 等价不变。
   const auto eval_stamp = std::max(target.observed_at(), target.predicted_at());
+  // 输出端速度前馈护栏（置于 fill_check_angles 之后，对位置/check_yaw/fire 零扰动；
+  // 仅无真实建轨时间戳的合成夹具跳过渐入，真实在线第 0 帧目标含移动底盘同样受软渐入保护）。
+  apply_vel_ff_guard(
+    plan, /*is_outpost=*/false, /*bypass_ramp=*/(!target.has_track_timestamp()),
+    target.tracking_started_at(), eval_stamp);
   const bool settling = utils::delta_time(eval_stamp, selected_since_) < selection_settling_time_;
   plan.fire = plan.fire && !target.transitioning() && !settling && !command_jump;
   last_command_yaw_ = plan.yaw;
@@ -416,7 +495,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
 // 系统延迟时间的补偿（委托给 TargetVariant 统一实现，共享 lead_time 护栏与 compute_lead_ 逻辑）
 Plan Planner::plan(std::optional<predict::Target> target, double bullet_speed)
 {
-  if (!target.has_value()) { reset_selection(); return {false}; }
+  if (!target.has_value()) { reset_selection(); reset_ff_ramp(); return {false}; }
   std::optional<TargetVariant> variant = std::move(*target);
   return plan(
     std::move(variant), bullet_speed, std::chrono::steady_clock::now(), Eigen::Vector3d::Zero());
@@ -1152,6 +1231,7 @@ Plan Planner::plan(
       }
     }
     if (!std::isfinite(min_dist) || min_dist <= kMinPlanDistance || min_dist >= 1e10 || !xyz.allFinite()) {
+      reset_ff_ramp();
       return {false};
     }
     auto bullet_traj = utils::Trajectory(bullet_speed, min_dist, xyz.z(), air_drag_k_);
@@ -1159,6 +1239,7 @@ Plan Planner::plan(
       bullet_traj.unsolvable || !std::isfinite(bullet_traj.fly_time) ||
       !std::isfinite(bullet_traj.pitch) || bullet_traj.fly_time < 0.0 ||
       bullet_traj.fly_time > kMaxFlyTime) {
+      reset_ff_ramp();
       return {false};
     }
     const double next_fly_time = bullet_traj.fly_time;
@@ -1206,12 +1287,14 @@ Plan Planner::plan(
     }
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable outpost target {:.2f}", bullet_speed);
+    reset_ff_ramp();
     return {false};
   }
 
   if (!traj.allFinite()) {
     utils::logger()->warn("[Planner] Trajectory non-finite on OutpostTarget, fail-closed");
     reset_selection();
+    reset_ff_ramp();
     return {false};
   }
 
@@ -1228,6 +1311,7 @@ Plan Planner::plan(
     reset_mpc_workspace(yaw_solver_);
     reset_mpc_workspace(pitch_solver_);
     reset_selection();
+    reset_ff_ramp();
     return {false};
   }
 
@@ -1253,6 +1337,10 @@ Plan Planner::plan(
   plan.pitch_vel = pitch_proj(1, HALF_HORIZON);
   plan.pitch_acc = pitch_u_proj(0, HALF_HORIZON);
   fill_check_angles(plan, yaw_proj, pitch_proj, yaw0, active_lead_time_);
+  const auto outpost_eval_stamp = std::max(target.observed_at(), target.predicted_at());
+  apply_vel_ff_guard(
+    plan, /*is_outpost=*/true, /*bypass_ramp=*/(!target.has_track_timestamp()),
+    target.tracking_started_at(), outpost_eval_stamp);
 
   const bool near_on_traj =
     std::hypot(
@@ -1369,7 +1457,7 @@ Plan Planner::plan(
   std::chrono::steady_clock::time_point now,
   const Eigen::Vector3d & self_vel)
 {
-  if (!target.has_value()) { reset_selection(); return {false}; }
+  if (!target.has_value()) { reset_selection(); reset_ff_ramp(); return {false}; }
 
   const Eigen::Vector3d safe_self_vel =
     self_vel.allFinite() ? self_vel : Eigen::Vector3d::Zero();
@@ -1398,9 +1486,16 @@ Plan Planner::plan(
   {
     double & slot;
     double prev;
-    ~LeadScopeGuard() { slot = prev; }
-  } lead_guard{active_lead_time_, active_lead_time_};
+    std::optional<std::chrono::steady_clock::time_point> & now_slot;
+    std::optional<std::chrono::steady_clock::time_point> prev_now;
+    ~LeadScopeGuard()
+    {
+      slot = prev;
+      now_slot = prev_now;
+    }
+  } lead_guard{active_lead_time_, active_lead_time_, active_plan_now_, active_plan_now_};
   active_lead_time_ = lead_time;
+  active_plan_now_ = now;
 
   auto result = plan(*target, bullet_speed, safe_self_vel);
 

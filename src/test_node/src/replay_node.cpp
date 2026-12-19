@@ -421,8 +421,12 @@ void ReplayApp::write_diag_row(
   const predict::Target * t =
     targets.empty() ? nullptr : std::get_if<predict::Target>(&targets.front());
   if (t == nullptr) {
-    diag_csv_ << std::string(42, ',')
-              << fmt::format(
+    if (!targets.empty() && std::holds_alternative<predict::OutpostTarget>(targets.front())) {
+      diag_csv_ << ",Outpost" << std::string(41, ',');
+    } else {
+      diag_csv_ << std::string(42, ',');
+    }
+    diag_csv_ << fmt::format(
                    ",{},{},{},{},{:.5f},{:.5f}\n",
                    plan_result.control ? 1 : 0, plan_result.fire ? 1 : 0,
                    shooter_fire ? 1 : 0, plan_result.aim_plate_index,

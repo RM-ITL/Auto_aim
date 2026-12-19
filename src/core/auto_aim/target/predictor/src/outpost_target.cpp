@@ -14,6 +14,8 @@ OutpostTarget::OutpostTarget(
   double radius,
   Eigen::VectorXd P0_dig)
 : armor_type(armor_pose.type),
+  started_at_(t),
+  has_track_timestamp_(true),
   t_(t),
   observed_at_(t),
   current_id_(0)

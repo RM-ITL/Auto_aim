@@ -24,7 +24,11 @@ failed=0
 ran=0
 for BAG in "${BAGS[@]}"; do
   name=$(basename "$BAG")
-  meta=$(find "$BAG" -name metadata.yaml | head -1)
+  if [ -f "$BAG/metadata.yaml" ]; then
+    meta="$BAG/metadata.yaml"
+  else
+    meta=$(find -L "$BAG" -maxdepth 3 -name metadata.yaml 2>/dev/null | sort | head -1 || true)
+  fi
   [ -z "$meta" ] && { echo "skip $BAG (no metadata.yaml)"; continue; }
   bagdir=$(dirname "$meta")
   legacy=true
@@ -62,7 +66,11 @@ if [ "$ran" -eq 0 ]; then
   exit 1
 fi
 sum_rc=0
-python3 tools/replay/summarize_fake_switch.py "$OUT"/*.csv || sum_rc=$?
+SUM_FLAGS=()
+if [ "${FULL:-false}" = "true" ]; then
+  SUM_FLAGS+=(--full)
+fi
+python3 tools/replay/summarize_fake_switch.py "${SUM_FLAGS[@]}" "$OUT"/*.csv || sum_rc=$?
 if [ "$failed" -gt 0 ]; then
   echo "ERROR: $failed/$ran bag replay(s) failed" >&2
   exit 1

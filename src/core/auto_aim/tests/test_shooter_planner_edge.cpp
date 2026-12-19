@@ -1236,6 +1236,214 @@ void test_tinympc_projected_solution_and_pre_aim_boundary(const std::string & co
   }
 }
 
+void test_planner_velocity_feedforward_guard(const std::string & yaml_path)
+{
+  using Clock = std::chrono::steady_clock;
+  const auto app_cfg = app_config::AppConfig::load(yaml_path);
+  auto cfg = app_cfg.planner;
+  cfg.yaw_offset = 0.0;
+  cfg.pitch_offset = 0.0;
+  cfg.low_speed_delay_time = 0.04;
+  cfg.high_speed_delay_time = 0.04;
+  cfg.plate_switch_hold_time = 0.0;
+  cfg.max_yaw_acc = 40.0;
+  cfg.max_pitch_acc = 40.0;
+
+  auto make_observed_target = [&](Clock::time_point track_t0, double vy, double vz) {
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = {2.0, 0.0, 0.1};
+    const auto ypd = utils::xyz2ypd(p.world_position);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = 0.0;
+    p.world_orientation.pitch = 15.0 * M_PI / 180.0;
+    p.world_orientation.roll = 0.0;
+    Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
+    predict::Target t(p, track_t0, 0.24, 4, P0);
+    t.dual_model_enabled = false;
+    // 喂入 1 帧观测并注入目标速度，用于产生显著稳态前馈速度
+    t.predict(track_t0 + std::chrono::milliseconds(10));
+    t.update({p});
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
+    ekf.x[3] = vy;
+    ekf.x[5] = vz;
+    t.predict(0.0);
+    return t;
+  };
+
+  // 1) 硬限幅严格限制 yaw_vel / pitch_vel，且对 yaw / pitch / check_yaw / check_pitch 零扰动
+  {
+    auto raw_cfg = cfg;
+    raw_cfg.max_yaw_vel = 50.0;
+    raw_cfg.max_pitch_vel = 50.0;
+    raw_cfg.vel_ff_ramp_time = 0.0;
+    auto cap_cfg = raw_cfg;
+    cap_cfg.max_yaw_vel = 1.5;
+    cap_cfg.max_pitch_vel = 0.8;
+
+    plan::Planner pl_raw(raw_cfg);
+    plan::Planner pl_cap(cap_cfg);
+    pl_raw.set_compensate_compute_time(false);
+    pl_cap.set_compensate_compute_time(false);
+
+    const auto t0 = Clock::now();
+    const auto tg = make_observed_target(t0, 6.0, 4.0);  // 2m 处 vy=6 -> ~3 rad/s, vz=4 -> ~2 rad/s
+    const auto r_raw = pl_raw.plan(std::optional<plan::TargetVariant>(tg), 22.0, t0 + std::chrono::milliseconds(10));
+    const auto r_cap = pl_cap.plan(std::optional<plan::TargetVariant>(tg), 22.0, t0 + std::chrono::milliseconds(10));
+    check(r_raw.control && r_cap.control, "速度限幅对比规划均应成功");
+    check(std::abs(r_raw.yaw_vel) > 2.0f && std::abs(r_raw.pitch_vel) > 1.2f,
+          "未限幅基准速度应明显超过限幅值");
+    check(std::abs(r_cap.yaw_vel - 1.5f) < 1e-4f, "yaw_vel 必须被硬限幅至 +1.5 rad/s");
+    check(std::abs(std::abs(r_cap.pitch_vel) - 0.8f) < 1e-4f, "pitch_vel 必须被硬限幅至 ±0.8 rad/s");
+    check(r_cap.yaw == r_raw.yaw && r_cap.pitch == r_raw.pitch &&
+          r_cap.check_yaw == r_raw.check_yaw && r_cap.check_pitch == r_raw.check_pitch,
+          "输出端速度前馈护栏绝不得改变 yaw/pitch/check_yaw/check_pitch");
+
+    // 负方向对称硬限幅
+    const auto tg_neg = make_observed_target(t0, -6.0, -4.0);
+    const auto r_neg = pl_cap.plan(std::optional<plan::TargetVariant>(tg_neg), 22.0, t0 + std::chrono::milliseconds(10));
+    check(r_neg.control && std::abs(r_neg.yaw_vel - (-1.5f)) < 1e-4f &&
+          std::abs(std::abs(r_neg.pitch_vel) - 0.8f) < 1e-4f,
+          "负方向 yaw_vel/pitch_vel 必须对称硬限幅");
+  }
+
+  // 2) 冷启动（含第 0 帧 update_count==0 真实目标）/ 丢目标 / 换目标 / 多包时钟回拨线性软渐入（vel_ff_ramp_time = 0.05s）
+  {
+    auto ramp_cfg = cfg;
+    ramp_cfg.max_yaw_vel = 8.0;
+    ramp_cfg.max_pitch_vel = 5.0;
+    ramp_cfg.vel_ff_ramp_time = 0.05;
+    auto flat_cfg = ramp_cfg;
+    flat_cfg.vel_ff_ramp_time = 0.0;
+
+    plan::Planner pl_ramp(ramp_cfg);
+    plan::Planner pl_flat(flat_cfg);
+    pl_ramp.set_compensate_compute_time(false);
+    pl_flat.set_compensate_compute_time(false);
+
+    const auto t0 = Clock::now();
+    const auto tg = make_observed_target(t0, 4.0, 0.0);
+    const auto t_start = t0 + std::chrono::milliseconds(10);
+    const auto p0 = pl_ramp.plan(std::optional<plan::TargetVariant>(tg), 22.0, t_start);
+    const auto p_mid = pl_ramp.plan(std::optional<plan::TargetVariant>(tg), 22.0, t_start + std::chrono::milliseconds(25));
+    const auto p_full = pl_ramp.plan(std::optional<plan::TargetVariant>(tg), 22.0, t_start + std::chrono::milliseconds(60));
+    const auto p_ref = pl_flat.plan(std::optional<plan::TargetVariant>(tg), 22.0, t_start + std::chrono::milliseconds(60));
+
+    check(p0.control && std::abs(p0.yaw_vel) < 1e-5f, "冷启动首帧 yaw_vel 软渐入必须从 0 起步");
+    check(p_mid.control && std::abs(p_mid.yaw_vel) > 0.35f * std::abs(p_ref.yaw_vel) &&
+          std::abs(p_mid.yaw_vel) < 0.65f * std::abs(p_ref.yaw_vel),
+          "25ms 处 yaw_vel 软渐入应约在 50%");
+    check(p_full.control && std::abs(p_full.yaw_vel - p_ref.yaw_vel) < 1e-3f,
+          "60ms (>50ms) 后 yaw_vel 必须完全恢复至未衰减前馈");
+
+    // 渐入完成后，即便 lead_time 抖动导致小幅波动也应维持满增益；大幅时钟回拨 (-2s) 则重新触发渐入
+    const auto p_back = pl_ramp.plan(std::optional<plan::TargetVariant>(tg), 22.0, t_start - std::chrono::seconds(2));
+    check(p_back.control && std::abs(p_back.yaw_vel) < 1e-5f, "大幅时钟回拨 (-2s) 必须重新锚定软渐入");
+
+    // 换目标（tracking_started_at 变化）应重新触发软渐入
+    const auto tg2 = make_observed_target(t0 + std::chrono::milliseconds(100), 4.0, 0.0);
+    const auto p_sw = pl_ramp.plan(std::optional<plan::TargetVariant>(tg2), 22.0, t0 + std::chrono::milliseconds(110));
+    check(p_sw.control && std::abs(p_sw.yaw_vel) < 1e-5f, "换目标首帧必须重新触发速度前馈软渐入");
+
+    // 丢目标 nullopt 后再捕获也必须重新触发软渐入
+    (void)pl_ramp.plan(std::optional<plan::TargetVariant>(tg2), 22.0, t0 + std::chrono::milliseconds(180));
+    (void)pl_ramp.plan(std::optional<plan::TargetVariant>(std::nullopt), 22.0, t0 + std::chrono::milliseconds(190));
+    const auto p_re = pl_ramp.plan(std::optional<plan::TargetVariant>(tg2), 22.0, t0 + std::chrono::milliseconds(200));
+    check(p_re.control && std::abs(p_re.yaw_vel) < 1e-5f, "丢目标重捕首帧必须重新触发速度前馈软渐入");
+
+    // 真实第 0 帧（update_count==0 但有真实建轨时间戳，伴随底盘平移 self_vel != 0）同样受软渐入保护
+    solver::Armor_pose p_init;
+    p_init.id = armor_auto_aim::three;
+    p_init.type = armor_auto_aim::small;
+    p_init.world_position = {2.0, 0.0, 0.1};
+    const auto ypd_i = utils::xyz2ypd(p_init.world_position);
+    p_init.world_spherical.yaw = ypd_i[0];
+    p_init.world_spherical.pitch = ypd_i[1];
+    p_init.world_spherical.distance = ypd_i[2];
+    p_init.world_orientation.yaw = 0.0;
+    p_init.world_orientation.pitch = 15.0 * M_PI / 180.0;
+    predict::Target tg_u0(p_init, t0 + std::chrono::milliseconds(300), 0.24, 4, Eigen::VectorXd::Ones(11) * 1e-3);
+    tg_u0.dual_model_enabled = false;
+    const auto p_u0 = pl_ramp.plan(
+      std::optional<plan::TargetVariant>(tg_u0), 22.0,
+      t0 + std::chrono::milliseconds(300), Eigen::Vector3d(0.0, 2.0, 0.0));
+    check(p_u0.control && std::abs(p_u0.yaw_vel) < 1e-5f,
+          "真实第 0 帧冷启动目标（update_count==0, self_vel!=0）也必须从 0 开始软渐入");
+  }
+
+  // 3) OutpostTarget 每帧调 reset_selection()，但独立 ff_ramp 状态仍须正常完成渐入（不永锁 0）
+  {
+    auto out_cfg = cfg;
+    out_cfg.vel_ff_ramp_time = 0.05;
+    plan::Planner pl_out(out_cfg);
+    pl_out.set_compensate_compute_time(false);
+
+    const auto t0 = Clock::now();
+    solver::Armor_pose op;
+    op.id = armor_auto_aim::outpost;
+    op.type = armor_auto_aim::small;
+    op.world_position = {4.0, 0.0, 0.2};
+    const auto ypd = utils::xyz2ypd(op.world_position);
+    op.world_spherical.yaw = ypd[0];
+    op.world_spherical.pitch = ypd[1];
+    op.world_spherical.distance = ypd[2];
+    op.world_orientation.yaw = 0.0;
+    op.world_orientation.pitch = -15.0 * M_PI / 180.0;
+    Eigen::VectorXd P0 = Eigen::VectorXd::Ones(11) * 1e-3;
+    predict::OutpostTarget outpost(op, t0, 0.2765, P0);
+    outpost.predict(t0 + std::chrono::milliseconds(10));
+    outpost.update(op);
+    const_cast<motion_model::ExtendedKalmanFilter &>(outpost.ekf()).x[7] = 2.51;  // 前哨站转速
+
+    const auto t_s = t0 + std::chrono::milliseconds(10);
+    const auto o0 = pl_out.plan(std::optional<plan::TargetVariant>(outpost), 22.0, t_s);
+    const auto o1 = pl_out.plan(std::optional<plan::TargetVariant>(outpost), 22.0, t_s + std::chrono::milliseconds(60));
+    check(o0.control && std::abs(o0.yaw_vel) < 1e-5f, "OutpostTarget 首帧应从 0 开始软渐入");
+    check(o1.control && std::abs(o1.yaw_vel) > 0.05f,
+          "OutpostTarget 连续帧 60ms 后速度前馈必须恢复非零（不得被 reset_selection 永锁为 0）");
+  }
+
+  // 4) PreAimBoundary 与 CenterDegraded 前馈干净度：静止中心旋转目标下不得输出切板虚假角速度脉冲
+  {
+    auto spin_cfg = cfg;
+    spin_cfg.vel_ff_ramp_time = 0.0;
+    spin_cfg.max_yaw_acc = 20.0;
+    spin_cfg.high_speed_delay_time = 0.048;
+    spin_cfg.low_speed_delay_time = 0.048;
+    plan::Planner pl_spin(spin_cfg);
+    pl_spin.set_compensate_compute_time(false);
+
+    // CenterDegraded: 静止中心 (2.5, 0, 0) + 高速 -10.24 rad/s
+    predict::Target t_cd = make_static_target(2.5);
+    t_cd.dual_model_enabled = false;
+    auto & ekf_cd = const_cast<motion_model::ExtendedKalmanFilter &>(t_cd.ekf());
+    ekf_cd.x << 2.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.45, -10.24, 0.328, 0.0, 0.0;
+    t_cd.predict(0.0);
+    const auto p_cd = pl_spin.plan(t_cd, 22.0);
+    check(p_cd.control && std::abs(p_cd.yaw_vel) < 0.05f && std::abs(p_cd.pitch_vel) < 0.05f,
+          "静止中心 CenterDegraded 下 yaw_vel/pitch_vel 必须接近 0，无虚假切板脉冲");
+
+    // PreAimBoundary: 静止中心 (3.0, 0, 0) + 中高速 7.0 rad/s、板处于 45° 空档窗外
+    auto pre_cfg = spin_cfg;
+    pre_cfg.high_speed_delay_time = 0.0;
+    pre_cfg.low_speed_delay_time = 0.0;
+    pre_cfg.max_yaw_acc = 10.0;
+    plan::Planner pl_pre(pre_cfg);
+    pl_pre.set_compensate_compute_time(false);
+    predict::Target t_pre = make_static_target(3.0);
+    t_pre.dual_model_enabled = false;
+    auto & ekf_pre = const_cast<motion_model::ExtendedKalmanFilter &>(t_pre.ekf());
+    ekf_pre.x << 3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 45.0 * M_PI / 180.0 - 7.0 * 0.13, 7.0, 0.25, 0.0, 0.0;
+    t_pre.predict(0.0);
+    const auto p_pre = pl_pre.plan(t_pre, 22.0);
+    check(p_pre.control && !p_pre.fire && std::abs(p_pre.yaw_vel) < 0.05f && std::abs(p_pre.pitch_vel) < 0.05f,
+          "静止中心 PreAimBoundary 停靠期 yaw_vel/pitch_vel 必须接近 0，无虚假切板脉冲");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -1261,6 +1469,7 @@ int main(int argc, char ** argv)
     test_imu_snapshot_buffer_interpolation_gap_and_clear();
     test_resolve_bridge_sample_time();
     test_tinympc_projected_solution_and_pre_aim_boundary(argv[1]);
+    test_planner_velocity_feedforward_guard(argv[1]);
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

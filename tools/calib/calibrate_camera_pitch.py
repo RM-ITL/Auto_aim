@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""利用平地目标在不同水平距离下的世界系 z 方差最小化，反推相机安装 Pitch 外参残差（P2-9）。
+
+坐标系约定（严格对齐 ITL_AutoAim CoordConverter）：
+  云台/世界系为右手系 X 前、Y 左、Z 上。
+  绕 +Y 轴右手旋转矩阵：
+      Ry(delta) = [[ cos(d), 0, sin(d)],
+                   [      0, 1,      0],
+                   [-sin(d), 0, cos(d)]]
+  - delta_ry > 0：光轴向下压（+X 转向 -Z）
+  - delta_ry < 0：光轴向上抬（+X 转向 +Z）
+  应用修正后：R_camera_to_gimbal_new = Ry(delta_ry) @ R_camera_to_gimbal_old
+
+前置物理条件（缺一不可）：
+  1. 目标必须真实位于同一水平面上（例如地面移动/小陀螺靶车，严禁拿人手上下挥板包）；
+  2. 目标须覆盖足够的水平距离跨度（建议 P95-P5 >= 0.8 m），否则斜率不可观；
+  3. 本脚本估计的是相机相对云台安装的 Pitch 外参残差（R_camera_to_gimbal），
+     绝不可直接等同于 Planner.pitch_offset（后者还包含枪管下垂/机械零偏）。
+
+用法示例：
+  python3 tools/calib/calibrate_camera_pitch.py --bag bags/std3_exp/engage_xxx --yaml src/config/standard3.yaml
+  python3 tools/calib/calibrate_camera_pitch.py --csv /tmp/replay/engage_xxx.csv
+"""
+import argparse
+import csv
+import math
+import os
+import sqlite3
+import sys
+import numpy as np
+
+
+def rotation_y(delta_rad: float) -> np.ndarray:
+    c = math.cos(delta_rad)
+    s = math.sin(delta_rad)
+    return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=float)
+
+
+def estimate_pitch_residual(
+    d: np.ndarray,
+    z: np.ndarray,
+    max_angle_deg: float = 15.0,
+    huber_k: float = 1.5,
+    n_irls: int = 8,
+) -> dict:
+    """对平地目标 (d_i, z_i) 执行加权稳健正交最小二乘（IRLS-TLS），求最小化 z_corr 方差的 delta_ry。
+
+    数学模型：z_corr(delta) = -d * sin(delta) + z * cos(delta)
+    对加权中心化坐标 (dc, zc)，精确极小值满足 2*delta = atan2(2*S_dz, S_dd - S_zz)。
+    """
+    d = np.asarray(d, dtype=float)
+    z = np.asarray(z, dtype=float)
+    ok = np.isfinite(d) & np.isfinite(z) & (d > 0.2) & (d < 30.0)
+    d = d[ok]
+    z = z[ok]
+    n = int(len(d))
+    if n < 10:
+        return {"ok": False, "n": n, "warnings": [f"有效样本过少 (n={n} < 10)，无法估计"]}
+
+    w = np.ones(n, dtype=float)
+    delta = 0.0
+    max_rad = math.radians(max_angle_deg)
+
+    for _ in range(max(1, n_irls)):
+        w_sum = float(np.sum(w))
+        if w_sum <= 1e-12:
+            break
+        d_mean = float(np.sum(w * d) / w_sum)
+        z_mean = float(np.sum(w * z) / w_sum)
+        dc = d - d_mean
+        zc = z - z_mean
+        s_dd = float(np.sum(w * dc * dc))
+        s_zz = float(np.sum(w * zc * zc))
+        s_dz = float(np.sum(w * dc * zc))
+        if s_dd <= 1e-12:
+            break
+        delta = 0.5 * math.atan2(2.0 * s_dz, s_dd - s_zz)
+        delta = max(-max_rad, min(max_rad, delta))
+
+        z_corr = -d * math.sin(delta) + z * math.cos(delta)
+        zc_mean = float(np.sum(w * z_corr) / w_sum)
+        resid = z_corr - zc_mean
+        mad = float(np.median(np.abs(resid - np.median(resid))))
+        scale = max(1.4826 * mad, 1e-4)
+        abs_u = np.abs(resid) / (huber_k * scale)
+        w = np.where(abs_u <= 1.0, 1.0, 1.0 / np.maximum(abs_u, 1e-9))
+
+    z_corr = -d * math.sin(delta) + z * math.cos(delta)
+    std_before_m = float(np.std(z))
+    std_after_m = float(np.std(z_corr))
+    # 稳健尺度（MAD*1.4826）避免少量离群野点虚抬残差或误报非平面
+    mad_after_m = 1.4826 * float(np.median(np.abs(z_corr - np.median(z_corr))))
+    w_norm = w / max(float(np.sum(w)), 1e-12)
+    z_corr_wmean = float(np.sum(w_norm * z_corr))
+    var_after_w = float(np.sum(w_norm * (z_corr - z_corr_wmean) ** 2))
+    var_before = std_before_m ** 2
+    var_after = std_after_m ** 2
+    r2 = float(1.0 - var_after / var_before) if var_before > 1e-12 else 0.0
+
+    d_p5, d_p95 = float(np.percentile(d, 5)), float(np.percentile(d, 95))
+    d_span = d_p95 - d_p5
+    d_wmean = float(np.sum(w_norm * d))
+    s_dd_w = float(np.sum(w * (d - d_wmean) ** 2))
+    se_rad = math.sqrt(var_after_w / max(s_dd_w, 1e-12)) if n > 2 else float("inf")
+
+    warnings = []
+    if n < 50:
+        warnings.append(f"有效样本偏少 (n={n} < 50)，统计置信度有限")
+    if d_span < 0.8:
+        warnings.append(
+            f"水平距离跨度过小 (P95-P5={d_span:.2f} m < 0.80 m)，Pitch 外参斜率不可观，请勿直接采纳"
+        )
+    if mad_after_m * 1000.0 > 60.0:
+        warnings.append(
+            f"修正后 z 稳健离散度仍高达 {mad_after_m * 1000.0:.1f} mm (> 60 mm)，目标可能不在同一水平面（如手持上下挥板）"
+        )
+    if abs(math.degrees(delta)) >= max_angle_deg - 0.05:
+        warnings.append(f"估计值已触及安全上限 ±{max_angle_deg:.1f}°，请检查数据是否包含非平地目标或坐标异常")
+
+    return {
+        "ok": True,
+        "identifiable": len(warnings) == 0,
+        "n": n,
+        "d_min_m": float(np.min(d)),
+        "d_max_m": float(np.max(d)),
+        "d_span_p5_p95_m": d_span,
+        "delta_ry_rad": delta,
+        "delta_ry_deg": math.degrees(delta),
+        "se_deg": math.degrees(se_rad),
+        "z_mean_before_m": float(np.mean(z)),
+        "z_mean_after_m": float(np.mean(z_corr)),
+        "std_before_mm": std_before_m * 1000.0,
+        "std_after_mm": std_after_m * 1000.0,
+        "mad_after_mm": mad_after_m * 1000.0,
+        "var_reduction_r2": r2,
+        "warnings": warnings,
+    }
+
+
+def load_from_csv(csv_path: str):
+    ds, zs = [], []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if r.get("has_target") != "1":
+                continue
+            model = (r.get("active_model") or "").strip()
+            if model in ("Outpost", ""):
+                continue
+            try:
+                x = float(r["out_x"])
+                y = float(r["out_y"])
+                z = float(r["out_z"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            d = math.hypot(x, y)
+            if math.isfinite(d) and math.isfinite(z):
+                ds.append(d)
+                zs.append(z)
+    return np.asarray(ds, dtype=float), np.asarray(zs, dtype=float)
+
+
+def load_from_bag(bag_path: str, topic: str = "/target", include_outpost: bool = False):
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.utilities import get_message
+
+    db_files = []
+    if os.path.isdir(bag_path):
+        db_files = sorted(
+            os.path.join(bag_path, f) for f in os.listdir(bag_path) if f.endswith(".db3")
+        )
+    elif os.path.isfile(bag_path) and bag_path.endswith(".db3"):
+        db_files = [bag_path]
+    else:
+        raise FileNotFoundError(f"找不到 rosbag2 目录或 .db3 文件: {bag_path}")
+    if not db_files:
+        raise FileNotFoundError(f"目录下未找到 .db3 文件: {bag_path}")
+
+    ds, zs = [], []
+    meta_notes = []
+    warned_no_id = False
+    for db in db_files:
+        conn = sqlite3.connect(db)
+        try:
+            cur = conn.cursor()
+            row = cur.execute(
+                "SELECT id, type, serialization_format FROM topics WHERE name=?", (topic,)
+            ).fetchone()
+            if row is None:
+                continue
+            tid, ttype, sfmt = row
+            if sfmt not in ("cdr", ""):
+                raise RuntimeError(f"不支持的序列化格式: {sfmt}")
+            msg_cls = get_message(ttype)
+            for (blob,) in cur.execute(
+                "SELECT data FROM messages WHERE topic_id=? ORDER BY timestamp", (tid,)
+            ):
+                msg = deserialize_message(blob, msg_cls)
+                if hasattr(msg, "tracking") and not getattr(msg, "tracking", False):
+                    continue
+                if not hasattr(msg, "id"):
+                    if not include_outpost and not warned_no_id:
+                        meta_notes.append(
+                            f"话题 {topic} ({ttype}) 不含目标 id 字段，无法自动排除前哨站；"
+                            "请确认录包仅含平地车辆目标，或改用 replay_node --csv 输入"
+                        )
+                        warned_no_id = True
+                elif not include_outpost and str(getattr(msg, "id", "")).lower() == "outpost":
+                    continue
+                if hasattr(msg, "position"):
+                    x = float(msg.position.x)
+                    y = float(msg.position.y)
+                    z = float(msg.position.z)
+                else:
+                    # ITL_AutoAim autoaim_msgs/msg/Target 扁平字段: x, y, z, vx, vy, vz
+                    x = float(msg.x)
+                    y = float(msg.y)
+                    z = float(msg.z)
+                d = math.hypot(x, y)
+                if math.isfinite(d) and math.isfinite(z) and d > 0.2:
+                    ds.append(d)
+                    zs.append(z)
+        finally:
+            conn.close()
+    return np.asarray(ds, dtype=float), np.asarray(zs, dtype=float), meta_notes
+
+
+def load_r_c2g_from_yaml(yaml_path: str) -> np.ndarray:
+    import yaml
+
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        root = yaml.safe_load(f)
+    data = root["Solver"]["coord_converter"]["rotation_matrix_camera_to_gimbal"]["data"]
+    if len(data) != 9:
+        raise ValueError(f"rotation_matrix_camera_to_gimbal.data 长度必须为 9，实际 {len(data)}")
+    return np.asarray(data, dtype=float).reshape(3, 3)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="平地目标 z 方差最小化反推相机安装 Pitch 外参残差")
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--bag", help="rosbag2 目录或单个 .db3 文件（读取 /target）")
+    src.add_argument("--csv", help="replay_node 输出的 diag_csv 文件（读取 out_x/out_y/out_z）")
+    ap.add_argument("--topic", default="/target", help="bag 模式下目标话题名，默认 /target")
+    ap.add_argument("--include-outpost", action="store_true", help="是否包含 outpost 样本（默认排除）")
+    ap.add_argument("--yaml", help="可选：传入当前车型配置文件，自动计算修正后的 R_camera_to_gimbal")
+    ap.add_argument("--force", action="store_true", help="即使未通过可辨识性体检，也强制打印候选 R_camera_to_gimbal")
+    args = ap.parse_args(argv)
+
+    meta_notes = []
+    if args.bag:
+        d, z, meta_notes = load_from_bag(args.bag, topic=args.topic, include_outpost=args.include_outpost)
+        src_label = args.bag
+    else:
+        d, z = load_from_csv(args.csv)
+        src_label = args.csv
+
+    res = estimate_pitch_residual(d, z)
+    print(f"[CALIB-PITCH] 数据源: {src_label}")
+    for note in meta_notes:
+        print(f"  [WARN] {note}")
+    if not res.get("ok"):
+        for w in res.get("warnings", []):
+            print(f"  [ERROR] {w}")
+        return 1
+
+    direction = (
+        "修正需将光轴略向下压 (Ry > 0)" if res["delta_ry_deg"] > 0.0
+        else "修正需将光轴略向上抬 (Ry < 0)"
+    )
+    print(
+        f"  样本量 n={res['n']} | 水平距离 [{res['d_min_m']:.2f}, {res['d_max_m']:.2f}] m "
+        f"(P95-P5={res['d_span_p5_p95_m']:.2f} m)"
+    )
+    print(
+        f"  建议外参 Pitch 修正: delta_ry = {res['delta_ry_deg']:+.3f}° ± {res['se_deg']:.3f}° ({direction})"
+    )
+    print(
+        f"  平地 z 稳定性: std {res['std_before_mm']:.1f} mm -> {res['std_after_mm']:.1f} mm "
+        f"(稳健 MAD={res['mad_after_mm']:.1f} mm, 方差解释率 R²={res['var_reduction_r2']:.3f}, "
+        f"均值 z={res['z_mean_after_m']:+.3f} m)"
+    )
+    for w in res["warnings"]:
+        print(f"  [WARN] {w}")
+    if res["identifiable"]:
+        print("  [OK] 距离跨度与平面残差通过可辨识性体检")
+
+    if args.yaml:
+        if res["identifiable"] or args.force:
+            r_old = load_r_c2g_from_yaml(args.yaml)
+            r_new = rotation_y(res["delta_ry_rad"]) @ r_old
+            flat = ", ".join(f"{v:.8f}" for v in r_new.reshape(-1))
+            print("  候选 Solver.coord_converter.rotation_matrix_camera_to_gimbal.data:")
+            print(f"    [{flat}]")
+        else:
+            print("  [SKIP] 未通过可辨识性体检，已隐藏候选旋转矩阵防误贴（如需强制查看请加 --force）")
+
+    print(
+        "  [NOTE] 模型前提：小俯仰/小横滚平地目标（忽略 t_camera_to_gimbal 与大云台 Pitch 引起的微小二阶偏移）。"
+        "该值为 R_c2g Pitch 残差 (R_c2g_new = Ry(delta_ry) @ R_c2g_old)，"
+        "请通过 5 姿态法/远近静靶复核后再写入 YAML，勿直接叠加到 Planner.pitch_offset。"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

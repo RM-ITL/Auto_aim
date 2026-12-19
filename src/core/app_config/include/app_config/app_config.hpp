@@ -301,6 +301,11 @@ struct PlannerConfig
   // 超临界中心退化入口显式上限覆写 (rad/s)：0.0=关闭（由加速度与闭环延迟带宽自动决定）；
   // >0 时使 CenterDegraded 入口 <= max_track_spin_omega（可作电控欠阻尼现场应急护栏）。
   double max_track_spin_omega = 0.0;
+  // 上位机下发速度前馈安全护栏（BL-16）：仅作用于最终输出 yaw_vel / pitch_vel，
+  // 不改变 TinyMPC 位置轨迹与 check_yaw/check_pitch；冷启动/换目标期线性 0->1 软渐入。
+  double max_yaw_vel = 8.0;        // rad/s
+  double max_pitch_vel = 5.0;      // rad/s
+  double vel_ff_ramp_time = 0.05;  // s，0.0 表示关闭冷启动软渐入
   // setup_yaw_solver 段
   double max_yaw_acc{};                 // required
   std::vector<double> Q_yaw{};          // required

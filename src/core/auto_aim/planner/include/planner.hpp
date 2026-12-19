@@ -100,7 +100,18 @@ private:
   double plate_switch_margin_, plate_switch_hold_time_, max_fire_aim_jump_;
   double max_yaw_acc_ = 20.0;
   double max_pitch_acc_ = 20.0;
+  double max_yaw_vel_ = 8.0;
+  double max_pitch_vel_ = 5.0;
+  double vel_ff_ramp_time_ = 0.05;
   double last_command_yaw_ = 0.0, last_command_pitch_ = 0.0;
+  // 速度前馈冷启动/换目标软渐入状态：独立于 reset_selection()，避免 OutpostTarget 每帧
+  // reset_selection() 把前馈永锁为 0；优先使用 plan(optional, ..., now) 的单调 now 时钟避免 lead_time 抖动。
+  bool ff_ramp_active_ = false;
+  bool ff_ramp_completed_ = false;
+  bool ff_ramp_is_outpost_ = false;
+  std::chrono::steady_clock::time_point ff_ramp_track_{};
+  std::chrono::steady_clock::time_point ff_ramp_start_{};
+  std::optional<std::chrono::steady_clock::time_point> active_plan_now_;
 
   enum class SpinAimMode
   {
@@ -162,6 +173,13 @@ private:
     const Eigen::Matrix<double, 2, HORIZON> & yaw_proj,
     const Eigen::Matrix<double, 2, HORIZON> & pitch_proj,
     double yaw0, double lead_time) const;
+  void reset_ff_ramp();
+  void apply_vel_ff_guard(
+    Plan & plan,
+    bool is_outpost,
+    bool bypass_ramp,
+    std::chrono::steady_clock::time_point track_id,
+    std::chrono::steady_clock::time_point eval_stamp);
 
   TinySolver * yaw_solver_ = nullptr;
   TinySolver * pitch_solver_ = nullptr;

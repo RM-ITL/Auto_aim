@@ -1,35 +1,86 @@
 #!/usr/bin/env python3
-"""汇总 replay_node diag_csv 的单板假切板指标。
+"""汇总 replay_node diag_csv 的假切板与全链路回归指标。
 
-适用于「只有一块装甲板」的录包（手持单板、单板遮挡复测）：理想情况下 Tracker
-在 tracking 期间不应发生任何槽位切换，Planner 也不应把瞄准点切到假想邻板。
-
-指标：
+默认输出 7 列简洁表（兼容单板假切板回归脚本）：
   frames       有目标输出的帧数
-  lid_switch   tracking 期间 last_id 相邻帧变化次数（单板场景全部是误切）
-  aim_switch   aim_plate_index 相邻帧变化次数（直接对应云台甩枪）
+  lid_sw       tracking 期间 last_id 相邻帧变化次数
+  aim_sw       aim_plate_index 相邻帧变化次数
   aim!=lid     aim_plate_index != last_id 的帧数
   max|w|       Vehicle11D 输出角速度绝对值峰值 rad/s
-  dup_t        重复时间戳行数（replay 旧图+新 IMU 错配的迹象）
+  dup_t        重复时间戳行数（replay 旧图+新 IMU 错配迹象）
+
+传入 --full 输出跨提交完整体检表（检出率、Vehicle11D/SingleArmor/Outpost 占比、
+按 switch_count 边沿去重的 geom_near_bound 与 SingleArmor->Vehicle11D 恢复次数、
+Vehicle11D NIS 失败率均值、plan/shooter 控火占空比）。
 """
+import argparse
 import csv
 import sys
 
 
-def summarize(path):
-    rows = list(csv.DictReader(open(path)))
+def summarize_metrics(path):
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    total_rows = len(rows)
     frames = lid_sw = aim_sw = aim_ne = dup = 0
+    veh_frames = sa_frames = outpost_frames = 0
+    geom_nb_edges = rec_veh_edges = 0
+    plan_fire_frames = shooter_fire_frames = 0
+    veh_nis_sum = 0.0
+    veh_nis_cnt = 0
     max_w = 0.0
+
     prev_lid = prev_aim = prev_t = None
+    prev_model = None
+    prev_sw_cnt = 0
+
     for r in rows:
         t = r.get("t")
         if prev_t is not None and t == prev_t:
             dup += 1
         prev_t = t
+
         if r.get("has_target") != "1":
-            prev_lid = prev_aim = None
+            prev_lid = prev_aim = prev_model = None
+            prev_sw_cnt = 0
             continue
+
         frames += 1
+        model = (r.get("active_model") or "").strip()
+        is_veh = model in ("Vehicle11D", "0", "vehicle")
+        is_sa = model in ("SingleArmor", "1", "armor")
+        is_outpost = model in ("Outpost", "")
+
+        if is_veh:
+            veh_frames += 1
+        elif is_sa:
+            sa_frames += 1
+        elif is_outpost:
+            outpost_frames += 1
+
+        if r.get("plan_fire") == "1":
+            plan_fire_frames += 1
+        if r.get("shooter_fire") == "1":
+            shooter_fire_frames += 1
+
+        # 精确边沿计数：仅当 switch_count 较上一帧递增时计 1 次，避免粘滞 last_switch_reason 重复放大
+        sw_cnt = None
+        try:
+            raw_sw = r.get("switch_count")
+            if raw_sw not in (None, ""):
+                sw_cnt = int(raw_sw)
+        except ValueError:
+            sw_cnt = None
+        reason = (r.get("switch_reason") or "").strip()
+        if sw_cnt is not None and prev_sw_cnt is not None and sw_cnt > prev_sw_cnt:
+            if reason == "geom_near_bound":
+                geom_nb_edges += 1
+            if prev_model == "SingleArmor" and is_veh:
+                rec_veh_edges += 1
+        elif prev_model == "SingleArmor" and is_veh and (sw_cnt is None or prev_sw_cnt is None):
+            rec_veh_edges += 1
+
         lid = r.get("last_id")
         aim = r.get("aim_plate_index")
         state = r.get("state")
@@ -37,28 +88,91 @@ def summarize(path):
             lid_sw += 1
         if prev_aim is not None and aim != prev_aim and aim not in ("", "-1") and prev_aim not in ("", "-1"):
             aim_sw += 1
-        if aim not in ("", "-1") and aim != lid:
+        if aim not in ("", "-1") and aim != lid and not is_outpost:
             aim_ne += 1
-        try:
-            if r.get("active_model") in ("Vehicle11D", "0", "vehicle"):
+
+        if is_veh:
+            try:
                 max_w = max(max_w, abs(float(r.get("omega_out") or 0.0)))
-        except ValueError:
-            pass
+            except ValueError:
+                pass
+            try:
+                raw_nis = r.get("vehicle_nis_rate")
+                if raw_nis in (None, ""):
+                    raw_nis = r.get("veh_nis_fail")
+                if raw_nis not in (None, ""):
+                    veh_nis_sum += float(raw_nis)
+                    veh_nis_cnt += 1
+            except ValueError:
+                pass
+
         prev_lid, prev_aim = lid, aim
-    return frames, lid_sw, aim_sw, aim_ne, max_w, dup
+        prev_model = "Vehicle11D" if is_veh else ("SingleArmor" if is_sa else ("Outpost" if is_outpost else model))
+        prev_sw_cnt = sw_cnt
+
+    return {
+        "total_rows": total_rows,
+        "frames": frames,
+        "det_pct": (100.0 * frames / total_rows) if total_rows > 0 else 0.0,
+        "lid_sw": lid_sw,
+        "aim_sw": aim_sw,
+        "aim_ne": aim_ne,
+        "max_w": max_w,
+        "dup": dup,
+        "veh_pct": (100.0 * veh_frames / frames) if frames > 0 else 0.0,
+        "sa_pct": (100.0 * sa_frames / frames) if frames > 0 else 0.0,
+        "outpost_frames": outpost_frames,
+        "geom_nb": geom_nb_edges,
+        "rec_veh": rec_veh_edges,
+        "veh_nis_mean": (veh_nis_sum / veh_nis_cnt) if veh_nis_cnt > 0 else 0.0,
+        "plan_fire_pct": (100.0 * plan_fire_frames / frames) if frames > 0 else 0.0,
+        "shooter_fire_pct": (100.0 * shooter_fire_frames / frames) if frames > 0 else 0.0,
+    }
 
 
-def main():
-    print(f"{'bag':40s} {'frames':>7s} {'lid_sw':>7s} {'aim_sw':>7s} {'aim!=lid':>8s} {'max|w|':>7s} {'dup_t':>6s}")
-    for p in sys.argv[1:]:
+def summarize(path):
+    m = summarize_metrics(path)
+    return m["frames"], m["lid_sw"], m["aim_sw"], m["aim_ne"], m["max_w"], m["dup"]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="汇总 replay_node diag_csv 回归指标")
+    ap.add_argument("--full", action="store_true", help="输出包含检出率/模型占比/geom_nb/NIS/控火的完整回归表")
+    ap.add_argument("csv_files", nargs="+", help="一个或多个 replay_node diag_csv 文件")
+    args = ap.parse_args(argv)
+
+    failed = 0
+    if args.full:
+        print(
+            f"{'bag':32s} {'rows':>5s} {'det%':>5s} {'veh%':>5s} {'outp':>4s} "
+            f"{'g_nb':>4s} {'recV':>4s} {'nis':>5s} {'pF%':>5s} {'sF%':>5s} "
+            f"{'lid_sw':>6s} {'aim!=l':>6s} {'max|w|':>6s} {'dup':>3s}"
+        )
+    else:
+        print(f"{'bag':40s} {'frames':>7s} {'lid_sw':>7s} {'aim_sw':>7s} {'aim!=lid':>8s} {'max|w|':>7s} {'dup_t':>6s}")
+
+    for p in args.csv_files:
         try:
-            f, l, a, n, w, d = summarize(p)
+            m = summarize_metrics(p)
         except Exception as e:  # noqa: BLE001
-            print(f"{p}: {e}")
+            print(f"{p}: {e}", file=sys.stderr)
+            failed += 1
             continue
         name = p.rsplit("/", 1)[-1].removesuffix(".csv")
-        print(f"{name:40s} {f:7d} {l:7d} {a:7d} {n:8d} {w:7.2f} {d:6d}")
+        if args.full:
+            print(
+                f"{name:32s} {m['total_rows']:5d} {m['det_pct']:5.1f} {m['veh_pct']:5.1f} "
+                f"{m['outpost_frames']:4d} {m['geom_nb']:4d} {m['rec_veh']:4d} {m['veh_nis_mean']:5.2f} "
+                f"{m['plan_fire_pct']:5.1f} {m['shooter_fire_pct']:5.1f} "
+                f"{m['lid_sw']:6d} {m['aim_ne']:6d} {m['max_w']:6.2f} {m['dup']:3d}"
+            )
+        else:
+            print(
+                f"{name:40s} {m['frames']:7d} {m['lid_sw']:7d} {m['aim_sw']:7d} "
+                f"{m['aim_ne']:8d} {m['max_w']:7.2f} {m['dup']:6d}"
+            )
+    return 1 if failed > 0 else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

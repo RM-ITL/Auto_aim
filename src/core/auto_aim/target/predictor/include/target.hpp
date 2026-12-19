@@ -166,6 +166,7 @@ public:
   bool multi_plate_observed() const { return multi_plate_observed_; }
   // Stable identity and observation time survive prediction on Planner copies.
   std::chrono::steady_clock::time_point tracking_started_at() const { return started_at_; }
+  bool has_track_timestamp() const { return has_track_timestamp_; }
   std::chrono::steady_clock::time_point observed_at() const { return observed_at_; }
   std::chrono::steady_clock::time_point predicted_at() const { return t_; }
   bool transitioning() const;
@@ -194,6 +195,7 @@ private:
   motion_model::ExtendedKalmanFilter vehicle_ekf_;
   std::chrono::steady_clock::time_point t_;
   std::chrono::steady_clock::time_point started_at_{};
+  bool has_track_timestamp_ = false;
   std::chrono::steady_clock::time_point observed_at_{};
   std::chrono::steady_clock::time_point last_switch_t_{};
   double observation_dt_ = 0.0;
