@@ -3,7 +3,7 @@
  <tabbed_widget parent="main_window" name="Main Window">
   <Tab containers="1" tab_name="1-电控体检(Yaw_Pitch)">
    <Container>
-    <DockSplitter count="2" orientation="-" sizes="0.5;0.5">
+    <DockSplitter count="3" orientation="-" sizes="0.38;0.24;0.38">
      <DockArea name="Yaw 跟踪与超调 (rad): cmd vs gimbal">
       <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
        <range bottom="-1.0" top="1.0" left="0.0" right="10.0"/>
@@ -13,7 +13,15 @@
        <curve color="#2ca02c" name="/debug/enable_control"/>
       </plot>
      </DockArea>
-     <DockArea name="Pitch 跟踪与震荡/锁死 (rad): cmd vs gimbal">
+     <DockArea name="Yaw 反馈角加速度 (rad/s², 抓 BL-13 越界满力矩锁死/急刹)">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-100.0" top="100.0" left="0.0" right="10.0"/>
+       <limitY/>
+       <curve color="#d62728" name="/debug/yaw_acc_gimbal"/>
+       <curve color="#9467bd" name="/debug/yaw_acc"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch 跟踪与震荡/掉驱锁死 (rad): cmd vs gimbal">
       <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
        <range bottom="-0.5" top="0.5" left="0.0" right="10.0"/>
        <limitY/>
@@ -87,7 +95,7 @@
        <curve color="#1f77b4" name="/target/z"/>
       </plot>
      </DockArea>
-     <DockArea name="/orientation 云台四元数 (w, x, y, z)">
+     <DockArea name="云台四元数 (/orientation 或 RingBag /imu/quaternion)">
       <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
        <range bottom="-1.1" top="1.1" left="0.0" right="10.0"/>
        <limitY/>
@@ -95,6 +103,10 @@
        <curve color="#d62728" name="/orientation/x"/>
        <curve color="#2ca02c" name="/orientation/y"/>
        <curve color="#ff7f0e" name="/orientation/z"/>
+       <curve color="#17becf" name="/imu/quaternion/w"/>
+       <curve color="#e377c2" name="/imu/quaternion/x"/>
+       <curve color="#bcbd22" name="/imu/quaternion/y"/>
+       <curve color="#7f7f7f" name="/imu/quaternion/z"/>
       </plot>
      </DockArea>
     </DockSplitter>
@@ -110,7 +122,7 @@
    <max_array_size value="100"/>
    <boolean_strings_to_number value="true"/>
    <remove_suffix_from_strings value="true"/>
-   <selected_topics value="/debug;/target;/orientation;/gimbal/state;/gimbal/cmd"/>
+   <selected_topics value="/debug;/target;/orientation;/imu/quaternion;/gimbal/state;/gimbal/cmd"/>
   </plugin>
  </Plugins>
  <previouslyLoaded_Datafiles/>
