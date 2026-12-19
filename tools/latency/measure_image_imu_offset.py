@@ -211,56 +211,72 @@ def analyze(c: Collector):
     pos_dts = dts[dts > 0]
     pub_dt = max(float(np.median(pos_dts)), 0.002) if len(pos_dts) > 0 else 0.01
 
-    print("\n========= world_yaw 抖动 误差源「三选一」诊断 =========")
-    print(f"原始消息 {n} 条 (valid={valid_cnt}), 时长 {t[-1] - t[0]:.1f}s, /debug 发布率 ≈ {1.0 / pub_dt:.0f} Hz")
+    sep = "=" * 92
+    sub_sep = "-" * 92
+    print(f"\n{sep}")
+    print("  ITL_AutoAim 图像 <-> IMU 时间偏移与 world_yaw 抖动误差源「三选一」诊断报告")
+    print(sep)
+    print("【1. 采样与运动概览】")
+    print(f"  原始消息 {n} 条 (valid={valid_cnt}) | 采集时长 {t[-1] - t[0]:.1f} s | /debug 发布率 ≈ {1.0 / pub_dt:.0f} Hz")
 
     r = _diagnose(t, c.armor_yaw, c.gimbal_yaw, c.valid)
     if r is None:
-        print("有效运动样本不足 — 云台要更明显地来回转 (|ω|>0.5rad/s), 且全程盯住单块静止靶后重测。")
-        print("======================================================")
+        print("  [WARN] 有效运动样本不足 — 请在全程盯住单块静止靶的前提下更明显地左右摆动云台 (|ω| > 0.5 rad/s) 后重测。")
+        print(sep)
         return
 
     lo, hi = r["omega_span"]
     print(
-        f"去重真实视觉帧 {r['n_unique_valid']} 条 (≈{r['vision_hz']:.1f} Hz) | "
-        f"腐蚀后回归样本 {r['n']} 点 | ω 范围 [{lo:+.2f},{hi:+.2f}]rad/s | "
-        f"θ 扫过 {r['theta_span_deg']:.0f}° | 待解释抖动 RMS {r['rms0_deg']:.3f}°"
+        f"  去重真实视觉帧 {r['n_unique_valid']} 条 (≈{r['vision_hz']:.1f} Hz) | "
+        f"边界腐蚀后回归点 {r['n']} 条"
     )
-    print("\n  各误差源单独回归 (R² = world_yaw 抖动被该项解释的比例):")
+    print(
+        f"  云台运动覆盖   : 角速度 ω ∈ [{lo:+.2f}, {hi:+.2f}] rad/s | "
+        f"扫过角度 Δθ ≈ {r['theta_span_deg']:.0f}° | 待解释抖动 RMS = {r['rms0_deg']:.3f}°"
+    )
+    print(sub_sep)
+    print("【2. 各误差源单独回归对比】（R² = 该项能解释 world_yaw 抖动方差的比例，越高越为主因）")
     singles = sorted(r["singles"], key=lambda s: s[1], reverse=True)
     for name, r2, meaning in singles:
         bar = "█" * int(round(max(0.0, min(1.0, r2)) * 20))
-        print(f"    {name:<12} R²={r2:5.3f} {bar:<20} → {meaning}")
+        print(f"    {name:<12} R²={r2:5.3f} {bar:<20} -> {meaning}")
 
     best_name, best_r2, best_meaning = singles[0]
     print(
-        f"\n  联合回归(ω+θ+α) 总解释率 R²={r['r2_multi']:.3f}, "
-        f"剩余噪声地板 RMS={r['resid_rms_deg']:.3f}° (≈PnP/检测随机噪声)"
+        f"\n  联合回归 (ω + θ + α) 总解释率 R² = {r['r2_multi']:.3f} | "
+        f"剩余噪声地板 RMS = {r['resid_rms_deg']:.3f}°（≈ PnP/检测随机噪声）"
     )
 
-    print("\n  >>> 判定: ", end="")
+    print(sub_sep)
+    print("【3. 诊断结论与下一步操作】")
     if best_r2 < R2_WEAK:
-        print("残差主要是随机噪声，无显著系统性误差源 <<<")
-        print("  → 图像↔IMU 偏移不是你的主要矛盾，image_imu_offset 保持 0 即可。")
-        print("  → 转去做收益更高的观测端项：optimize_yaw 三点抛物线插值、亚像素角点修正。")
+        print("  [OK] 主误差源 = 随机噪声（各系统项 R² 均 < 0.20，无显著系统性偏差）")
+        print("  -> 图像 <-> IMU 时间偏移不是主要矛盾，Gimbal.image_imu_offset 保持 0 即可。")
+        print("  -> 若需继续压低抖动，优先排查相机清晰度、角点检测质量或灯条曝光。")
     elif best_meaning == "时间偏移 Δt":
-        print(f"主误差源 = 时间偏移 Δt (R²={best_r2:.3f}) <<<")
+        print(f"  [ACTION] 主误差源 = 图像 <-> IMU 时间偏移 Δt (R² = {best_r2:.3f})")
         dt_ms = r["dt_ms_multi"]
-        print(f"  → Δt(联合回归, 已扣外参/动态) ≈ {dt_ms:+.2f} ms ({dt_ms * 1e-3:+.5f} s)")
+        print(f"  -> 联合回归 Δt（已扣除静态外参/动态干扰）≈ {dt_ms:+.2f} ms ({dt_ms * 1e-3:+.5f} s)")
         if abs(dt_ms) > MAX_ABS_DT_MS:
-            print(f"  ⚠ |Δt|>{MAX_ABS_DT_MS:g}ms 偏大, 先确认定靶且云台纯 yaw 转动。")
-        print(f"  → 填进 config: Gimbal.image_imu_offset: {dt_ms * 1e-3:+.5f}")
-        print("    重测该项 R² 应塌陷、Δt→0 即验证成功。")
+            print(f"  -> [WARN] |Δt| > {MAX_ABS_DT_MS:g} ms 偏大，请先确认靶子全程静止且云台做纯 yaw 摆动。")
+        print(f"  -> 建议写入配置: Gimbal.image_imu_offset: {dt_ms * 1e-3:+.5f}")
+        print("  -> 验证标准: 改完重跑本脚本，时间偏移项 R² 应明显塌陷且 Δt 趋近 0 ms。")
     elif best_meaning.startswith("外参"):
-        print(f"主误差源 = 外参/q_calib 标定 (R²={best_r2:.3f}) <<<")
-        print("  → 误差随云台指向而非速率变化。查 solver.coord_converter 的")
-        print("    rotation_matrix_camera_to_gimbal / _gimbal_to_imu 与 Gimbal.q_calib。")
-        print("  → 标定未修正前，填 image_imu_offset 无意义(Δt 会被外参污染)。")
+        print(f"  [ACTION] 主误差源 = 相机/云台外参或 q_calib 标定偏差 (R² = {best_r2:.3f})")
+        print("  -> 误差随云台指向角 θ 而非角速度 ω 变化；先核查 Solver.coord_converter 的")
+        print("     rotation_matrix_camera_to_gimbal / rotation_matrix_gimbal_to_imu 与 Gimbal.q_calib。")
+        print("  -> 注意：外参未修好前切勿填 image_imu_offset（Δt 会被外参误差污染）。")
     else:
-        print(f"主误差源 = 动态/运动模糊 ({best_name}, R²={best_r2:.3f}) <<<")
-        print("  → 误差随角加速度/速率大小变化。考虑：降低曝光时间、加曝光中点参考、")
-        print("    或减小云台运动激烈度后重测；此时 Δt 亦不可信。")
-    print("======================================================")
+        print(f"  [ACTION] 主误差源 = 动态/运动模糊 ({best_name}, R² = {best_r2:.3f})")
+        print("  -> 误差随角加速度 α 或速率大小 |ω| 变化；请先降低相机曝光时间、")
+        print("     适当放缓摆动剧烈度后重测（当前 Δt 估计不可信）。")
+
+    print(sub_sep)
+    print("【附：三选一误差源物理含义】")
+    print("  · ω (角速度项)      : 对应图像曝光时刻与 IMU 采样时刻的固定时间偏移 Δt（通过 Gimbal.image_imu_offset 补偿）。")
+    print("  · θ (指向角项)      : 对应手眼外参 R_camera_to_gimbal / R_gimbal_to_imu 或 q_calib 静态安装偏差。")
+    print("  · α / |ω| (动态项)  : 对应长曝光运动模糊、结构弹性形变或机械背隙。")
+    print(sep)
 
 
 def main():

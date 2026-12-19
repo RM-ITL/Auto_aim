@@ -255,50 +255,72 @@ def main(argv=None):
         src_label = args.csv
 
     res = estimate_pitch_residual(d, z)
+    sep = "=" * 92
+    sub_sep = "-" * 92
+    print(f"\n{sep}")
+    print("  ITL_AutoAim 相机 Pitch 外参残差反推报告（平地 z 最小方差 IRLS-TLS）")
+    print(sep)
     print(f"[CALIB-PITCH] 数据源: {src_label}")
     for note in meta_notes:
         print(f"  [WARN] {note}")
     if not res.get("ok"):
         for w in res.get("warnings", []):
             print(f"  [ERROR] {w}")
+        print(sep)
         return 1
 
     direction = (
-        "修正需将光轴略向下压 (Ry > 0)" if res["delta_ry_deg"] > 0.0
-        else "修正需将光轴略向上抬 (Ry < 0)"
+        "光轴略向下压 (Ry > 0，+X 转向 -Z)" if res["delta_ry_deg"] > 0.0
+        else "光轴略向上抬 (Ry < 0，+X 转向 +Z)"
     )
+    print(sub_sep)
+    print("【1. 样本与估计结果】")
     print(
-        f"  样本量 n={res['n']} | 水平距离 [{res['d_min_m']:.2f}, {res['d_max_m']:.2f}] m "
-        f"(P95-P5={res['d_span_p5_p95_m']:.2f} m)"
+        f"  有效样本量       : n = {res['n']} | 水平距离范围 [{res['d_min_m']:.2f}, {res['d_max_m']:.2f}] m "
+        f"(P95 - P5 = {res['d_span_p5_p95_m']:.2f} m)"
     )
+    print(f"  建议外参 Pitch 修正: delta_ry = {res['delta_ry_deg']:+.3f}° ± {res['se_deg']:.3f}°（物理方向：{direction}）")
     print(
-        f"  建议外参 Pitch 修正: delta_ry = {res['delta_ry_deg']:+.3f}° ± {res['se_deg']:.3f}° ({direction})"
+        f"  平地 z 稳定性改善 : std {res['std_before_mm']:.1f} mm -> {res['std_after_mm']:.1f} mm "
+        f"(稳健 MAD = {res['mad_after_mm']:.1f} mm | 方差解释率 R² = {res['var_reduction_r2']:.3f} | 修正后均值 z = {res['z_mean_after_m']:+.3f} m)"
     )
-    print(
-        f"  平地 z 稳定性: std {res['std_before_mm']:.1f} mm -> {res['std_after_mm']:.1f} mm "
-        f"(稳健 MAD={res['mad_after_mm']:.1f} mm, 方差解释率 R²={res['var_reduction_r2']:.3f}, "
-        f"均值 z={res['z_mean_after_m']:+.3f} m)"
-    )
+
+    print(sub_sep)
+    print("【2. 可辨识性逐项体检】（全项 [PASS] 才建议采纳）")
+    g_n = res["n"] >= 50
+    g_span = res["d_span_p5_p95_m"] >= 0.80
+    g_mad = res["mad_after_mm"] <= 60.0
+    g_bound = abs(res["delta_ry_deg"]) < 14.95
+    print(f"  [{'PASS' if g_n else 'FAIL'}] 样本数量       : n = {res['n']}（门槛 >= 50）")
+    print(f"  [{'PASS' if g_span else 'FAIL'}] 水平距离跨度   : P95-P5 = {res['d_span_p5_p95_m']:.2f} m（门槛 >= 0.80 m；过窄斜率不可观）")
+    print(f"  [{'PASS' if g_mad else 'FAIL'}] 平地残差 MAD   : {res['mad_after_mm']:.1f} mm（门槛 <= 60.0 mm；过大说明非平地或上下挥板）")
+    print(f"  [{'PASS' if g_bound else 'FAIL'}] 修正角安全上限 : |delta_ry| = {abs(res['delta_ry_deg']):.2f}°（门槛 < 15.0°）")
     for w in res["warnings"]:
         print(f"  [WARN] {w}")
     if res["identifiable"]:
-        print("  [OK] 距离跨度与平面残差通过可辨识性体检")
+        print("  [OK] 全部可辨识性体检通过，估计值具备工程参考价值")
 
+    print(sub_sep)
+    print("【3. 候选外参矩阵与操作说明】")
     if args.yaml:
         if res["identifiable"] or args.force:
             r_old = load_r_c2g_from_yaml(args.yaml)
             r_new = rotation_y(res["delta_ry_rad"]) @ r_old
             flat = ", ".join(f"{v:.8f}" for v in r_new.reshape(-1))
-            print("  候选 Solver.coord_converter.rotation_matrix_camera_to_gimbal.data:")
+            tag = "（注意：已通过 --force 强制输出，请务必复核上方 [WARN]！）" if not res["identifiable"] else ""
+            print(f"  候选 Solver.coord_converter.rotation_matrix_camera_to_gimbal.data{tag}:")
             print(f"    [{flat}]")
         else:
             print("  [SKIP] 未通过可辨识性体检，已隐藏候选旋转矩阵防误贴（如需强制查看请加 --force）")
+    else:
+        print("  提示：追加 --yaml src/config/<车型>.yaml 可自动左乘输出候选 rotation_matrix_camera_to_gimbal.data")
 
-    print(
-        "  [NOTE] 模型前提：小俯仰/小横滚平地目标（忽略 t_camera_to_gimbal 与大云台 Pitch 引起的微小二阶偏移）。"
-        "该值为 R_c2g Pitch 残差 (R_c2g_new = Ry(delta_ry) @ R_c2g_old)，"
-        "请通过 5 姿态法/远近静靶复核后再写入 YAML，勿直接叠加到 Planner.pitch_offset。"
-    )
+    print("")
+    print("  [NOTE] 使用前必读：")
+    print("    1) 模型前提：目标须在同一水平面且小俯仰/小横滚（忽略 t_camera_to_gimbal 与大云台 Pitch 的二阶偏移）。")
+    print("    2) 修正公式：R_c2g_new = Ry(delta_ry) @ R_c2g_old（改的是相机相对云台的外参，不是 Planner.pitch_offset）。")
+    print("    3) 验收闭环：写入 YAML 前须先用远近静靶或 5 姿态法复核；改完外参后再实弹标定 Planner.pitch_offset。")
+    print(sep)
     return 0
 
 

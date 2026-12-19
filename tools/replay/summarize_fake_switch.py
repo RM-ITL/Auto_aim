@@ -135,13 +135,40 @@ def summarize(path):
     return m["frames"], m["lid_sw"], m["aim_sw"], m["aim_ne"], m["max_w"], m["dup"]
 
 
+def _print_legend(full: bool) -> None:
+    print("【列含义与健康判据】")
+    if full:
+        print("  · rows / det%   : 回放总图像帧数 / 输出有效目标帧占比（检出率，受视野内是否有靶影响）。")
+        print("  · veh% / outp   : Vehicle11D 整车模型占比(%) / Outpost 前哨站模型帧数（普通车辆包 outp 应为 0）。")
+        print("  · g_nb / recV   : 按 switch_count 边沿去重的 geom_near_bound 降级次数 / SingleArmor->Vehicle11D 恢复次数。")
+        print("  · nis           : Vehicle11D 期间 NIS 超限率均值（越低越贴合，通常 < 0.25 较健康）。")
+        print("  · pF% / sF%     : Planner 建议开火占比 / Shooter 最终准火占比（均以有效目标帧为分母）。")
+        print("  · lid_sw / aim!=l: 跟踪期 last_id 切板次数 / 选板索引 aim_plate_index != last_id 帧数（单板包应为 0）。")
+        print("  · max|w| / dup  : Vehicle11D 输出角速度绝对值峰值 (rad/s) / 重复时间戳行数（直读回放应恒为 0）。")
+    else:
+        print("  · frames   : 输出有效目标的总帧数。")
+        print("  · lid_sw   : tracking 期间 last_id 相邻帧切换次数（单板无陀螺目标应接近 0，防假切板）。")
+        print("  · aim_sw   : 选板索引 aim_plate_index 相邻帧切换次数。")
+        print("  · aim!=lid : aim_plate_index != last_id 的帧数（常规非选前板单板目标应为 0）。")
+        print("  · max|w|   : Vehicle11D 输出角速度绝对值峰值 (rad/s)。")
+        print("  · dup_t    : 重复时间戳行数（>0 说明 DDS 回放旧图+新 IMU 错配，请改用 bag_path 直读零丢帧模式）。")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="汇总 replay_node diag_csv 回归指标")
     ap.add_argument("--full", action="store_true", help="输出包含检出率/模型占比/geom_nb/NIS/控火的完整回归表")
+    ap.add_argument("--no-legend", action="store_true", help="仅输出数据表，隐藏末尾列含义说明")
     ap.add_argument("csv_files", nargs="+", help="一个或多个 replay_node diag_csv 文件")
     args = ap.parse_args(argv)
 
     failed = 0
+    width = 112 if args.full else 88
+    sep = "=" * width
+    sub_sep = "-" * width
+    mode_title = "全链路完整回归汇总 (--full)" if args.full else "假切板与基础跟踪回归汇总"
+    print(f"\n{sep}")
+    print(f"  ITL_AutoAim 离线回放指标汇总 — {mode_title}")
+    print(sep)
     if args.full:
         print(
             f"{'bag':32s} {'rows':>5s} {'det%':>5s} {'veh%':>5s} {'outp':>4s} "
@@ -150,7 +177,9 @@ def main(argv=None):
         )
     else:
         print(f"{'bag':40s} {'frames':>7s} {'lid_sw':>7s} {'aim_sw':>7s} {'aim!=lid':>8s} {'max|w|':>7s} {'dup_t':>6s}")
+    print(sub_sep)
 
+    ok_metrics = []
     for p in args.csv_files:
         try:
             m = summarize_metrics(p)
@@ -158,7 +187,10 @@ def main(argv=None):
             print(f"{p}: {e}", file=sys.stderr)
             failed += 1
             continue
+        ok_metrics.append(m)
         name = p.rsplit("/", 1)[-1].removesuffix(".csv")
+        if len(name) > (32 if args.full else 40):
+            name = name[: (29 if args.full else 37)] + "..."
         if args.full:
             print(
                 f"{name:32s} {m['total_rows']:5d} {m['det_pct']:5.1f} {m['veh_pct']:5.1f} "
@@ -171,6 +203,45 @@ def main(argv=None):
                 f"{name:40s} {m['frames']:7d} {m['lid_sw']:7d} {m['aim_sw']:7d} "
                 f"{m['aim_ne']:8d} {m['max_w']:7.2f} {m['dup']:6d}"
             )
+
+    if len(ok_metrics) >= 2:
+        print(sub_sep)
+        tot_rows = sum(x["total_rows"] for x in ok_metrics)
+        tot_frames = sum(x["frames"] for x in ok_metrics)
+        tot_lid = sum(x["lid_sw"] for x in ok_metrics)
+        tot_aim_sw = sum(x["aim_sw"] for x in ok_metrics)
+        tot_aim_ne = sum(x["aim_ne"] for x in ok_metrics)
+        max_w_all = max(x["max_w"] for x in ok_metrics)
+        tot_dup = sum(x["dup"] for x in ok_metrics)
+        if args.full:
+            det_all = (100.0 * tot_frames / tot_rows) if tot_rows > 0 else 0.0
+            veh_avg = sum(x["veh_pct"] * x["frames"] for x in ok_metrics) / max(tot_frames, 1)
+            tot_outp = sum(x["outpost_frames"] for x in ok_metrics)
+            tot_gnb = sum(x["geom_nb"] for x in ok_metrics)
+            tot_recv = sum(x["rec_veh"] for x in ok_metrics)
+            veh_w_sum = sum(x["veh_pct"] * x["frames"] for x in ok_metrics)
+            nis_avg = (
+                sum(x["veh_nis_mean"] * x["veh_pct"] * x["frames"] for x in ok_metrics) / veh_w_sum
+                if veh_w_sum > 0 else 0.0
+            )
+            pf_all = sum(x["plan_fire_pct"] * x["frames"] for x in ok_metrics) / max(tot_frames, 1)
+            sf_all = sum(x["shooter_fire_pct"] * x["frames"] for x in ok_metrics) / max(tot_frames, 1)
+            print(
+                f"{'TOTAL / WEIGHTED AVG':32s} {tot_rows:5d} {det_all:5.1f} {veh_avg:5.1f} "
+                f"{tot_outp:4d} {tot_gnb:4d} {tot_recv:4d} {nis_avg:5.2f} "
+                f"{pf_all:5.1f} {sf_all:5.1f} "
+                f"{tot_lid:6d} {tot_aim_ne:6d} {max_w_all:6.2f} {tot_dup:3d}"
+            )
+        else:
+            print(
+                f"{'TOTAL / MAX':40s} {tot_frames:7d} {tot_lid:7d} {tot_aim_sw:7d} "
+                f"{tot_aim_ne:8d} {max_w_all:7.2f} {tot_dup:6d}"
+            )
+
+    if not args.no_legend:
+        print(sub_sep)
+        _print_legend(args.full)
+    print(sep)
     return 1 if failed > 0 else 0
 
 

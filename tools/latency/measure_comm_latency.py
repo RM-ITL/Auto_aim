@@ -36,11 +36,21 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from typing import List, Optional
 from urllib.request import pathname2url
 
 import numpy as np
+
+
+def _disp_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad(text: str, width: int, align: str = "left") -> str:
+    pad = max(0, width - _disp_width(text))
+    return (text + " " * pad) if align == "left" else (" " * pad + text)
 
 try:
     import rclpy
@@ -1329,7 +1339,9 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
 
 
 def _report_health(h):
+    print("【2. 电控与链路健康体检 [HEALTH]】（最先看：有 [WARN] 先修硬件/电控，再调算法！）")
     if h is None:
+        print("  [HEALTH] 无有效样本")
         return
     parts = []
     if h["tau_vis_ms"] is not None:
@@ -1337,12 +1349,12 @@ def _report_health(h):
     if h["fb_yaw_acc_p95"] is not None:
         acc_s = f"云台 |a_yaw| P95 ≈ {h['fb_yaw_acc_p95']:.1f} rad/s²"
         if h["cmd_yaw_acc_p95"] is not None:
-            acc_s += f" (原始指令 P95={h['cmd_yaw_acc_p95']:.1f})"
+            acc_s += f"（原始指令 P95={h['cmd_yaw_acc_p95']:.1f}）"
         parts.append(acc_s)
     if parts:
-        print("[HEALTH] " + " | ".join(parts))
+        print("  [HEALTH] " + " | ".join(parts))
     else:
-        print("[HEALTH] 运动样本不足（跳过 τ_vis 与 |a_yaw| P95）")
+        print("  [HEALTH] 运动样本不足（跳过 τ_vis 与 |a_yaw| P95）")
 
     flags = []
     if h["vel_dup_ratio"] is not None and h["vel_dup_ratio"] >= 0.95:
@@ -1408,66 +1420,74 @@ def _report_health(h):
             "[WARN] 存在持续开火指令但 bullet_speed 全程无效/为 0，请核查裁判系统弹速转发"
         )
     if flags:
-        for f in flags:
-            print(f"         {f}")
+        print(f"  检出 {len(flags)} 项异常（请在 PlotJuggler 中打开对应 t≈...s 核查）：")
+        for idx, f in enumerate(flags, 1):
+            print(f"    {idx}. {f}")
     else:
         if h["pitch_static_err_deg"] is not None:
             extra = f"（Pitch 静态静差 {h['pitch_static_err_deg']:+.2f}°）"
         else:
             extra = "（缺少静态 Pitch 样本）"
-        print(f"         [OK] 未检出下位机速度字段复用、Yaw 阶跃超调或 Pitch 震荡/严重异常{extra}")
+        print(f"  [OK] 未检出下位机速度字段复用、Yaw 阶跃超调/锁死或 Pitch 震荡/掉驱{extra}")
 
 
-def _report_offset(r, decision_speed: float):
+def _report_offset(r, decision_speed: float, fire_rate_pct: float):
+    print("【5. 超前指令追随误差 [CMD_FOLLOW] & 开火占空比】")
     if r is None:
-        print("[CMD_FOLLOW] 有效运动样本不足 — 无法评估 target_yaw - yaw_gimbal")
-        return
-    print(
-        f"[CMD_FOLLOW] RMS(target_yaw - yaw_gimbal) 整体 = {r['all']:.3f}°  "
-        "(注: target_yaw 已含飞时/延迟预测超前, 仅表征伺服追随超前指令误差)"
-    )
-    lo = f"{r['low']:.3f}°" if r["low"] is not None else "样本不足"
-    hi = f"{r['high']:.3f}°" if r["high"] is not None else "样本不足"
-    print(f"             低速档 |ω|<{decision_speed:g} rad/s: {lo} (n={r['n_low']})")
-    print(f"             高速档 |ω|>={decision_speed:g} rad/s: {hi} (n={r['n_high']})")
+        print("  [CMD_FOLLOW] 有效运动样本不足 — 无法评估 target_yaw - yaw_gimbal")
+    else:
+        lo = f"{r['low']:.3f}°" if r["low"] is not None else "样本不足"
+        hi = f"{r['high']:.3f}°" if r["high"] is not None else "样本不足"
+        print(f"  [CMD_FOLLOW] 整体 RMS(target_yaw - yaw_gimbal) : {r['all']:.3f}°")
+        print(f"               低速档 |ω| <  {decision_speed:g} rad/s         : {lo} (n={r['n_low']})")
+        print(f"               高速档 |ω| >= {decision_speed:g} rad/s         : {hi} (n={r['n_high']})")
+        print("               (注: target_yaw 已含飞时与延迟预测超前，仅反映伺服追随超前指令的贴合度)")
+    print(f"  开火占比 fire_rate = {fire_rate_pct:.0f}%（台架不开火时为 0% 属正常）")
 
 
 def _report_ballistic(b):
+    print("【4. 闭环净滞后与预测余量 [NET_LAG]】（用于校准 Planner delay_time）")
     if b is None:
-        print("[NET_LAG] 缺少有效 raw_armor_yaw 样本 — 无法计算真实弹道净滞后")
+        print("  [NET_LAG] 缺少有效 raw_armor_yaw 样本 — 无法计算真实弹道净滞后")
         return
-    bias_note = f"[NET_LAG] Planner yaw_offset 估计 = {b['bias_deg']:+.2f}° [{b['bias_src']}]"
+    bias_line = f"  [NET_LAG] 静态偏置估计 (yaw_offset) : {b['bias_deg']:+.2f}° [{b['bias_src']}]"
     if b.get("servo_static_err_deg") is not None:
-        bias_note += f" | 静止段伺服静差(fb-cmd) = {b['servo_static_err_deg']:+.2f}°"
-    print(bias_note)
+        bias_line += f" | 静止段伺服静差(fb-cmd) = {b['servo_static_err_deg']:+.2f}°"
+    print(bias_line)
     if b.get("bias_warning"):
-        print(f"          [WARN] {b['bias_warning']}")
+        print(f"            [WARN] {b['bias_warning']}")
     if b["t_fly_src"] and b["t_fly_med_ms"] is not None:
-        print(f"          飞时来源     = {b['t_fly_src']} (中位 t_fly ≈ {b['t_fly_med_ms']:.1f} ms)")
+        print(f"            子弹飞时来源 (t_fly)      : {b['t_fly_src']} (中位 t_fly ≈ {b['t_fly_med_ms']:.1f} ms)")
     else:
-        print("          飞时来源     = 缺失（未收到 /target 且未传 --fly-time-ms/--distance-m，仅报当下超前量）")
+        print("            子弹飞时来源 (t_fly)      : 缺失（无 /target 且未传 --fly-time-ms/--distance-m，仅报当下超前量）")
 
-    for label, sub in (("ALL_MOVE", b["all_move"]), ("STEADY  ", b["steady"])):
+    print("")
+    print(
+        f"  {_pad('分段', 10)} {_pad('样本n', 6, 'right')} {_pad('cmd超前', 10, 'right')} "
+        f"{_pad('枪口vs当下(中位/RMS/ms)', 25, 'right')} "
+        f"{_pad('枪口vs未来(中位/RMS/净余量)', 28, 'right')} {_pad('vel比', 6, 'right')}"
+    )
+    print("  " + "-" * 90)
+    for label, sub in (("ALL_MOVE", b["all_move"]), ("STEADY", b["steady"])):
         if sub is None:
-            print(f"          {label}: 有效样本不足")
+            print(f"  {_pad(label, 10)} (有效样本不足)")
             continue
-        vr_str = f" | cmd_vel/v_raw={sub['vel_ratio']:.2f}" if "vel_ratio" in sub else ""
-        line = (
-            f"          {label} (n={sub['n']:4d}): "
-            f"cmd超前={sub['cmd_lead_ms']:+5.1f}ms | "
-            f"枪口vs当下: 中位={sub['now_err_med_deg']:+5.2f}° RMS={sub['now_rms_deg']:4.2f}° ({sub['now_lead_ms']:+5.1f}ms)"
-        )
+        now_s = f"{sub['now_err_med_deg']:+5.2f}°/{sub['now_rms_deg']:4.2f}°/{sub['now_lead_ms']:+5.1f}ms"
         if "net_lead_ms" in sub:
-            line += (
-                f" | 枪口vs未来(t+t_fly): 中位={sub['hit_err_med_deg']:+5.2f}° "
-                f"RMS={sub['hit_rms_deg']:4.2f}° (净余量={sub['net_lead_ms']:+5.1f}ms)"
-            )
-        print(line + vr_str)
+            hit_s = f"{sub['hit_err_med_deg']:+5.2f}°/{sub['hit_rms_deg']:4.2f}°/{sub['net_lead_ms']:+6.1f}ms"
+        else:
+            hit_s = "-"
+        vr_s = f"{sub['vel_ratio']:.2f}" if "vel_ratio" in sub else "-"
+        cmd_s = f"{sub['cmd_lead_ms']:+.1f}ms"
+        print(
+            f"  {_pad(label, 10)} {_pad(str(sub['n']), 6, 'right')} {_pad(cmd_s, 10, 'right')} "
+            f"{_pad(now_s, 25, 'right')} {_pad(hit_s, 28, 'right')} {_pad(vr_s, 6, 'right')}"
+        )
 
     sv, ss = b.get("steady_vehicle"), b.get("steady_single")
     if sv is not None and ss is not None and "net_lead_ms" in sv and "net_lead_ms" in ss:
         print(
-            f"          模型拆解(STEADY): Vehicle11D(n={sv['n']}) 净余量={sv['net_lead_ms']:+5.1f}ms"
+            f"  模型拆解(STEADY): Vehicle11D(n={sv['n']}) 净余量={sv['net_lead_ms']:+5.1f}ms"
             f" vs SingleArmor(n={ss['n']}) 净余量={ss['net_lead_ms']:+5.1f}ms"
         )
 
@@ -1482,22 +1502,22 @@ def _report_ballistic(b):
                 "请改用单向匀速横移(>=0.8s)或匀速小陀螺复测"
             )
         elif abs(net_ms) < 8.0:
-            verdict = "补偿基本精准（|净余量| < 8 ms）"
+            verdict = f"[OK] 补偿基本精准（|净余量| = {abs(net_ms):.1f} ms < 8 ms）"
         elif net_ms < 0:
             verdict = f"枪口落后未来落点 {-net_ms:.1f} ms（建议将对应 delay_time 调大 ~{-net_ms * 1e-3:.3f} s）"
         else:
             verdict = f"枪口过超前未来落点 {net_ms:.1f} ms（建议将对应 delay_time 调小 ~{net_ms * 1e-3:.3f} s）"
-        print(f"          -> 判定(优先看 STEADY): {verdict}")
+        print(f"  -> 综合判定（优先看 STEADY）: {verdict}")
 
 
 def _report(name, r):
     if r is None:
-        print(f"[{name}] 有效运动样本不足 — 请让云台在 enable_control=true 下明显来回运动后重测")
+        print(f"  [{name}] 有效运动样本不足 — 请让云台在 enable_control=true 下明显来回运动后重测")
         return
     print(
-        f"[{name}] comm_latency ≈ {r['lag_ms']:.1f} ms | "
-        f"零滞后RMS {r['rms0_deg']:.3f}° -> 对齐后RMS {r['rms_best_deg']:.3f}° | "
-        f"延迟贡献占比 {r['lag_share'] * 100:.0f}%"
+        f"  [{name}] comm_latency ≈ {r['lag_ms']:5.1f} ms | "
+        f"零滞后 RMS {r['rms0_deg']:5.3f}° -> 对齐后 RMS {r['rms_best_deg']:5.3f}° | "
+        f"延迟贡献占比 {r['lag_share'] * 100:3.0f}%"
     )
 
 
@@ -1520,15 +1540,24 @@ def analyze(
         print("\n时间戳无递增样本，无法估计。")
         return
     dt = max(float(np.median(pos_dts)), 0.002)
-    print("\n================ comm_latency & 净滞后测量结果 ================")
+    sep = "=" * 92
+    sub_sep = "-" * 92
+    print(f"\n{sep}")
+    print("  ITL_AutoAim 云台通信延迟、净滞后与电控健康综合体检报告")
+    print(sep)
+    print("【1. 数据概览】")
     print(
-        f"样本 {n} 条 (ctrl={sum(buf.enable_control)}, target={sum(buf.target_valid)}, "
-        f"raw={sum(buf.raw_armor_valid)}, /target={len(buf.target_t)}), "
-        f"时长 {t[-1] - t[0]:.1f}s, 发布率 ≈ {1.0 / dt:.0f} Hz (dt≈{dt * 1e3:.1f}ms)"
+        f"  总样本 {n} 条 | 使能 ctrl={sum(buf.enable_control)} | 有效 target={sum(buf.target_valid)} | "
+        f"原始检测 raw={sum(buf.raw_armor_valid)} | /target={len(buf.target_t)}"
     )
+    print(f"  录包时长 {t[-1] - t[0]:.1f} s | /debug 发布率 ≈ {1.0 / dt:.0f} Hz (中位步长 dt ≈ {dt * 1e3:.1f} ms)")
+    print(sub_sep)
+    _report_health(_health_diagnostics(buf, t, dt))
+    print(sub_sep)
+    print("【3. 伺服通信与执行延迟 [COMM_LATENCY]】（指令 -> 云台实际响应滞后）")
     _report("YAW  ", _best_lag(t, buf.cmd_yaw, buf.fb_yaw, buf.enable_control, dt))
     _report("PITCH", _best_lag(t, buf.cmd_pitch, buf.fb_pitch, buf.enable_control, dt))
-    print("--------------------------------------------------------------")
+    print(sub_sep)
     _report_ballistic(
         _ballistic_net_lag(
             buf,
@@ -1538,19 +1567,24 @@ def analyze(
             distance_m=distance_m,
         )
     )
-    print("--------------------------------------------------------------")
+    print(sub_sep)
     _report_offset(
         _offset_rms(t, buf.tgt_yaw, buf.fb_yaw, buf.omega, buf.target_valid, dt, decision_speed),
         decision_speed,
+        float(np.mean(buf.fire) * 100.0),
     )
-    print(f"开火占比 fire_rate = {np.mean(buf.fire) * 100:.0f}%")
-    print("--------------------------------------------------------------")
-    _report_health(_health_diagnostics(buf, t, dt))
-    print("--------------------------------------------------------------")
-    print("说明: 1) 先用 [YAW] comm_latency (+~2ms send_latency) 设 Planner delay_time 初值;")
-    print("      2) 验收 [NET_LAG] 须用长行程单向匀速(>=0.8s)或匀速小陀螺（保证 cmd_vel/v_raw >= 0.85）;")
-    print("      3) 若 [HEALTH] 报电控/Pitch 异常，先修硬件或电控再调算法偏移与延迟。")
-    print("==============================================================")
+    print(sub_sep)
+    print("【附：核心指标速查与现场调参顺序】")
+    print("  1) 排障优先级  : 先确保【2. HEALTH】零 [WARN]（Yaw 锁死/超调、Pitch 掉驱/震荡/静差必须由电控先修），")
+    print("                   否则后续调 delay_time 或 yaw_offset 都会被下位机异常掩盖。")
+    print("  2) 初设延迟    : Planner.{low,high}_speed_delay_time 初值 ≈ [YAW] comm_latency + 2 ms（串口发送开销）；")
+    print("                   健康无前馈云台通常 35~65 ms，接入速度前馈后常降至 10~25 ms。")
+    print("  3) 精调净滞后  : 看【4. NET_LAG】STEADY 行的「净余量」与「vel比 (cmd_vel/v_raw)」：")
+    print("                   · vel比 >= 0.85 时才可信（需 >=0.8 s 单向匀速横移或匀速小陀螺）；")
+    print("                   · 净余量在 ±8 ms 内为精准；< 0 表示枪口落后（调大 delay_time），> 0 表示过超前（调小）。")
+    print("  4) 延迟贡献占比: > 50% 说明误差主要由时间滞后主导；< 35% 且对齐后 RMS 仍大，说明存在欠阻尼/过冲/卡顿。")
+    print("  5) τ_vis 视觉延迟: 正常 8~20 ms；若 > 30 ms 检查曝光时间、推理帧率与相机取流队列。")
+    print(sep)
 
 
 def main():

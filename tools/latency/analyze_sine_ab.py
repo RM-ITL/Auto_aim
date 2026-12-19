@@ -25,9 +25,19 @@ import argparse
 import csv
 import math
 import sys
+import unicodedata
 from pathlib import Path
 
 import numpy as np
+
+
+def _disp_width(text: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
+
+
+def _pad(text: str, width: int, align: str = "left") -> str:
+    pad = max(0, width - _disp_width(text))
+    return (text + " " * pad) if align == "left" else (" " * pad + text)
 
 
 def _wrap_pi(angle: float) -> float:
@@ -274,27 +284,35 @@ def compare_ab(res_a: dict, res_b: dict) -> dict:
 
 
 def _print_single(label: str, path: str, r: dict) -> None:
-    ff_tag = f"ON (peak={r['ff_vel_peak']:.2f} rad/s)" if r["ff_active"] else "OFF (0)"
-    print(f"[{label}] {path}")
+    ff_tag = f"ON (峰值 {r['ff_vel_peak']:.2f} rad/s)" if r["ff_active"] else "OFF (0)"
+    print(f"  [{label}] {path}")
+    print(f"    测试轴与采样 : 轴={r['axis']} | 有效样本 n={r['n']} ({r['duration_s']:.1f}s, 已跳过前 {r['skip_sec']:.1f}s 软启动)")
+    print(f"    激励与前馈   : 基频 f={r['freq_hz']:.3f} Hz | 速度前馈 ff_vel={ff_tag}")
     print(
-        f"  轴={r['axis']} | 样本 n={r['n']} ({r['duration_s']:.1f}s, 跳过前 {r['skip_sec']:.1f}s) | "
-        f"f={r['freq_hz']:.3f} Hz | ff_vel={ff_tag}"
-    )
-    print(
-        f"  幅值: cmd={r['amp_cmd_deg']:.2f}°, fb={r['amp_fb_deg']:.2f}° -> "
+        f"    幅值与拟合   : cmd={r['amp_cmd_deg']:.2f}° -> fb={r['amp_fb_deg']:.2f}° | "
         f"增益={r['gain']:.3f}x ({r['gain_db']:+.2f} dB) | R²(fb)={r['fb_r2']:.4f}"
     )
     print(
-        f"  滞后: {r['lag_ms']:+.1f} ms ({r['phase_lag_deg']:+.2f}°) | "
-        f"跟踪 RMS={r['rms_deg']:.2f}° (去直流 {r['ac_rms_deg']:.2f}°, 最大 {r['max_err_deg']:.2f}°, 静差 {r['dc_bias_deg']:+.2f}°)"
+        f"    相位与误差   : 滞后={r['lag_ms']:+6.1f} ms ({r['phase_lag_deg']:+6.2f}°) | "
+        f"跟踪 RMS={r['rms_deg']:.2f}° (去直流 {r['ac_rms_deg']:.2f}°, 峰值 {r['max_err_deg']:.2f}°, 静差 {r['dc_bias_deg']:+.2f}°)"
     )
     if r["vel_corr"] is not None:
-        print(f"  速度相关性: corr(cmd_vel, fb_vel) = {r['vel_corr']:+.3f}")
+        print(f"    速度一致性   : corr(cmd_vel, fb_vel) = {r['vel_corr']:+.3f}")
     if r["flags"]:
         for fl in r["flags"]:
-            print(f"  [WARN] {fl}")
+            print(f"    [WARN] {fl}")
     else:
-        print("  [OK] 单组波形、增益与相位健康")
+        print("    [OK] 单组波形、幅值增益与相位均在健康区间内")
+
+
+def _print_sine_legend() -> None:
+    print("【附：指标含义与健康判据】")
+    print("  · 相位滞后 (ms)      : >0 反馈滞后于指令，<0 反馈超前；开启速度前馈后应明显下降，且不宜 < -15 ms（过超前）。")
+    print("  · 幅值增益 (ratio/dB): 理想 0.90~1.10x（±0.8 dB）；>1.25x 说明欠阻尼放大/过冲，<0.70x 说明跟不上/限幅/掉驱。")
+    print("  · 拟合度 R²(fb)      : 反馈波形接近纯正弦的程度；健康 >=0.95，<0.85 说明存在严重非线性/死区/卡顿。")
+    print("  · 跟踪 RMS / 静差    : 总跟踪均方根误差与稳态直流偏置；静差 |bias|>0.8° 优先查 Pitch 重力前馈/积分项。")
+    print("  · corr(cmd_vel,fb_vel): 速度前馈开启时指令角速度与反馈角速度相关性；正常 >+0.80，负值说明符号反接。")
+    print("  · A/B 验收门槛       : [VERDICT: PASS] 要求滞后绝对值下降 >3 ms 且 RMS 降低 >10%，同时无增益放大/反相告警。")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -303,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("csv_b", nargs="?", default=None, help="可选 B 组 CSV（通常为 --ff-vel 1 前馈开启）")
     parser.add_argument("--axis", choices=["auto", "yaw", "pitch"], default="auto", help="待分析轴（默认自动识别）")
     parser.add_argument("--skip-sec", type=float, default=1.0, help="跳过开头软启动秒数（默认 1.0 s）")
+    parser.add_argument("--no-legend", action="store_true", help="隐藏末尾指标说明")
     args = parser.parse_args(argv)
 
     try:
@@ -316,21 +335,56 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 
-    print("==============================================================")
+    sep = "=" * 92
+    sub_sep = "-" * 92
+    print(f"\n{sep}")
+    print("  ITL_AutoAim 云台正弦扫频与速度前馈 A/B 分析报告")
+    print(sep)
     if res_b is None:
+        print("【1. 单组正弦响应体检】")
         _print_single("SINE", args.csv_a, res_a)
-        print("==============================================================")
+        if not args.no_legend:
+            print(sub_sep)
+            _print_sine_legend()
+        print(sep)
         return 0 if not res_a["flags"] else 2
 
+    print("【1. 分组正弦响应详情】")
     _print_single("A (BASE)", args.csv_a, res_a)
-    print("--------------------------------------------------------------")
+    print("")
     _print_single("B (FF)  ", args.csv_b, res_b)
-    print("--------------------------------------------------------------")
+    print(sub_sep)
     cmp_res = compare_ab(res_a, res_b)
+    print("【2. A -> B 关键指标对比】")
+    print(
+        f"  {_pad('指标', 18)} {_pad('A 组 (基线)', 16, 'right')} "
+        f"{_pad('B 组 (候选)', 16, 'right')} {_pad('变化 (B - A)', 24, 'right')}"
+    )
+    print("  " + "-" * 77)
+    d_gain = res_b["gain"] - res_a["gain"]
+    d_bias = res_b["dc_bias_deg"] - res_a["dc_bias_deg"]
+    d_r2 = res_b["fb_r2"] - res_a["fb_r2"]
+    if abs(d_r2) < 5e-5:
+        d_r2 = 0.0
+    rms_pct = (cmp_res["rms_ratio"] - 1.0) * 100.0
+    rows = [
+        ("相位滞后", f"{res_a['lag_ms']:+.1f} ms", f"{res_b['lag_ms']:+.1f} ms", f"{cmp_res['d_lag_ms']:+.1f} ms"),
+        ("幅值增益", f"{res_a['gain']:.3f} x", f"{res_b['gain']:.3f} x", f"{d_gain:+.3f} x"),
+        ("跟踪 RMS 误差", f"{res_a['rms_deg']:.2f} °", f"{res_b['rms_deg']:.2f} °", f"{cmp_res['d_rms_deg']:+.2f} ° ({rms_pct:+.1f}%)"),
+        ("直流静差", f"{res_a['dc_bias_deg']:+.2f} °", f"{res_b['dc_bias_deg']:+.2f} °", f"{d_bias:+.2f} °"),
+        ("波形拟合度 R²", f"{res_a['fb_r2']:.4f}", f"{res_b['fb_r2']:.4f}", f"{d_r2:+.4f}"),
+    ]
+    for name, va, vb, vd in rows:
+        print(f"  {_pad(name, 18)} {_pad(va, 16, 'right')} {_pad(vb, 16, 'right')} {_pad(vd, 24, 'right')}")
+    print(sub_sep)
+    print("【3. 综合结论】")
     for w in cmp_res["warnings"]:
         print(f"  [WARN] {w}")
-    print(f"[VERDICT: {cmp_res['verdict']}] {cmp_res['summary']}")
-    print("==============================================================")
+    print(f"  [VERDICT: {cmp_res['verdict']}] {cmp_res['summary']}")
+    if not args.no_legend:
+        print(sub_sep)
+        _print_sine_legend()
+    print(sep)
     return 0 if cmp_res["verdict"] != "FAIL" else 2
 
 
