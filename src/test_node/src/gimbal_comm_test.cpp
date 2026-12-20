@@ -385,7 +385,8 @@ void print_usage()
     "      [--duration 30] [--log-period 1] [--protocol v1|v2] [--tx-rate 100]\n"
     "  Feedforward sine A/B mode (legacy 42B RX / 28B TX, default baud 921600):\n"
     "    ros2 run test_pipeline gimbal_comm_test --mode sine [--port /dev/gimbal] [--baud 921600]\n"
-    "      [--axis yaw|pitch] [--amp-deg 10] [--freq-hz 0.5] [--center-yaw-deg 0] [--center-pitch-deg 0]\n"
+    "      [--axis yaw|pitch] [--amp-deg 10] [--freq-hz 0.5]\n"
+    "      [--center-yaw-deg <deg>] [--center-pitch-deg <deg>] (omit to zero-jump anchor current angle; explicit offset <=15deg yaw / <=10deg pitch)\n"
     "      [--ff-vel 1|0] [--tx-rate 100] [--duration 15] [--csv /tmp/ff_ab.csv]");
 }
 
@@ -411,19 +412,23 @@ bool read_exact(serial::Serial & port, uint8_t * buffer, size_t size)
 template<typename FrameT>
 bool read_frame(serial::Serial & port, FrameT & frame, FeedbackStats & stats)
 {
+  constexpr size_t kMaxHeaderScanBytes = 256;
   bool have_prev = false;
   bool skipped_bytes = false;
   uint8_t prev = 0;
   uint8_t byte = 0;
+  size_t scanned = 0;
+  FrameT tmp{};
 
-  while (true) {
+  while (!g_stop_requested.load() && scanned < kMaxHeaderScanBytes) {
     if (!read_exact(port, &byte, 1)) {
       return false;
     }
+    ++scanned;
 
     if (have_prev && prev == 'G' && byte == 'V') {
-      frame.head[0] = 'G';
-      frame.head[1] = 'V';
+      tmp.head[0] = 'G';
+      tmp.head[1] = 'V';
       if (skipped_bytes) {
         stats.parse_error_total++;
         stats.parse_error_window++;
@@ -441,18 +446,27 @@ bool read_frame(serial::Serial & port, FrameT & frame, FeedbackStats & stats)
     have_prev = true;
   }
 
-  auto * body = reinterpret_cast<uint8_t *>(&frame) + sizeof(frame.head);
-  const size_t body_size = sizeof(frame) - sizeof(frame.head);
+  if (tmp.head[0] != 'G' || tmp.head[1] != 'V') {
+    if (skipped_bytes) {
+      stats.parse_error_total++;
+      stats.parse_error_window++;
+    }
+    return false;
+  }
+
+  auto * body = reinterpret_cast<uint8_t *>(&tmp) + sizeof(tmp.head);
+  const size_t body_size = sizeof(tmp) - sizeof(tmp.head);
   if (!read_exact(port, body, body_size)) {
     return false;
   }
 
-  if (frame.tail != 'G') {
+  if (tmp.tail != 'G') {
     stats.parse_error_total++;
     stats.parse_error_window++;
     return false;
   }
 
+  frame = tmp;
   return true;
 }
 
@@ -958,98 +972,128 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
   uint64_t tx_fail = 0;
   uint64_t rx_ok = 0;
 
-  // 若未显式指定 center，则先等待连续 2 帧一致且在物理合法区间内的云台反馈作为零跳变中心锚点
-  double c_yaw = options.center_yaw_deg.has_value() ? (*options.center_yaw_deg * kDeg2Rad) : 0.0;
-  double c_pitch = options.center_pitch_deg.has_value() ? (*options.center_pitch_deg * kDeg2Rad) : 0.0;
-  const bool need_anchor =
-    !options.center_yaw_deg.has_value() || !options.center_pitch_deg.has_value();
-  if (need_anchor) {
+  // 启动前无条件等待连续 2 帧一致且在物理合法区间内的 42B 反馈：
+  // 1) 验证 RX 链路畅通（断线/波特率错配时 fail-closed 拒启，绝不盲发 mode=1）；
+  // 2) 捕获当前物理角 (fb_yaw, fb_pitch) 用于零跳变默认锚定及显式 center 安全偏差门控。
+  try {
+    port.flushInput();
+  } catch (const std::exception &) {
+  }
+  const auto wait_t0 = std::chrono::steady_clock::now();
+  bool have_first = false;
+  double prev_yaw = 0.0;
+  double prev_pitch = 0.0;
+  while (!g_stop_requested.load() && !have_fb) {
+    if (std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_t0).count() >
+        kAnchorTimeoutSec) {
+      utils::logger()->error(
+        "[GimbalCommTest][SINE] Timed out waiting {:.1f}s for consistent legacy 42B feedback to verify RX & anchor center angle.",
+        kAnchorTimeoutSec);
+      return false;
+    }
+    size_t avail = 0;
     try {
-      port.flushInput();
-    } catch (const std::exception &) {
+      avail = port.available();
+    } catch (const std::exception & e) {
+      utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
+      return false;
     }
-    const auto wait_t0 = std::chrono::steady_clock::now();
-    bool have_first = false;
-    double prev_yaw = 0.0;
-    double prev_pitch = 0.0;
-    while (!g_stop_requested.load() && !have_fb) {
-      if (std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_t0).count() >
-          kAnchorTimeoutSec) {
-        utils::logger()->error(
-          "[GimbalCommTest][SINE] Timed out waiting {:.1f}s for consistent legacy 42B feedback to anchor center angle.",
-          kAnchorTimeoutSec);
-        return false;
-      }
-      size_t avail = 0;
-      try {
-        avail = port.available();
-      } catch (const std::exception & e) {
-        utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
-        return false;
-      }
-      if (avail >= sizeof(LegacyGimbalFeedback)) {
-        if (read_frame(port, rx_frame, fb_stats) && valid_legacy_feedback_angles(rx_frame)) {
-          if (have_first &&
-              std::abs(std::remainder(rx_frame.yaw - prev_yaw, 2.0 * M_PI)) < 0.15 &&
-              std::abs(rx_frame.pitch - prev_pitch) < 0.15) {
-            have_fb = true;
-            ++rx_ok;
-            if (!options.center_yaw_deg.has_value()) c_yaw = rx_frame.yaw;
-            if (!options.center_pitch_deg.has_value()) c_pitch = rx_frame.pitch;
-          } else {
-            have_first = true;
-            prev_yaw = rx_frame.yaw;
-            prev_pitch = rx_frame.pitch;
-          }
+    if (avail >= sizeof(LegacyGimbalFeedback)) {
+      LegacyGimbalFeedback tmp{};
+      if (read_frame(port, tmp, fb_stats) && valid_legacy_feedback_angles(tmp)) {
+        if (have_first &&
+            std::abs(std::remainder(tmp.yaw - prev_yaw, 2.0 * M_PI)) < 0.15 &&
+            std::abs(tmp.pitch - prev_pitch) < 0.15) {
+          rx_frame = tmp;
+          have_fb = true;
+          ++rx_ok;
+        } else {
+          have_first = true;
+          prev_yaw = tmp.yaw;
+          prev_pitch = tmp.pitch;
         }
-      } else {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
+    } else {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (g_stop_requested.load()) {
-      return false;
-    }
-    if (std::abs(c_pitch / kDeg2Rad) > 35.0) {
-      utils::logger()->error(
-        "[GimbalCommTest][SINE] Anchored pitch {:.2f} deg exceeds 35 deg safety limit; aborting.",
-        c_pitch / kDeg2Rad);
-      return false;
-    }
-    if (options.sine_axis == SineAxis::Pitch &&
-        std::abs(c_pitch / kDeg2Rad) + options.amp_deg > 35.0) {
-      utils::logger()->error(
-        "[GimbalCommTest][SINE] Anchored pitch {:.2f} deg + amp {:.2f} deg exceeds 35 deg limit; aborting.",
-        c_pitch / kDeg2Rad, options.amp_deg);
-      return false;
-    }
-    utils::logger()->info(
-      "[GimbalCommTest][SINE] Anchored center=(yaw={:.2f}deg, pitch={:.2f}deg)",
-      c_yaw / kDeg2Rad, c_pitch / kDeg2Rad);
+  }
+  if (g_stop_requested.load()) {
+    return false;
   }
 
-  double last_cmd_yaw = c_yaw;
-  double last_cmd_pitch = c_pitch;
+  const double fb_yaw0 = static_cast<double>(rx_frame.yaw);
+  const double fb_pitch0 = static_cast<double>(rx_frame.pitch);
+  const double c_yaw =
+    options.center_yaw_deg.has_value() ? (*options.center_yaw_deg * kDeg2Rad) : fb_yaw0;
+  const double c_pitch =
+    options.center_pitch_deg.has_value() ? (*options.center_pitch_deg * kDeg2Rad) : fb_pitch0;
+
+  constexpr double kMaxExplicitCenterYawJumpDeg = 15.0;
+  constexpr double kMaxExplicitCenterPitchJumpDeg = 10.0;
+  const double center_yaw_delta = std::remainder(c_yaw - fb_yaw0, 2.0 * M_PI);
+  const double center_pitch_delta = c_pitch - fb_pitch0;
+  if (options.center_yaw_deg.has_value() &&
+      std::abs(center_yaw_delta / kDeg2Rad) > kMaxExplicitCenterYawJumpDeg) {
+    utils::logger()->error(
+      "[GimbalCommTest][SINE] Explicit --center-yaw-deg {:.2f} differs from current gimbal yaw {:.2f} by {:.2f} deg (>{:.1f} deg safety limit); aborting.",
+      *options.center_yaw_deg, fb_yaw0 / kDeg2Rad, std::abs(center_yaw_delta / kDeg2Rad),
+      kMaxExplicitCenterYawJumpDeg);
+    return false;
+  }
+  if (options.center_pitch_deg.has_value() &&
+      std::abs(center_pitch_delta / kDeg2Rad) > kMaxExplicitCenterPitchJumpDeg) {
+    utils::logger()->error(
+      "[GimbalCommTest][SINE] Explicit --center-pitch-deg {:.2f} differs from current gimbal pitch {:.2f} by {:.2f} deg (>{:.1f} deg safety limit); aborting.",
+      *options.center_pitch_deg, fb_pitch0 / kDeg2Rad, std::abs(center_pitch_delta / kDeg2Rad),
+      kMaxExplicitCenterPitchJumpDeg);
+    return false;
+  }
+  if (std::abs(c_pitch / kDeg2Rad) > 35.0) {
+    utils::logger()->error(
+      "[GimbalCommTest][SINE] Center pitch {:.2f} deg exceeds 35 deg safety limit; aborting.",
+      c_pitch / kDeg2Rad);
+    return false;
+  }
+  if (options.sine_axis == SineAxis::Pitch &&
+      std::abs(c_pitch / kDeg2Rad) + options.amp_deg > 35.0) {
+    utils::logger()->error(
+      "[GimbalCommTest][SINE] Center pitch {:.2f} deg + amp {:.2f} deg exceeds 35 deg limit; aborting.",
+      c_pitch / kDeg2Rad, options.amp_deg);
+    return false;
+  }
+  utils::logger()->info(
+    "[GimbalCommTest][SINE] Anchored fb=(yaw={:.2f}deg, pitch={:.2f}deg) -> center=(yaw={:.2f}deg, pitch={:.2f}deg)",
+    fb_yaw0 / kDeg2Rad, fb_pitch0 / kDeg2Rad, c_yaw / kDeg2Rad, c_pitch / kDeg2Rad);
+
+  double last_cmd_yaw = fb_yaw0;
+  double last_cmd_pitch = fb_pitch0;
   bool stop_burst_sent = false;
   bool stop_burst_ok = true;
 
-  // RAII 停控守卫：无论正常结束、SIGINT/SIGTERM 还是串口异常，只要发过 mode=1 必补发 mode=0 停控尾包
+  // RAII 停控守卫：无论正常结束、SIGINT/SIGTERM 还是串口异常，只要尝试发过 mode=1 必补发 mode=0 停控尾包
   struct SafeStopGuard
   {
     serial::Serial & port;
     const uint64_t & tx_ok_ref;
+    const uint64_t & tx_fail_ref;
+    const bool & have_fb_ref;
+    const LegacyGimbalFeedback & rx_ref;
     const double & yaw_ref;
     const double & pitch_ref;
     bool & sent_ref;
     bool & ok_ref;
     ~SafeStopGuard()
     {
-      if (!sent_ref && tx_ok_ref > 0 && port.isOpen()) {
-        ok_ref = send_legacy_stop_burst(
-          port, static_cast<float>(yaw_ref), static_cast<float>(pitch_ref));
+      if (!sent_ref && (tx_ok_ref > 0 || tx_fail_ref > 0) && port.isOpen()) {
+        const float hold_y = have_fb_ref ? rx_ref.yaw : static_cast<float>(yaw_ref);
+        const float hold_p = have_fb_ref ? rx_ref.pitch : static_cast<float>(pitch_ref);
+        ok_ref = send_legacy_stop_burst(port, hold_y, hold_p);
         sent_ref = true;
       }
     }
-  } stop_guard{port, tx_ok, last_cmd_yaw, last_cmd_pitch, stop_burst_sent, stop_burst_ok};
+  } stop_guard{
+    port, tx_ok, tx_fail, have_fb, rx_frame, last_cmd_yaw, last_cmd_pitch,
+    stop_burst_sent, stop_burst_ok};
 
   const auto start_time = std::chrono::steady_clock::now();
   auto next_tx = start_time;
@@ -1058,6 +1102,33 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
     std::chrono::duration<double>(1.0 / options.tx_rate_hz));
 
   while (!g_stop_requested.load()) {
+    // 先排空最新 RX 反馈再发包与写 CSV，消除先写 CSV 后收包引入的 ~1 TX 周期（10 ms）采样相位偏置
+    int drained = 0;
+    const auto drain_t0 = std::chrono::steady_clock::now();
+    while (!g_stop_requested.load() && drained < 16) {
+      if (std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - drain_t0).count() > 5.0) {
+        break;
+      }
+      size_t avail = 0;
+      try {
+        avail = port.available();
+      } catch (const std::exception & e) {
+        utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
+        return false;
+      }
+      if (avail < sizeof(LegacyGimbalFeedback)) {
+        break;
+      }
+      LegacyGimbalFeedback tmp{};
+      if (read_frame(port, tmp, fb_stats) && valid_legacy_feedback_angles(tmp)) {
+        rx_frame = tmp;
+        have_fb = true;
+        ++rx_ok;
+      }
+      ++drained;
+    }
+
     const auto now = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(now - start_time).count();
     if (t >= options.duration_sec) {
@@ -1065,7 +1136,7 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
     }
 
     if (now >= next_tx) {
-      // 0.5 s 余弦平方软启动包络 e(t) = 0.5*(1 - cos(pi*u))，严格求导保证速度连续零跳变
+      // 0.5 s 余弦平方软启动包络 e(t) = 0.5*(1 - cos(pi*u))，同时平滑小偏差 center 过渡与正弦振幅，严格求导保证速度连续零跳变
       double env = 1.0;
       double env_dot = 0.0;
       if (t < kRampSec) {
@@ -1076,22 +1147,32 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
       const double s = std::sin(omega * t);
       const double c = std::cos(omega * t);
       const double pos_off = amp_rad * env * s;
-      const double raw_vel_off = amp_rad * (env_dot * s + env * omega * c);
-      const double vel_off = std::isfinite(raw_vel_off)
-        ? std::clamp(raw_vel_off, -kMaxPeakVelRadS, kMaxPeakVelRadS)
+      const double cur_center_yaw = std::remainder(fb_yaw0 + env * center_yaw_delta, 2.0 * M_PI);
+      const double cur_center_pitch = fb_pitch0 + env * center_pitch_delta;
+      const double raw_yaw_vel =
+        (options.sine_axis == SineAxis::Yaw ? amp_rad * (env_dot * s + env * omega * c) : 0.0) +
+        env_dot * center_yaw_delta;
+      const double raw_pitch_vel =
+        (options.sine_axis == SineAxis::Pitch ? amp_rad * (env_dot * s + env * omega * c) : 0.0) +
+        env_dot * center_pitch_delta;
+      const double yaw_vel_safe = std::isfinite(raw_yaw_vel)
+        ? std::clamp(raw_yaw_vel, -kMaxPeakVelRadS, kMaxPeakVelRadS)
+        : 0.0;
+      const double pitch_vel_safe = std::isfinite(raw_pitch_vel)
+        ? std::clamp(raw_pitch_vel, -kMaxPeakVelRadS, kMaxPeakVelRadS)
         : 0.0;
 
       LegacyGimbalCommand cmd{};
       cmd.mode = 1;  // TRACK_ANGLE, no fire
-      cmd.yaw = static_cast<float>(
-        std::remainder(c_yaw + (options.sine_axis == SineAxis::Yaw ? pos_off : 0.0), 2.0 * M_PI));
+      cmd.yaw = static_cast<float>(std::remainder(
+        cur_center_yaw + (options.sine_axis == SineAxis::Yaw ? pos_off : 0.0), 2.0 * M_PI));
       cmd.pitch = static_cast<float>(std::clamp(
-        c_pitch + (options.sine_axis == SineAxis::Pitch ? pos_off : 0.0),
+        cur_center_pitch + (options.sine_axis == SineAxis::Pitch ? pos_off : 0.0),
         -35.0 * kDeg2Rad, 35.0 * kDeg2Rad));
       cmd.yaw_vel = static_cast<float>(
-        (options.ff_vel && options.sine_axis == SineAxis::Yaw) ? vel_off : 0.0);
+        (options.ff_vel && options.sine_axis == SineAxis::Yaw) ? yaw_vel_safe : 0.0);
       cmd.pitch_vel = static_cast<float>(
-        (options.ff_vel && options.sine_axis == SineAxis::Pitch) ? vel_off : 0.0);
+        (options.ff_vel && options.sine_axis == SineAxis::Pitch) ? pitch_vel_safe : 0.0);
       cmd.yaw_acc = 0.0f;    // BL-16 明确不送加速度前馈
       cmd.pitch_acc = 0.0f;
 
@@ -1123,29 +1204,6 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
       }
     }
 
-    int drained = 0;
-    const auto drain_t0 = std::chrono::steady_clock::now();
-    while (!g_stop_requested.load() && drained < 16) {
-      if (std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - drain_t0).count() > 5.0) {
-        break;
-      }
-      size_t avail = 0;
-      try {
-        avail = port.available();
-      } catch (const std::exception & e) {
-        utils::logger()->error("[GimbalCommTest][SINE] Serial available() failed: {}", e.what());
-        return false;
-      }
-      if (avail < sizeof(LegacyGimbalFeedback)) {
-        break;
-      }
-      if (read_frame(port, rx_frame, fb_stats) && valid_legacy_feedback_angles(rx_frame)) {
-        have_fb = true;
-        ++rx_ok;
-      }
-      ++drained;
-    }
     if (drained == 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
@@ -1163,9 +1221,10 @@ bool run_sine_ab_loop(serial::Serial & port, const Options & options)
     }
   }
 
-  // 正常/信号结束立即发送 mode=0 保持当前角 + 零速停控尾包，避免重复触发 RAII 守卫
-  stop_burst_ok = send_legacy_stop_burst(
-    port, static_cast<float>(last_cmd_yaw), static_cast<float>(last_cmd_pitch));
+  // 正常/信号结束立即发送 mode=0 保持当前反馈角 + 零速停控尾包，避免重复触发 RAII 守卫
+  const float final_hold_yaw = have_fb ? rx_frame.yaw : static_cast<float>(last_cmd_yaw);
+  const float final_hold_pitch = have_fb ? rx_frame.pitch : static_cast<float>(last_cmd_pitch);
+  stop_burst_ok = send_legacy_stop_burst(port, final_hold_yaw, final_hold_pitch);
   stop_burst_sent = true;
   if (csv.is_open()) {
     csv.flush();

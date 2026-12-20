@@ -1,6 +1,7 @@
 #ifndef UTILS__DRAW_TOOLS_HPP
 #define UTILS__DRAW_TOOLS_HPP
 
+#include <cmath>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <vector>
@@ -41,10 +42,15 @@ inline void draw_quadrangle(cv::Mat& img, const std::vector<cv::Point2f>& points
                            const cv::Scalar& color = colors::GREEN, int thickness = 2)
 {
     if (points.size() != 4) return;
-    
-    // 将浮点坐标转换为整数坐标
+    constexpr float kMaxCoord = 16384.0f;
+    // 将浮点坐标转换为整数坐标（过滤 NaN/Inf/极端超界坐标，避免 UB 与绘图卡死）
     std::vector<cv::Point> int_points;
+    int_points.reserve(4);
     for (const auto& p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) ||
+            std::abs(p.x) > kMaxCoord || std::abs(p.y) > kMaxCoord) {
+            return;
+        }
         int_points.push_back(cv::Point(static_cast<int>(p.x), static_cast<int>(p.y)));
     }
     
@@ -60,6 +66,13 @@ inline void draw_quadrangle_with_corners(cv::Mat& img, const std::vector<cv::Poi
                                         int line_thickness = 2, int corner_radius = 4)
 {
     if (points.size() != 4) return;
+    constexpr float kMaxCoord = 16384.0f;
+    for (const auto& p : points) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) ||
+            std::abs(p.x) > kMaxCoord || std::abs(p.y) > kMaxCoord) {
+            return;
+        }
+    }
     
     // 绘制四边形轮廓
     draw_quadrangle(img, points, color, line_thickness);
@@ -77,6 +90,11 @@ inline void draw_detection_label(cv::Mat& img, const std::string& text,
                                 const cv::Scalar& color = colors::GREEN,
                                 double font_scale = 0.7, int thickness = 2)
 {
+    constexpr float kMaxCoord = 16384.0f;
+    if (!std::isfinite(position.x) || !std::isfinite(position.y) ||
+        std::abs(position.x) > kMaxCoord || std::abs(position.y) > kMaxCoord) {
+        return;
+    }
     // 使用更清晰的字体
     int font_face = cv::FONT_HERSHEY_DUPLEX;
     

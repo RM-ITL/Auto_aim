@@ -2,11 +2,16 @@
 """analyze_sine_ab.py 单元测试（合成标准 A/B 与反相故障场景）。"""
 
 import csv
+import io
 import math
+import os
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from analyze_sine_ab import analyze_sine_run, compare_ab, load_sine_csv, main
 
 
@@ -82,7 +87,39 @@ class TestAnalyzeSineAB(unittest.TestCase):
             rb = analyze_sine_run(load_sine_csv(p_b), axis="pitch")
             self.assertEqual(rb["axis"], "pitch")
             self.assertTrue(any("方向相反" in fl for fl in rb["flags"]))
-            self.assertEqual(main([str(p_a), str(p_b)]), 2)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([str(p_a), str(p_b)])
+            self.assertEqual(rc, 2)
+            # 图例绝不可泄漏字面 [VERDICT: PASS] 造成 FAIL 下的 grep 假阳性
+            self.assertNotIn("[VERDICT: PASS]", buf.getvalue())
+            self.assertIn("[VERDICT: FAIL]", buf.getvalue())
+
+    def test_over_lead_and_gain_amplification_and_mismatch_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            p_a = Path(td) / "a.csv"
+            p_lead = Path(td) / "b_overlead.csv"
+            p_gain = Path(td) / "b_overgain.csv"
+            p_freq = Path(td) / "b_freq.csv"
+            _write_synth_sine_csv(p_a, axis="yaw", freq_hz=0.5, amp_deg=10.0, lag_ms=48.0, gain=0.98, ff_vel=False)
+            _write_synth_sine_csv(p_lead, axis="yaw", freq_hz=0.5, amp_deg=10.0, lag_ms=-25.0, gain=1.02, ff_vel=True)
+            _write_synth_sine_csv(p_gain, axis="yaw", freq_hz=0.5, amp_deg=10.0, lag_ms=10.0, gain=1.28, ff_vel=True)
+            _write_synth_sine_csv(p_freq, axis="yaw", freq_hz=0.8, amp_deg=10.0, lag_ms=10.0, gain=1.00, ff_vel=True)
+
+            ra = analyze_sine_run(load_sine_csv(p_a))
+            self.assertEqual(compare_ab(ra, analyze_sine_run(load_sine_csv(p_lead)))["verdict"], "FAIL")
+            self.assertEqual(compare_ab(ra, analyze_sine_run(load_sine_csv(p_gain)))["verdict"], "FAIL")
+            self.assertEqual(compare_ab(ra, analyze_sine_run(load_sine_csv(p_freq)))["verdict"], "FAIL")
+
+    def test_non_monotonic_timestamps_rejected_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "concat.csv"
+            _write_synth_sine_csv(p, axis="yaw", freq_hz=0.5, amp_deg=10.0, duration=3.0)
+            lines = p.read_text(encoding="utf-8").splitlines()
+            # 拼接第二段从 t=0 开始的数据
+            p.write_text("\n".join(lines + lines[1:]) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                analyze_sine_run(load_sine_csv(p))
 
 
 if __name__ == "__main__":

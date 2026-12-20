@@ -20,7 +20,7 @@ find_package(utils REQUIRED)
 # ====================================================================================
 # app_config 库
 # ====================================================================================
-add_library(${PROJECT_NAME} STATIC
+add_library(${PROJECT_NAME} SHARED
   src/app_config.cpp
   src/validator.cpp
 )

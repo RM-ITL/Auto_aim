@@ -89,10 +89,15 @@ def _fit_sine_at_omega(t: np.ndarray, y: np.ndarray, omega: float):
 
 def _estimate_cmd_omega(t: np.ndarray, cmd: np.ndarray) -> float:
     """从精确正弦指令 cmd(t) 估计基频角速度 omega (rad/s)。"""
-    dt = float(np.median(np.diff(t)))
+    diffs = np.diff(t)
+    if len(diffs) < 2 or not np.all(diffs > 0.0):
+        raise ValueError("时间戳非严格递增（请检查是否误拼接了多段 CSV）")
+    dt = float(np.median(diffs))
     if dt <= 0.0:
         raise ValueError("时间戳非严格递增")
     t0 = t - t[0]
+    if float(t0[-1] - t0[0]) <= 0.0:
+        raise ValueError("时间跨度无效")
     y0 = cmd - np.mean(cmd)
     # 均匀重采样做 FFT 粗定位（兼容轻度串口采样抖动）
     n_u = max(64, int(round((t0[-1] - t0[0]) / dt)) + 1)
@@ -139,6 +144,8 @@ def analyze_sine_run(
     t_all = data["t"]
     if len(t_all) < 20:
         raise ValueError(f"有效样本过少 (n={len(t_all)} < 20)")
+    if not np.all(np.diff(t_all) > 0.0):
+        raise ValueError("时间戳非严格递增（请检查是否误拼接了多段 CSV）")
 
     t_span = float(t_all[-1] - t_all[0])
     eff_skip = skip_sec if t_span > skip_sec + 0.8 else min(0.6, 0.2 * t_span)
@@ -252,14 +259,31 @@ def compare_ab(res_a: dict, res_b: dict) -> dict:
     elif not res_a["ff_active"] and not res_b["ff_active"]:
         warnings.append("注意：A 与 B 的 cmd_vel 均接近 0（两份都未开启 --ff-vel 1）")
 
-    # 判定逻辑：B 不能有严重异常且滞后或 RMS 必须明显改善
+    # 判定逻辑：轴/频不一致或 B 出现反相/过超前/增益放大/衰减/非线性/劣化一律 FAIL，严禁放行 PASS
+    mismatch = (res_a["axis"] != res_b["axis"]) or (abs(res_a["freq_hz"] - res_b["freq_hz"]) > 0.08)
     severe_b = any(
-        ("方向相反" in f or "负相关" in f or "衰减严重" in f or "非线性" in f)
+        (
+            "方向相反" in f
+            or "负相关" in f
+            or "衰减严重" in f
+            or "非线性" in f
+            or "相位明显超前" in f
+            or "幅值增益偏高" in f
+        )
         for f in res_b["flags"]
     )
-    if severe_b or res_b["rms_deg"] > res_a["rms_deg"] * 1.10 or res_b["gain"] > 1.30:
+    if (
+        mismatch
+        or severe_b
+        or res_b["lag_ms"] < -15.0
+        or res_b["gain"] > 1.25
+        or res_b["rms_deg"] > res_a["rms_deg"] * 1.10
+    ):
         verdict = "FAIL"
-        summary = "B 组相对 A 组劣化或出现异常放大/反相，请勿上线前馈（优先核查电控速度前馈符号与 k_ff）"
+        if mismatch:
+            summary = "A/B 测试轴或激励频率不一致，无法做有效对比（请用同轴同频重采）"
+        else:
+            summary = "B 组相对 A 组劣化或出现过超前/增益放大/反相/失真，请勿上线前馈（优先核查电控速度前馈符号与 k_ff）"
     elif (abs(res_b["lag_ms"]) < abs(res_a["lag_ms"]) - 3.0) and (res_b["rms_deg"] < res_a["rms_deg"] * 0.90):
         verdict = "PASS"
         summary = (
@@ -312,7 +336,7 @@ def _print_sine_legend() -> None:
     print("  · 拟合度 R²(fb)      : 反馈波形接近纯正弦的程度；健康 >=0.95，<0.85 说明存在严重非线性/死区/卡顿。")
     print("  · 跟踪 RMS / 静差    : 总跟踪均方根误差与稳态直流偏置；静差 |bias|>0.8° 优先查 Pitch 重力前馈/积分项。")
     print("  · corr(cmd_vel,fb_vel): 速度前馈开启时指令角速度与反馈角速度相关性；正常 >+0.80，负值说明符号反接。")
-    print("  · A/B 验收门槛       : [VERDICT: PASS] 要求滞后绝对值下降 >3 ms 且 RMS 降低 >10%，同时无增益放大/反相告警。")
+    print("  · A/B 验收门槛       : PASS 要求同轴同频、滞后绝对值下降 >3 ms 且 RMS 降低 >10%，且无过超前(<-15ms)/增益放大(>1.25x)/反相告警。")
 
 
 def main(argv: list[str] | None = None) -> int:

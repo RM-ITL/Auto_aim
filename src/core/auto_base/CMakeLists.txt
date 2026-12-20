@@ -93,7 +93,7 @@ target_link_libraries(auto_base_tracker
   PUBLIC
     auto_base_detect
     auto_base_target
-    deveice::lower_dart
+    deveice::deveice
     Eigen3::Eigen
     app_config::app_config
 )
@@ -117,7 +117,7 @@ target_include_directories(auto_base_aimer
 target_link_libraries(auto_base_aimer
   PUBLIC
     auto_base_target
-    deveice::lower_dart
+    deveice::deveice
     yaml-cpp
     Eigen3::Eigen
     app_config::app_config
@@ -155,21 +155,39 @@ set(AUTO_BASE_MODULE_LIBS
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_link_libraries(auto_base
-    PUBLIC
+    PRIVATE
       -Wl,--whole-archive
       ${AUTO_BASE_MODULE_LIBS}
       -Wl,--no-whole-archive
+    PUBLIC
+      ${OpenCV_LIBS}
+      openvino::runtime
+      yaml-cpp
+      fmt::fmt
+      Eigen3::Eigen
+      utils::utils
+      app_config::app_config
+      deveice::deveice
   )
 else()
   target_link_libraries(auto_base
-    PUBLIC
+    PRIVATE
       ${AUTO_BASE_MODULE_LIBS}
+    PUBLIC
+      ${OpenCV_LIBS}
+      openvino::runtime
+      yaml-cpp
+      fmt::fmt
+      Eigen3::Eigen
+      utils::utils
+      app_config::app_config
+      deveice::deveice
   )
 endif()
 
 target_include_directories(auto_base
   PUBLIC
-    $<BUILD_INTERFACE:${AUTO_BASE_PUBLIC_INCLUDE_DIRS}>
+    "$<BUILD_INTERFACE:${AUTO_BASE_PUBLIC_INCLUDE_DIRS}>"
     $<INSTALL_INTERFACE:include>
 )
 
@@ -179,10 +197,6 @@ target_include_directories(auto_base
 install(
   TARGETS
     auto_base
-    auto_base_detect
-    auto_base_target
-    auto_base_tracker
-    auto_base_aimer
   EXPORT auto_baseTargets
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib

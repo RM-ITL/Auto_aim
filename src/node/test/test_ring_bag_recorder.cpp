@@ -187,7 +187,38 @@ int main()
     verify_bag_contents(bag_dirs[0], 5);  // 3 pre + 2 engaged (+1 post)
     verify_bag_contents(bag_dirs[1], 4);  // 4 engaged frames intact despite 400 telemetry events
 
-    // 3) DebugStreamPublisher RSS helper sanity check
+    // 3) Rising-edge trigger inside throttle window must bypass fps throttle, while steady engaged stays throttled
+    {
+      Application::RingBagConfig edge_cfg;
+      edge_cfg.enabled = true;
+      edge_cfg.output_dir = (tmp / "bags_edge").string();
+      edge_cfg.pre_buffer_sec = 1.0;
+      edge_cfg.post_hold_sec = 0.5;
+      edge_cfg.max_pre_buffer_mb = 32.0;
+      edge_cfg.min_free_disk_gb = 0.05;
+      edge_cfg.fps = 10.0;  // 100 ms throttle interval
+
+      Application::RingBagRecorder edge_rec(edge_cfg);
+      const auto te0 = std::chrono::steady_clock::now();
+      cv::Mat frame(64, 96, CV_8UC3, cv::Scalar(10, 20, 30));
+      // idle 帧入队后仅 8 ms（远小于 100 ms 节流期）出现首帧 engaged=true，必须立即放行触发开包
+      edge_rec.push_frame(frame, te0, Eigen::Quaterniond::Identity(), false);
+      edge_rec.push_frame(frame, te0 + std::chrono::milliseconds(8), Eigen::Quaterniond::Identity(), true);
+      // 紧接着的持续 engaged=true（+16 ms）应受 10 Hz 节流拦截，杜绝风暴
+      edge_rec.push_frame(frame, te0 + std::chrono::milliseconds(16), Eigen::Quaterniond::Identity(), true);
+      Application::RingBagStatus st_edge{};
+      for (int i = 0; i < 100; ++i) {
+        st_edge = edge_rec.status();
+        if (st_edge.total_bags == 1 && st_edge.frames_written == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      edge_rec.stop_and_join();
+      const auto st_final = edge_rec.status();
+      check(st_final.total_bags == 1, "rising-edge engaged frame inside throttle window must open bag");
+      check(st_final.frames_written == 2, "only idle + rising-edge frame should be written; steady engaged must remain throttled");
+    }
+
+    // 4) DebugStreamPublisher RSS helper sanity check
     check(Application::DebugStreamPublisher::read_process_rss_mb() > 0.1, "RSS MB must be positive");
 
     std::cout << "[PASS] test_ring_bag_recorder passed\n";

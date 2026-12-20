@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """calibrate_camera_pitch.py 单元测试（验证三维旋转正负号、抗离群鲁棒性与可辨识性护栏）。"""
 import math
+import os
+import sys
 import unittest
 import numpy as np
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import calibrate_camera_pitch as ccp
 
 

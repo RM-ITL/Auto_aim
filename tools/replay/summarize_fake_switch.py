@@ -15,6 +15,7 @@ Vehicle11D NIS 失败率均值、plan/shooter 控火占空比）。
 """
 import argparse
 import csv
+import math
 import sys
 
 
@@ -33,7 +34,7 @@ def summarize_metrics(path):
 
     prev_lid = prev_aim = prev_t = None
     prev_model = None
-    prev_sw_cnt = 0
+    prev_sw_cnt = None
 
     for r in rows:
         t = r.get("t")
@@ -43,7 +44,7 @@ def summarize_metrics(path):
 
         if r.get("has_target") != "1":
             prev_lid = prev_aim = prev_model = None
-            prev_sw_cnt = 0
+            prev_sw_cnt = None
             continue
 
         frames += 1
@@ -84,7 +85,13 @@ def summarize_metrics(path):
         lid = r.get("last_id")
         aim = r.get("aim_plate_index")
         state = r.get("state")
-        if prev_lid is not None and lid != prev_lid and state == "tracking":
+        if (
+            not is_outpost
+            and lid not in (None, "", "-1")
+            and prev_lid not in (None, "", "-1")
+            and lid != prev_lid
+            and state == "tracking"
+        ):
             lid_sw += 1
         if prev_aim is not None and aim != prev_aim and aim not in ("", "-1") and prev_aim not in ("", "-1"):
             aim_sw += 1
@@ -93,7 +100,9 @@ def summarize_metrics(path):
 
         if is_veh:
             try:
-                max_w = max(max_w, abs(float(r.get("omega_out") or 0.0)))
+                w_val = abs(float(r.get("omega_out") or 0.0))
+                if math.isfinite(w_val):
+                    max_w = max(max_w, w_val)
             except ValueError:
                 pass
             try:
@@ -101,12 +110,15 @@ def summarize_metrics(path):
                 if raw_nis in (None, ""):
                     raw_nis = r.get("veh_nis_fail")
                 if raw_nis not in (None, ""):
-                    veh_nis_sum += float(raw_nis)
-                    veh_nis_cnt += 1
+                    nis_val = float(raw_nis)
+                    if math.isfinite(nis_val):
+                        veh_nis_sum += nis_val
+                        veh_nis_cnt += 1
             except ValueError:
                 pass
 
-        prev_lid, prev_aim = lid, aim
+        prev_lid = None if is_outpost else lid
+        prev_aim = aim
         prev_model = "Vehicle11D" if is_veh else ("SingleArmor" if is_sa else ("Outpost" if is_outpost else model))
         prev_sw_cnt = sw_cnt
 
@@ -124,6 +136,7 @@ def summarize_metrics(path):
         "outpost_frames": outpost_frames,
         "geom_nb": geom_nb_edges,
         "rec_veh": rec_veh_edges,
+        "veh_nis_cnt": veh_nis_cnt,
         "veh_nis_mean": (veh_nis_sum / veh_nis_cnt) if veh_nis_cnt > 0 else 0.0,
         "plan_fire_pct": (100.0 * plan_fire_frames / frames) if frames > 0 else 0.0,
         "shooter_fire_pct": (100.0 * shooter_fire_frames / frames) if frames > 0 else 0.0,
@@ -219,10 +232,10 @@ def main(argv=None):
             tot_outp = sum(x["outpost_frames"] for x in ok_metrics)
             tot_gnb = sum(x["geom_nb"] for x in ok_metrics)
             tot_recv = sum(x["rec_veh"] for x in ok_metrics)
-            veh_w_sum = sum(x["veh_pct"] * x["frames"] for x in ok_metrics)
+            nis_cnt_sum = sum(x["veh_nis_cnt"] for x in ok_metrics)
             nis_avg = (
-                sum(x["veh_nis_mean"] * x["veh_pct"] * x["frames"] for x in ok_metrics) / veh_w_sum
-                if veh_w_sum > 0 else 0.0
+                sum(x["veh_nis_mean"] * x["veh_nis_cnt"] for x in ok_metrics) / nis_cnt_sum
+                if nis_cnt_sum > 0 else 0.0
             )
             pf_all = sum(x["plan_fire_pct"] * x["frames"] for x in ok_metrics) / max(tot_frames, 1)
             sf_all = sum(x["shooter_fire_pct"] * x["frames"] for x in ok_metrics) / max(tot_frames, 1)

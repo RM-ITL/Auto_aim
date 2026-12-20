@@ -61,7 +61,7 @@ HikCamera::HikCamera(const app_config::CameraHikConfig & config)
   utils::logger()->info("[HikCamera] hardware_roi      = {}", hardware_roi_);
   utils::logger()->info("[HikCamera] image_topic       = {}", image_topic_);
 
-  if (libusb_init(nullptr) != LIBUSB_SUCCESS) {
+  if (libusb_init(&usb_ctx_) != LIBUSB_SUCCESS) {
     utils::logger()->error("[HikCamera] libusb初始化失败");
     throw std::runtime_error("Failed to initialize libusb");
   }
@@ -83,7 +83,10 @@ HikCamera::HikCamera(const app_config::CameraHikConfig & config)
     utils::logger()->info("[HikCamera] 相机采集启动成功");
   } else if (fatal_config_error_.load()) {
     utils::logger()->error("[HikCamera] 不可恢复的相机 ROI 配置错误，拒绝启动: {}", fatal_config_error_msg_);
-    libusb_exit(nullptr);
+    if (usb_ctx_) {
+      libusb_exit(usb_ctx_);
+      usb_ctx_ = nullptr;
+    }
     throw std::runtime_error("[HikCamera] " + fatal_config_error_msg_);
   } else {
     utils::logger()->warn("[HikCamera] 初始采集失败，守护线程将尝试恢复");
@@ -108,7 +111,10 @@ HikCamera::~HikCamera()
   }
 
   stop_capture();
-  libusb_exit(nullptr);
+  if (usb_ctx_) {
+    libusb_exit(usb_ctx_);
+    usb_ctx_ = nullptr;
+  }
   utils::logger()->info("[HikCamera] 模块已停止");
 }
 
@@ -207,6 +213,22 @@ void HikCamera::capture_loop()
         }
       } else {
         timestamp = host_recv;
+      }
+
+      const size_t frame_w = static_cast<size_t>(frame_info.nWidth);
+      const size_t frame_h = static_cast<size_t>(frame_info.nHeight);
+      const bool valid_raw_bounds =
+        raw_buffer_ != nullptr && frame_w > 0 && frame_h > 0 &&
+        frame_info.nFrameLen <= payload_size_ &&
+        frame_w <= static_cast<size_t>(payload_size_) / frame_h &&
+        frame_info.nFrameLen >= frame_w * frame_h;
+      if (!valid_raw_bounds) {
+        utils::logger()->error(
+          "[HikCamera] 异常帧头越界 ({}x{}, frame_len={}, payload_size={})，中止采集并触发重配",
+          frame_info.nWidth, frame_info.nHeight, frame_info.nFrameLen, payload_size_);
+        timer.set_success(false);
+        capturing_ = false;
+        break;
       }
 
       cv::Mat raw_image(frame_info.nHeight, frame_info.nWidth, CV_8UC1, raw_buffer_.get());
@@ -400,6 +422,8 @@ bool HikCamera::start_capture()
   aspect_distortion_warned_ = false;
   consecutive_capture_no_data_ = 0;
   consecutive_capture_hard_failures_ = 0;
+  // 先置位 capturing_ 再拉起采集线程，杜绝 daemon_thread_ 抢先调度误判采集异常强拆 USB
+  capturing_ = true;
   capture_thread_ = std::thread(&HikCamera::capture_loop, this);
   utils::logger()->info("[HikCamera] 相机开始采集");
   return true;
@@ -640,7 +664,12 @@ void HikCamera::reset_usb() const
     return;
   }
 
-  libusb_device_handle * handle = libusb_open_device_with_vid_pid(nullptr, usb_vid_, usb_pid_);
+  if (!usb_ctx_) {
+    utils::logger()->warn("[HikCamera] 独立 libusb 上下文未初始化，跳过 USB reset");
+    return;
+  }
+
+  libusb_device_handle * handle = libusb_open_device_with_vid_pid(usb_ctx_, usb_vid_, usb_pid_);
   if (!handle) {
     utils::logger()->warn(
       "[HikCamera] libusb 未能打开设备 {:04x}:{:04x} (model='{}', serial='{}')，无法执行 USB reset",

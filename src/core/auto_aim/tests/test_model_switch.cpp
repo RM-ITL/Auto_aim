@@ -1693,6 +1693,104 @@ void tracker_vehicle_temp_lost_blocks_outpost_standby_takeover(const app_config:
   }
 }
 
+void calibrated_second_spinup_and_long_gap_recovery(const app_config::AppConfig & config)
+{
+  solver::Solver solver(config.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto project_all = [&](std::vector<solver::Armor_pose> poses) {
+    for (auto & p : poses) {
+      p.detected_corners = solver.getYawOptimizer()->reproject_armor_out(
+        p.world_position, p.world_orientation.yaw, p.type, p.id);
+    }
+    return poses;
+  };
+  auto make_car_obs = [&](double base_yaw, double r_even, double r_odd, double z_even, double z_odd,
+                          double cx, double cy) {
+    std::vector<solver::Armor_pose> obs;
+    for (int s = 0; s < 4; ++s) {
+      const double y = utils::limit_rad(base_yaw + s * CV_PI / 2.0);
+      const double rad = (s % 2 == 0) ? r_even : r_odd;
+      const double z = (s % 2 == 0) ? z_even : z_odd;
+      // 仅保留朝向相机的板（normal = [-cos(y), -sin(y)] 对准原点方向 [-cx, -cy]）
+      const double ax = cx - rad * std::cos(y);
+      const double ay = cy - rad * std::sin(y);
+      const double dot = (-ax) * (-std::cos(y)) + (-ay) * (-std::sin(y));
+      if (dot > 0.25 * std::hypot(ax, ay)) {
+        solver::Armor_pose p;
+        p.id = armor_auto_aim::three;
+        p.type = armor_auto_aim::small;
+        p.world_position = {ax, ay, z};
+        p.world_orientation = {y, 0.0, 0.0};
+        obs.push_back(p);
+      }
+    }
+    return project_all(obs);
+  };
+
+  // (1) P1-2: 已标定名义几何 (has_calibrated_geom==true) 的车辆停转降级单板后，
+  // 突然跨 0.20 m 跳跃并进入 8 rad/s 高速起转（SingleArmor 飘出门限，recovery_observations_ 为空），
+  // 正交双板救援路径不得被 !has_calibrated_geom 短路，必须快速恢复至 Vehicle11D。
+  {
+    Fixture f;
+    f.target.set_uv_context(&solver, true, 6.0, 0.10, 0.45);
+    f.target.single_assoc_max_xy = 0.15;  // 显式制造单板飘出门限的场景
+    // 先用静态双板充分标定名义几何 (nominal_valid_[0..2] == true)
+    for (int i = 0; i < 60; ++i) {
+      f.step(make_car_obs(-CV_PI / 4.0, 0.24, 0.26, 0.10, 0.06, 3.0, 0.0));
+    }
+    check(f.target.active_model() == Model::Vehicle11D,
+          "calibrated_second_spinup: must remain Vehicle11D during initial calibration");
+    // 停转单板降级到 SingleArmor
+    for (int i = 0; i < 66; ++i) {
+      f.step(project_all({pose(-CV_PI / 4.0, 0.10)}));
+    }
+    check(f.target.active_model() == Model::SingleArmor,
+          "calibrated_second_spinup: must downgrade to SingleArmor when stationary single-plate");
+    // 突然横向偏移 0.25 m（>0.15m 单板门限）并以 8 rad/s 高速旋转：必须通过 dual_pair_found 迅速恢复
+    int recovered_frame = -1;
+    for (int i = 0; i < 30; ++i) {
+      const double yaw = -CV_PI / 4.0 + i * (8.0 / 22.0);
+      f.step(make_car_obs(yaw, 0.24, 0.26, 0.10, 0.06, 3.0, 0.25));
+      if (f.target.active_model() == Model::Vehicle11D && recovered_frame < 0) {
+        recovered_frame = i;
+        break;
+      }
+    }
+    check(recovered_frame >= 0 && recovered_frame <= 15,
+          "calibrated_second_spinup: calibrated car sudden spin-up must recover via dual-plate rescue");
+  }
+
+  // (2) P1-3: both_seen 候选预热中途跨越 >0.30 s 长丢帧后重逢双板时，
+  // 不得在检查超时前提前刷新 last_recovery_dual_t_ 导致复用陈旧 EKF 并误罚冷却，应在无额外冷却下干净重置并恢复。
+  {
+    Fixture f;
+    f.target.set_uv_context(&solver, true, 6.0, 0.10, 0.45);
+    // 先降级到 SingleArmor
+    for (int i = 0; i < 66; ++i) {
+      f.step(project_all({pose(-CV_PI / 4.0, 0.10)}));
+    }
+    check(f.target.active_model() == Model::SingleArmor,
+          "long_gap_recovery: must start in SingleArmor");
+    // 1 帧双板启动 both_seen 候选预热（未达防抖帧数 5）
+    f.step(make_car_obs(-CV_PI / 4.0, 0.24, 0.26, 0.10, 0.06, 3.0, 0.0));
+    check(f.target.active_model() == Model::SingleArmor,
+          "long_gap_recovery: 1 dual frame should stay warming up");
+    // 跨越 0.40 s 长断档（> kDualRecoveryHoldSec=0.30s），且车体已大幅位移/转角
+    // 随后连续给 8 帧新位置的新双板观测：若未提前清零旧候选而误罚 10 帧冷却，8 帧内绝不可能恢复！
+    int recovered_after_gap = -1;
+    for (int i = 0; i < 8; ++i) {
+      const double step_dt = (i == 0) ? 0.40 : (1.0 / 22.0);
+      f.step(make_car_obs(-CV_PI / 4.0 + 0.05 * i, 0.24, 0.26, 0.10, 0.06, 3.0, 0.40), step_dt);
+      if (f.target.active_model() == Model::Vehicle11D && recovered_after_gap < 0) {
+        recovered_after_gap = i;
+        break;
+      }
+    }
+    check(recovered_after_gap >= 0 && recovered_after_gap < 8,
+          "long_gap_recovery: stale both_seen candidate after >0.30s gap must cleanly reset without cooldown penalty");
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -1706,6 +1804,7 @@ int main(int argc, char ** argv)
     check(argc == 2, "configuration argument required");
     const auto cfg = app_config::AppConfig::load(argv[1]);
     uv_recovery(cfg);
+    calibrated_second_spinup_and_long_gap_recovery(cfg);
     uv_duplicate_slot_dedup(cfg);
     tracker_mislabel_tolerance(cfg);
     tracker_double_buffer_smooth_switch(cfg);

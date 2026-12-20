@@ -126,6 +126,7 @@ private:
   // 主线程抽帧节流（仅 push_frame 侧用）
   std::mutex throttle_mutex_;
   bool has_pushed_frame_{false};
+  bool prev_engaged_seen_{false};
   std::chrono::steady_clock::time_point last_pushed_frame_{};
 
   // 仅后台写盘线程独占访问的状态

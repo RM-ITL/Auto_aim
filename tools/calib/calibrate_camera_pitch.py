@@ -25,6 +25,7 @@ import argparse
 import csv
 import math
 import os
+from pathlib import Path
 import sqlite3
 import sys
 import numpy as np
@@ -178,16 +179,20 @@ def load_from_bag(bag_path: str, topic: str = "/target", include_outpost: bool =
     ds, zs = [], []
     meta_notes = []
     warned_no_id = False
+    norm_topic = "/" + topic.lstrip("/")
+    topic_candidates = (norm_topic, norm_topic.lstrip("/"))
     for db in db_files:
-        conn = sqlite3.connect(db)
+        db_uri = f"{Path(db).resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True)
         try:
             cur = conn.cursor()
             row = cur.execute(
-                "SELECT id, type, serialization_format FROM topics WHERE name=?", (topic,)
+                "SELECT id, type, serialization_format, name FROM topics WHERE name IN (?, ?)",
+                topic_candidates,
             ).fetchone()
             if row is None:
                 continue
-            tid, ttype, sfmt = row
+            tid, ttype, sfmt, matched_name = row
             if sfmt not in ("cdr", ""):
                 raise RuntimeError(f"不支持的序列化格式: {sfmt}")
             msg_cls = get_message(ttype)
@@ -200,7 +205,7 @@ def load_from_bag(bag_path: str, topic: str = "/target", include_outpost: bool =
                 if not hasattr(msg, "id"):
                     if not include_outpost and not warned_no_id:
                         meta_notes.append(
-                            f"话题 {topic} ({ttype}) 不含目标 id 字段，无法自动排除前哨站；"
+                            f"话题 {matched_name} ({ttype}) 不含目标 id 字段，无法自动排除前哨站；"
                             "请确认录包仅含平地车辆目标，或改用 replay_node --csv 输入"
                         )
                         warned_no_id = True
@@ -210,11 +215,15 @@ def load_from_bag(bag_path: str, topic: str = "/target", include_outpost: bool =
                     x = float(msg.position.x)
                     y = float(msg.position.y)
                     z = float(msg.position.z)
-                else:
+                elif all(hasattr(msg, k) for k in ("x", "y", "z")):
                     # ITL_AutoAim autoaim_msgs/msg/Target 扁平字段: x, y, z, vx, vy, vz
                     x = float(msg.x)
                     y = float(msg.y)
                     z = float(msg.z)
+                else:
+                    raise ValueError(
+                        f"话题 {matched_name} ({ttype}) 既不含 position 也不含 x/y/z 字段，无法用于平地 z 标定"
+                    )
                 d = math.hypot(x, y)
                 if math.isfinite(d) and math.isfinite(z) and d > 0.2:
                     ds.append(d)
@@ -247,12 +256,18 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     meta_notes = []
-    if args.bag:
-        d, z, meta_notes = load_from_bag(args.bag, topic=args.topic, include_outpost=args.include_outpost)
-        src_label = args.bag
-    else:
-        d, z = load_from_csv(args.csv)
-        src_label = args.csv
+    try:
+        if args.bag:
+            d, z, meta_notes = load_from_bag(
+                args.bag, topic=args.topic, include_outpost=args.include_outpost
+            )
+            src_label = args.bag
+        else:
+            d, z = load_from_csv(args.csv)
+            src_label = args.csv
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
     res = estimate_pitch_residual(d, z)
     sep = "=" * 92
@@ -304,7 +319,11 @@ def main(argv=None):
     print("【3. 候选外参矩阵与操作说明】")
     if args.yaml:
         if res["identifiable"] or args.force:
-            r_old = load_r_c2g_from_yaml(args.yaml)
+            try:
+                r_old = load_r_c2g_from_yaml(args.yaml)
+            except Exception as exc:
+                print(f"[ERROR] 读取 YAML 失败 ({args.yaml}): {exc}", file=sys.stderr)
+                return 1
             r_new = rotation_y(res["delta_ry_rad"]) @ r_old
             flat = ", ".join(f"{v:.8f}" for v in r_new.reshape(-1))
             tag = "（注意：已通过 --force 强制输出，请务必复核上方 [WARN]！）" if not res["identifiable"] else ""

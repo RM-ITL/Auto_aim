@@ -404,6 +404,9 @@ double YawOptimizer::ReprojectionError(
 std::vector<cv::Point2f> YawOptimizer::reproject_armor_out(
     const Eigen::Vector3d & xyz_in_world, double yaw , ArmorType type, ArmorName name) const
 {
+    if (CoordConverter_ == nullptr || !xyz_in_world.allFinite() || !std::isfinite(yaw)) {
+        return {};
+    }
 
     auto pitch_to_use = (name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
     double roll_to_use = 0.0;
@@ -424,6 +427,10 @@ std::vector<cv::Point2f> YawOptimizer::reproject_armor_out(
         solver::CoordinateFrame::WORLD,
         solver::CoordinateFrame::CAMERA
     );
+    if (!R_armor_to_camera.allFinite() || !t_armor_to_camera.allFinite() ||
+        t_armor_to_camera.z() <= 1e-3) {
+        return {};
+    }
     // get R_armor2camera t_armor_to_camera
 
     // get rvec tvec

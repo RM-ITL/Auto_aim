@@ -992,27 +992,34 @@ def _detect_yaw_wrong_way_runaway(
 
     t0 = float(t[0])
     n_hard = 0
+    n_multi = 0
     max_dur_ms = 0.0
-    worst_err = 0.0
-    worst_yv = 0.0
-    worst_t = 0.0
+    ep_records = []
     for ep in episodes:
         # 基于实际命中帧累计时长判定硬锁死（至少 2 帧且累计时长 >= 29 ms），防低频单帧或稀疏毛刺误报
         dur_ms = float(len(ep) * med_dt * 1e3)
-        if len(ep) >= 2 and dur_ms >= 29.0:
+        is_multi = len(ep) >= 2
+        is_hard = is_multi and dur_ms >= 29.0
+        if is_multi:
+            n_multi += 1
+        if is_hard:
             n_hard += 1
         ahead = (t >= t[ep[0]]) & (t <= t[ep[-1]] + 0.15) & ctrl & np.isfinite(err_deg)
         pk_err = float(np.max(np.abs(err_deg[ahead]))) if np.any(ahead) else float(np.max(np.abs(err_deg[ep])))
         pk_yv = float(np.max(np.abs(yv[ep])))
         if dur_ms > max_dur_ms:
             max_dur_ms = dur_ms
-        if pk_err > worst_err:
-            worst_err = pk_err
-            worst_yv = pk_yv
-            worst_t = float(t[ep[0]] - t0)
+        ep_records.append((is_hard, is_multi, pk_err, pk_yv, float(t[ep[0]] - t0)))
+
+    # worst_* 优先从硬锁死事件中挑选，次选多帧事件，最后回退全体事件，避免单帧毛刺抢走定位时间戳
+    hard_recs = [r for r in ep_records if r[0]]
+    multi_recs = [r for r in ep_records if r[1]]
+    pool = hard_recs or multi_recs or ep_records
+    _, _, worst_err, worst_yv, worst_t = max(pool, key=lambda r: r[2])
 
     return {
         "n_episodes": len(episodes),
+        "n_multi_frame": n_multi,
         "n_hard_30ms": n_hard,
         "max_dur_ms": max_dur_ms,
         "worst_err_deg": worst_err,
@@ -1339,7 +1346,7 @@ def _health_diagnostics(buf: SampleBuffer, t: np.ndarray, dt: float):
 
 
 def _report_health(h):
-    print("【2. 电控与链路健康体检 [HEALTH]】（最先看：有 [WARN] 先修硬件/电控，再调算法！）")
+    print("【2. 电控与链路健康体检 [HEALTH]】（最先看：有告警项先修硬件/电控，再调算法！）")
     if h is None:
         print("  [HEALTH] 无有效样本")
         return
@@ -1408,11 +1415,12 @@ def _report_health(h):
             f"发生在 t≈{yst['worst_t_s']:.1f}s），建议电控查 Yaw PID 阻尼并核对 PlotJuggler"
         )
     yww = h.get("yaw_wrong_way")
-    if yww is not None and (yww["n_hard_30ms"] >= 1 or yww["n_episodes"] >= 3):
+    if yww is not None and (yww["n_hard_30ms"] >= 1 or yww.get("n_multi_frame", 0) >= 3):
         flags.append(
-            f"[WARN] Yaw 轴检出越界满力矩锁死/刹车失灵（共 {yww['n_episodes']} 次，其中 >=30ms 硬锁死 "
-            f"{yww['n_hard_30ms']} 次，最长 {yww['max_dur_ms']:.0f}ms，最坏误差 {yww['worst_err_deg']:.1f}°、"
-            f"峰值 |yv|={yww['worst_peak_yv']:.2f} rad/s，发生在 t≈{yww['worst_t_s']:.1f}s），"
+            f"[WARN] Yaw 轴检出越界满力矩锁死/刹车失灵（多帧 {yww.get('n_multi_frame', 0)} 次 / 共 {yww['n_episodes']} 次，"
+            f"其中 >=30ms 硬锁死 {yww['n_hard_30ms']} 次，最长 {yww['max_dur_ms']:.0f}ms，"
+            f"最坏误差 {yww['worst_err_deg']:.1f}°、峰值 |yv|={yww['worst_peak_yv']:.2f} rad/s，"
+            f"发生在 t≈{yww['worst_t_s']:.1f}s），"
             "建议电控查下位机位置/速度环抗饱和、外环/CAN 任务抢占与非线性控制项"
         )
     if h.get("bullet_zero_on_fire"):
@@ -1575,7 +1583,7 @@ def analyze(
     )
     print(sub_sep)
     print("【附：核心指标速查与现场调参顺序】")
-    print("  1) 排障优先级  : 先确保【2. HEALTH】零 [WARN]（Yaw 锁死/超调、Pitch 掉驱/震荡/静差必须由电控先修），")
+    print("  1) 排障优先级  : 先确保【2. HEALTH】零告警（Yaw 锁死/超调、Pitch 掉驱/震荡/静差必须由电控先修），")
     print("                   否则后续调 delay_time 或 yaw_offset 都会被下位机异常掩盖。")
     print("  2) 初设延迟    : Planner.{low,high}_speed_delay_time 初值 ≈ [YAW] comm_latency + 2 ms（串口发送开销）；")
     print("                   健康无前馈云台通常 35~65 ms，接入速度前馈后常降至 10~25 ms。")

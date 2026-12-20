@@ -16,6 +16,8 @@
 #include "performance_monitor.hpp"
 #include "thread_safe_queue.hpp"
 
+struct libusb_context;
+
 namespace camera
 {
 
@@ -62,6 +64,7 @@ private:
   const char * describe_error(int ret) const;
 
   void * camera_handle_ = nullptr;
+  libusb_context * usb_ctx_ = nullptr;
   unsigned int payload_size_ = 0;
   std::unique_ptr<unsigned char[]> raw_buffer_;
 

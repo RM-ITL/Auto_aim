@@ -143,7 +143,11 @@ void RingBagRecorder::push_frame(
 
   {
     std::lock_guard<std::mutex> lock(throttle_mutex_);
-    if (has_pushed_frame_) {
+    // 仅对 engaged 的 false->true 上升沿单帧放行（绕过 30Hz 节流防首帧接敌触发延迟/短接敌漏开包）；
+    // 持续 engaged 帧仍严格受 fps 节流保护，杜绝低磁盘冷却期 120fps 整帧拷贝风暴。
+    const bool engage_rising_edge = engaged && !prev_engaged_seen_;
+    prev_engaged_seen_ = engaged;
+    if (has_pushed_frame_ && !engage_rising_edge) {
       const double elapsed = std::chrono::duration<double>(stamp - last_pushed_frame_).count();
       if (elapsed >= 0.0 && elapsed < (1.0 / config_.fps)) {
         return;

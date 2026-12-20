@@ -21,7 +21,6 @@ find_package(yaml-cpp REQUIRED)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED libusb-1.0)
-pkg_check_modules(LIBSERIAL REQUIRED libserial)
 
 set(MV_CAMERA_SDK_PATH "/opt/MVS" CACHE PATH "Path to Hikvision MVS SDK")
 set(MV_CAMERA_INCLUDE_DIR "${MV_CAMERA_SDK_PATH}/include")
@@ -107,7 +106,6 @@ target_include_directories(deveice_gimbal
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gimbal/include>
     $<INSTALL_INTERFACE:include>
-    ${LIBSERIAL_INCLUDE_DIRS}
 )
 
 target_link_libraries(deveice_gimbal
@@ -115,8 +113,7 @@ target_link_libraries(deveice_gimbal
     yaml-cpp
     utils::utils
     app_config::app_config
-    serial
-    ${LIBSERIAL_LIBRARIES}
+    serial::serial
 )
 
 ament_target_dependencies(deveice_gimbal
@@ -147,7 +144,7 @@ target_link_libraries(deveice_imu
     Eigen3::Eigen
     utils::utils
     app_config::app_config
-    serial
+    serial::serial
 )
 
 ament_target_dependencies(deveice_imu
@@ -174,7 +171,6 @@ target_include_directories(deveice_lower_dart
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/lower_dart/include>
     $<INSTALL_INTERFACE:include>
-    ${LIBSERIAL_INCLUDE_DIRS}
 )
 
 target_link_libraries(deveice_lower_dart
@@ -183,8 +179,7 @@ target_link_libraries(deveice_lower_dart
     yaml-cpp
     utils::utils
     app_config::app_config
-    serial
-    ${LIBSERIAL_LIBRARIES}
+    serial::serial
 )
 
 ament_target_dependencies(deveice_lower_dart
@@ -210,7 +205,6 @@ target_include_directories(deveice_lower_sentry
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/lower_sentry/include>
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/gimbal/include>
     $<INSTALL_INTERFACE:include>
-    ${LIBSERIAL_INCLUDE_DIRS}
 )
 
 target_link_libraries(deveice_lower_sentry
@@ -220,8 +214,7 @@ target_link_libraries(deveice_lower_sentry
     yaml-cpp
     utils::utils
     app_config::app_config
-    serial
-    ${LIBSERIAL_LIBRARIES}
+    serial::serial
 )
 
 ament_target_dependencies(deveice_lower_sentry
@@ -244,7 +237,6 @@ set(deveice_PUBLIC_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/lower_sentry/include
   ${MV_CAMERA_INCLUDE_DIR}
   ${LIBUSB_INCLUDE_DIRS}
-  ${LIBSERIAL_INCLUDE_DIRS}
 )
 
 if(HAS_MINDVISION)
@@ -273,23 +265,65 @@ set(deveice_MODULE_LIBS
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_link_libraries(deveice
-    PUBLIC
+    PRIVATE
       -Wl,--whole-archive
       ${deveice_MODULE_LIBS}
       -Wl,--no-whole-archive
+    PUBLIC
+      ${OpenCV_LIBS}
+      Eigen3::Eigen
+      yaml-cpp
+      utils::utils
+      app_config::app_config
+      serial::serial
+      pthread
+      ${LIBUSB_LIBRARIES}
+      ${MV_CAMERA_LIB_DIR}/libMvCameraControl.so
+      ${MV_CAMERA_LIB_DIR}/libMvCameraControlWrapper.so
   )
 else()
   target_link_libraries(deveice
-    PUBLIC
+    PRIVATE
       ${deveice_MODULE_LIBS}
+    PUBLIC
+      ${OpenCV_LIBS}
+      Eigen3::Eigen
+      yaml-cpp
+      utils::utils
+      app_config::app_config
+      serial::serial
+      pthread
+      ${LIBUSB_LIBRARIES}
+      ${MV_CAMERA_LIB_DIR}/libMvCameraControl.so
+      ${MV_CAMERA_LIB_DIR}/libMvCameraControlWrapper.so
   )
 endif()
 
+if(HAS_MINDVISION)
+  target_link_libraries(deveice PUBLIC ${MINDVISION_LIB_DIR}/libMVSDK.so)
+  target_compile_definitions(deveice PUBLIC HAS_MINDVISION)
+endif()
+
+ament_target_dependencies(deveice
+  PUBLIC
+    rclcpp
+    utils
+    app_config
+    serial
+    Eigen3
+)
+
 target_include_directories(deveice
   PUBLIC
-    $<BUILD_INTERFACE:${deveice_PUBLIC_INCLUDE_DIRS}>
+    "$<BUILD_INTERFACE:${deveice_PUBLIC_INCLUDE_DIRS}>"
     $<INSTALL_INTERFACE:include>
+    ${MV_CAMERA_INCLUDE_DIR}
+    ${LIBUSB_INCLUDE_DIRS}
 )
+
+if(HAS_MINDVISION)
+  target_include_directories(deveice PUBLIC ${MINDVISION_INCLUDE_DIR})
+endif()
 
 set_target_properties(deveice PROPERTIES
   BUILD_RPATH "${MV_CAMERA_LIB_DIR};${MINDVISION_LIB_DIR}"
@@ -302,11 +336,6 @@ set_target_properties(deveice PROPERTIES
 install(
   TARGETS
     deveice
-    deveice_camera
-    deveice_gimbal
-    deveice_imu
-    deveice_lower_dart
-    deveice_lower_sentry
   EXPORT deveiceTargets
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
@@ -338,7 +367,6 @@ set(deveice_EXPORT_INCLUDE_DIRS
   include
   ${MV_CAMERA_INCLUDE_DIR}
   ${LIBUSB_INCLUDE_DIRS}
-  ${LIBSERIAL_INCLUDE_DIRS}
 )
 
 if(HAS_MINDVISION)

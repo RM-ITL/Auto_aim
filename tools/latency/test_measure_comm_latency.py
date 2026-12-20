@@ -215,6 +215,26 @@ class TestHealthDiagnostics(unittest.TestCase):
         self.assertIsNotNone(h_gl["yaw_wrong_way"])
         self.assertEqual(h_gl["yaw_wrong_way"]["n_hard_30ms"], 0)
         self.assertEqual(h_gl["yaw_wrong_way"]["n_episodes"], 2)
+        self.assertEqual(h_gl["yaw_wrong_way"]["n_multi_frame"], 0)
+
+        # 长录包 3 次孤立单帧毛刺不应触发 [WARN]，且健康报告正文不得泄漏字面 [WARN]
+        import io
+        from contextlib import redirect_stdout
+        fb_g3 = np.zeros_like(t)
+        yv_g3 = np.zeros_like(t)
+        ya_g3 = np.zeros_like(t)
+        for i in (80, 120, 160):
+            fb_g3[i] = math.radians(-8.0)
+            yv_g3[i] = -4.0
+            ya_g3[i] = -50.0
+        buf_g3 = _make_buf(t, cmd_y, fb_g3, np.zeros_like(t), np.zeros_like(t), ctrl=ctrl, yv_fb=yv_g3, ya_fb=ya_g3)
+        h_g3 = mcl._health_diagnostics(buf_g3, t, dt)
+        self.assertEqual(h_g3["yaw_wrong_way"]["n_episodes"], 3)
+        self.assertEqual(h_g3["yaw_wrong_way"]["n_multi_frame"], 0)
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            mcl._report_health(h_g3)
+        self.assertNotIn("[WARN]", out_buf.getvalue())
 
     def test_pitch_midrun_drive_loss_detected_and_healthy_lag_not_flagged(self):
         """复现 17:28 bag2 t=78.5s：前半段正常、后半段指令 ±1° 周期变化但反馈死锁在 -2.5° 必被检出；正常 60ms 滞后不误报。"""

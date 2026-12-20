@@ -235,7 +235,15 @@ std::vector<Armor> YOLOV5Detector::parse_slot_output(
 {
   auto output_tensor = slot.infer_request.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
-  cv::Mat output(output_shape[1], output_shape[2], CV_32F, output_tensor.data());
+  if (output_shape.size() != 3 || output_shape[1] == 0 || output_shape[2] < 22) {
+    utils::logger()->error(
+      "[YOLOV5Detector] 模型输出维度异常 (rank={}, cols={}), 拒绝解析以防越界",
+      output_shape.size(), output_shape.size() >= 3 ? output_shape[2] : 0);
+    return {};
+  }
+  cv::Mat output(
+    static_cast<int>(output_shape[1]), static_cast<int>(output_shape[2]),
+    CV_32F, output_tensor.data());
   return parse(scale, offset, output, bgr_src, frame_count);
 }
 

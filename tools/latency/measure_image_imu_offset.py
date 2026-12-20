@@ -31,6 +31,7 @@
 
 import argparse
 import sys
+import unicodedata
 
 import numpy as np
 import rclpy
@@ -236,10 +237,16 @@ def analyze(c: Collector):
     )
     print(sub_sep)
     print("【2. 各误差源单独回归对比】（R² = 该项能解释 world_yaw 抖动方差的比例，越高越为主因）")
+    def _disp_w(s: str) -> int:
+        return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in s)
+
+    def _pad(s: str, width: int) -> str:
+        return s + " " * max(0, width - _disp_w(s))
+
     singles = sorted(r["singles"], key=lambda s: s[1], reverse=True)
     for name, r2, meaning in singles:
         bar = "█" * int(round(max(0.0, min(1.0, r2)) * 20))
-        print(f"    {name:<12} R²={r2:5.3f} {bar:<20} -> {meaning}")
+        print(f"    {_pad(name, 14)} R²={r2:5.3f} {bar:<20} -> {meaning}")
 
     best_name, best_r2, best_meaning = singles[0]
     print(

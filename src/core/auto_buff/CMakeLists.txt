@@ -207,21 +207,39 @@ set(AUTO_BUFF_MODULE_LIBS
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_link_libraries(auto_buff
-    PUBLIC
+    PRIVATE
       -Wl,--whole-archive
       ${AUTO_BUFF_MODULE_LIBS}
       -Wl,--no-whole-archive
+    PUBLIC
+      ${OpenCV_LIBS}
+      openvino::runtime
+      yaml-cpp
+      Eigen3::Eigen
+      utils::utils
+      serial::serial
+      deveice::deveice
+      auto_aim::auto_aim
   )
 else()
   target_link_libraries(auto_buff
-    PUBLIC
+    PRIVATE
       ${AUTO_BUFF_MODULE_LIBS}
+    PUBLIC
+      ${OpenCV_LIBS}
+      openvino::runtime
+      yaml-cpp
+      Eigen3::Eigen
+      utils::utils
+      serial::serial
+      deveice::deveice
+      auto_aim::auto_aim
   )
 endif()
 
 target_include_directories(auto_buff
   PUBLIC
-    $<BUILD_INTERFACE:${AUTO_BUFF_PUBLIC_INCLUDE_DIRS}>
+    "$<BUILD_INTERFACE:${AUTO_BUFF_PUBLIC_INCLUDE_DIRS}>"
     $<INSTALL_INTERFACE:include>
 )
 
@@ -231,11 +249,6 @@ target_include_directories(auto_buff
 install(
   TARGETS
     auto_buff
-    auto_buff_data_type
-    auto_buff_detect
-    auto_buff_solver
-    auto_buff_tagret
-    auto_buff_aimer
   EXPORT auto_buffTargets
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
@@ -258,6 +271,7 @@ ament_export_dependencies(
   Eigen3
   yaml-cpp
   utils
+  serial
   auto_aim
   deveice
 )

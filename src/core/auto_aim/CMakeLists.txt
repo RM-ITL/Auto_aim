@@ -221,8 +221,8 @@ target_link_libraries(auto_aim_aimer
     Eigen3::Eigen
     yaml-cpp
     fmt::fmt
-    deveice::gimbal
-    serial
+    deveice::deveice
+    serial::serial
     auto_aim_predictor
     utils::utils
     app_config::app_config
@@ -253,8 +253,8 @@ target_link_libraries(auto_aim_shooter
     Eigen3::Eigen
     yaml-cpp
     fmt::fmt
-    deveice::gimbal
-    serial
+    deveice::deveice
+    serial::serial
     auto_aim_predictor
     auto_aim_aimer
     utils::utils
@@ -341,21 +341,51 @@ set(AUTO_AIM_MODULE_LIBS
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU" OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   target_link_libraries(auto_aim
-    PUBLIC
+    PRIVATE
       -Wl,--whole-archive
       ${AUTO_AIM_MODULE_LIBS}
       -Wl,--no-whole-archive
+    PUBLIC
+      ${OpenCV_LIBS}
+      Eigen3::Eigen
+      yaml-cpp
+      fmt::fmt
+      openvino::runtime
+      deveice::deveice
+      serial::serial
+      utils::utils
+      app_config::app_config
   )
 else()
   target_link_libraries(auto_aim
-    PUBLIC
+    PRIVATE
       ${AUTO_AIM_MODULE_LIBS}
+    PUBLIC
+      ${OpenCV_LIBS}
+      Eigen3::Eigen
+      yaml-cpp
+      fmt::fmt
+      openvino::runtime
+      deveice::deveice
+      serial::serial
+      utils::utils
+      app_config::app_config
   )
 endif()
 
+ament_target_dependencies(auto_aim
+  PUBLIC
+    rclcpp
+    std_msgs
+    sensor_msgs
+    geometry_msgs
+    autoaim_msgs
+    cv_bridge
+)
+
 target_include_directories(auto_aim
   PUBLIC
-    $<BUILD_INTERFACE:${AUTO_AIM_PUBLIC_INCLUDE_DIRS}>
+    "$<BUILD_INTERFACE:${AUTO_AIM_PUBLIC_INCLUDE_DIRS}>"
     $<INSTALL_INTERFACE:include>
 )
 
@@ -365,14 +395,6 @@ target_include_directories(auto_aim
 install(
   TARGETS
     auto_aim
-    auto_aim_aimer
-    auto_aim_detected
-    auto_aim_planner
-    auto_aim_solver
-    auto_aim_motion_model
-    auto_aim_predictor
-    auto_aim_tracker
-    auto_aim_shooter
   EXPORT auto_aimTargets
   LIBRARY DESTINATION lib
   ARCHIVE DESTINATION lib
