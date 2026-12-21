@@ -10,6 +10,7 @@
 #include <opencv2/opencv.hpp>
 
 #include "calibration_common.hpp"
+#include "draw_tools.hpp"
 #include "logger.hpp"
 
 namespace Application
@@ -59,6 +60,7 @@ struct Options
   int max_reject_iters{3};
   bool no_reject{false};
   int holdout{0};
+  std::string save_report_path;
 };
 
 class CameraCalibApp
@@ -79,6 +81,12 @@ public:
 
   int run()
   {
+    if (opt_.show_detection && !utils::has_usable_display()) {
+      utils::logger()->warn(
+        "[CameraCalib] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，已自动关闭 --show 调试窗口");
+      opt_.show_detection = false;
+    }
+
     const auto sample_paths = calibration::enumerate_samples(opt_.input_folder);
     if (sample_paths.empty()) {
       utils::logger()->error("[CameraCalib] 未在 {} 中找到采集图像", opt_.input_folder);
@@ -305,6 +313,48 @@ public:
     std::cout << calibration::make_camera_yaml(
                    camera_matrix, dist_coeffs, report, image_size, opt_.lens)
               << std::endl;
+
+    if (!opt_.save_report_path.empty()) {
+      const auto cam_data = calibration::mat_to_row_major_vector(camera_matrix);
+      const auto dist_data = calibration::mat_to_row_major_vector(dist_coeffs.reshape(1, 1));
+      const int total_samples = static_cast<int>(sample_paths.size());
+      const int missed_samples = total_samples - detected;
+
+      YAML::Node doc;
+      doc["timestamp_utc"] = calibration::current_utc_iso8601();
+      doc["tool"] = "camera_calib_node";
+      doc["git_rev"] = calibration::detect_git_rev();
+      doc["input_source"] = opt_.input_folder;
+      doc["samples_used"] = report.used_samples;
+      doc["samples_rejected"] = missed_samples + report.dropped_samples;
+      doc["samples_total"] = total_samples;
+      doc["samples_holdout"] = report.holdout_samples;
+
+      YAML::Node metrics;
+      metrics["rms_reprojection_error_px"] = report.rms_px;
+      metrics["mean_reprojection_error_px"] = report.mean_px;
+      metrics["max_view_error_px"] = report.max_view_px;
+      metrics["std_view_error_px"] = report.std_view_px;
+      metrics["holdout_samples"] = report.holdout_samples;
+      if (report.holdout_mean_px >= 0.0) {
+        metrics["holdout_mean_error_px"] = report.holdout_mean_px;
+      } else {
+        metrics["holdout_mean_error_px"] = YAML::Node(YAML::NodeType::Null);
+      }
+      doc["metrics"] = metrics;
+
+      YAML::Node result;
+      result["lens"] = opt_.lens;
+      result["img_width"] = image_size.width;
+      result["img_height"] = image_size.height;
+      result["fix_k3"] = !opt_.free_k3;
+      result["focal_length"] = std::vector<double>{cam_data[0], cam_data[4]};
+      result["principal_point"] = std::vector<double>{cam_data[2], cam_data[5]};
+      result["disto_param"] = dist_data;
+      doc["result"] = result;
+
+      calibration::write_yaml_report(opt_.save_report_path, doc);
+    }
     return 0;
   }
 
@@ -333,9 +383,19 @@ int main(int argc, char ** argv)
     "{reject-px       | 2.0   | 离群帧绝对阈值(px)，与统计阈值取较大者}"
     "{max-reject-iters| 3     | 离群剔除最大迭代轮数}"
     "{no-reject       | false | 关闭离群点剔除}"
-    "{holdout         | 0     | 留出验证帧数（0=关闭），等间隔抽取}";
+    "{holdout         | 0     | 留出验证帧数（0=关闭），等间隔抽取}"
+    "{save-report     |       | 可选：将标定证据报告写入指定 YAML 文件}";
 
-  cv::CommandLineParser cli(argc, argv, keys);
+  std::vector<char *> filtered_argv;
+  std::string save_report_path;
+  try {
+    save_report_path = calibration::extract_save_report_arg(argc, argv, filtered_argv);
+  } catch (const std::exception & e) {
+    utils::logger()->error("[CameraCalib] 命令行参数错误: {}", e.what());
+    return 1;
+  }
+
+  cv::CommandLineParser cli(static_cast<int>(filtered_argv.size()), filtered_argv.data(), keys);
   if (cli.has("help")) {
     cli.printMessage();
     return 0;
@@ -356,6 +416,7 @@ int main(int argc, char ** argv)
   options.max_reject_iters = cli.get<int>("max-reject-iters");
   options.no_reject = cli.get<bool>("no-reject");
   options.holdout = cli.get<int>("holdout");
+  options.save_report_path = save_report_path;
 
   try {
     Application::CameraCalibApp app(std::move(options));

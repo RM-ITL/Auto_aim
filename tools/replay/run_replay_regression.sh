@@ -102,7 +102,7 @@ for BAG in "${BAGS[@]}"; do
 
   if [ "$RATE" = "direct" ]; then
     rc=0
-    DISPLAY= ros2 run test_pipeline replay_node src/config/standard3.yaml --ros-args \
+    DISPLAY= WAYLAND_DISPLAY= ros2 run test_pipeline replay_node src/config/standard3.yaml --ros-args \
       -p bag_path:="$bag_input" -p diag_csv:="$csv" -p bullet_speed:=22.0 \
       -p use_dynamic_roi:=true -p legacy_rgb_bag:=$legacy > "$log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ]; then
@@ -111,7 +111,7 @@ for BAG in "${BAGS[@]}"; do
       continue
     fi
   else
-    DISPLAY= ros2 run test_pipeline replay_node src/config/standard3.yaml --ros-args \
+    DISPLAY= WAYLAND_DISPLAY= ros2 run test_pipeline replay_node src/config/standard3.yaml --ros-args \
       -p diag_csv:="$csv" -p bullet_speed:=22.0 -p use_dynamic_roi:=true \
       -p legacy_rgb_bag:=$legacy > "$log" 2>&1 &
     rpid=$!

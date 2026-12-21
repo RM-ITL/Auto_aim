@@ -2,6 +2,7 @@
 #define UTILS__DRAW_TOOLS_HPP
 
 #include <cmath>
+#include <cstdlib>
 #include <opencv2/opencv.hpp>
 #include <string>
 #include <vector>
@@ -10,6 +11,17 @@
 
 namespace utils
 {
+
+/// 判断当前进程是否存在可用的图形显示环境（X11 DISPLAY 或 Wayland WAYLAND_DISPLAY）。
+inline bool has_usable_display()
+{
+    const char* display = std::getenv("DISPLAY");
+    if (display != nullptr && display[0] != '\0') {
+        return true;
+    }
+    const char* wayland = std::getenv("WAYLAND_DISPLAY");
+    return wayland != nullptr && wayland[0] != '\0';
+}
 
 // 定义标准颜色方案
 namespace colors {

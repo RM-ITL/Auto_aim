@@ -9,20 +9,18 @@
 namespace armor_auto_aim {
 
 Detector::Detector(const app_config::DetectorConfig & config){
+    detector_type_ = config.yolo_name;
+    utils::logger()->info("[Detector] yolo.yolo_name     = {}", detector_type_);
+
+    if (detector_type_ != "yolov5") {
+        initialized_ = false;
+        throw std::invalid_argument(
+            "不支持的 yolo_name: '" + detector_type_ + "'（当前仅支持 \"yolov5\"）");
+    }
+
     try {
-        detector_type_ = config.yolo_name;
-        utils::logger()->info("[Detector] yolo.yolo_name     = {}", detector_type_);
-
-        // 根据配置创建对应的检测器
-        if (detector_type_ == "yolov5") {
-            detector_ = std::make_unique<YOLOV5Detector>(config, debug_);
-            utils::logger()->info("使用YOLOv5检测器");
-        } else {
-            // 默认使用YOLO11
-            detector_ = std::make_unique<YOLO11Detector>(config.yolo11, debug_);
-            utils::logger()->info("使用YOLO11检测器");
-        }
-
+        detector_ = std::make_unique<YOLOV5Detector>(config, debug_);
+        utils::logger()->info("使用YOLOv5检测器");
         initialized_ = true;
     } catch (const std::exception& e) {
         initialized_ = false;
@@ -34,12 +32,9 @@ Detector::~Detector() = default;
 
 void Detector::set_debug(bool debug) {
     debug_ = debug;
-    // 使用std::visit来调用对应检测器的setDebug方法
-    std::visit([debug](auto& detector) {
-        if (detector) {
-            detector->setDebug(debug);
-        }
-    }, detector_);
+    if (detector_) {
+        detector_->setDebug(debug);
+    }
 }
 
 std::vector<Armor> Detector::detect(const cv::Mat& image, [[maybe_unused]] cv::Mat* annotated_image) {
@@ -50,17 +45,12 @@ std::vector<Armor> Detector::detect(
     const cv::Mat& image, const std::optional<cv::Point2f>& roi_center_hint,
     [[maybe_unused]] cv::Mat* annotated_image,
     std::optional<Color> target_color) {
-    if (!initialized_) {
+    if (!initialized_ || !detector_) {
         throw std::runtime_error("装甲检测模块未初始化");
     }
 
     int current_frame = frame_count_;
-    auto armors = std::visit([&image, &roi_center_hint, current_frame, target_color](auto& detector) -> std::vector<Armor> {
-        if (detector) {
-            return detector->detect(image, roi_center_hint, current_frame, target_color);
-        }
-        return std::vector<Armor>();
-    }, detector_);
+    auto armors = detector_->detect(image, roi_center_hint, current_frame, target_color);
 
     frame_count_++;
 

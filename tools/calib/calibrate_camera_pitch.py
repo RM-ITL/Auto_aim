@@ -23,10 +23,12 @@
 """
 import argparse
 import csv
+from datetime import datetime, timezone
 import math
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import numpy as np
 
@@ -233,6 +235,46 @@ def load_from_bag(bag_path: str, topic: str = "/target", include_outpost: bool =
     return np.asarray(ds, dtype=float), np.asarray(zs, dtype=float), meta_notes
 
 
+def detect_git_rev() -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=Path(__file__).resolve().parent,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        return out if out else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _validate_finite_floats(obj, path: str = "report") -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _validate_finite_floats(v, f"{path}.{k}")
+    elif isinstance(obj, (list, tuple)):
+        for idx, v in enumerate(obj):
+            _validate_finite_floats(v, f"{path}[{idx}]")
+    elif isinstance(obj, (float, np.floating)):
+        if not math.isfinite(float(obj)):
+            raise ValueError(f"标定报告包含非有限浮点数值: {path}={obj}")
+
+
+def save_report_yaml(report_path: str, payload: dict) -> None:
+    import yaml
+
+    if not report_path or not report_path.strip():
+        raise ValueError("标定报告输出路径不能为空")
+    _validate_finite_floats(payload)
+
+    path = Path(report_path)
+    if path.parent and str(path.parent) != ".":
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        yaml.safe_dump(payload, f, sort_keys=False, allow_unicode=True)
+
+
 def load_r_c2g_from_yaml(yaml_path: str) -> np.ndarray:
     import yaml
 
@@ -253,6 +295,7 @@ def main(argv=None):
     ap.add_argument("--include-outpost", action="store_true", help="是否包含 outpost 样本（默认排除）")
     ap.add_argument("--yaml", help="可选：传入当前车型配置文件，自动计算修正后的 R_camera_to_gimbal")
     ap.add_argument("--force", action="store_true", help="即使未通过可辨识性体检，也强制打印候选 R_camera_to_gimbal")
+    ap.add_argument("--save-report", help="可选：将标定证据报告写入指定 YAML 文件")
     args = ap.parse_args(argv)
 
     meta_notes = []
@@ -317,6 +360,7 @@ def main(argv=None):
 
     print(sub_sep)
     print("【3. 候选外参矩阵与操作说明】")
+    candidate_r_flat = None
     if args.yaml:
         if res["identifiable"] or args.force:
             try:
@@ -325,7 +369,8 @@ def main(argv=None):
                 print(f"[ERROR] 读取 YAML 失败 ({args.yaml}): {exc}", file=sys.stderr)
                 return 1
             r_new = rotation_y(res["delta_ry_rad"]) @ r_old
-            flat = ", ".join(f"{v:.8f}" for v in r_new.reshape(-1))
+            candidate_r_flat = [float(v) for v in r_new.reshape(-1)]
+            flat = ", ".join(f"{v:.8f}" for v in candidate_r_flat)
             tag = "（注意：已通过 --force 强制输出，请务必复核上方 [WARN]！）" if not res["identifiable"] else ""
             print(f"  候选 Solver.coord_converter.rotation_matrix_camera_to_gimbal.data{tag}:")
             print(f"    [{flat}]")
@@ -340,6 +385,47 @@ def main(argv=None):
     print("    2) 修正公式：R_c2g_new = Ry(delta_ry) @ R_c2g_old（改的是相机相对云台的外参，不是 Planner.pitch_offset）。")
     print("    3) 验收闭环：写入 YAML 前须先用远近静靶或 5 姿态法复核；改完外参后再实弹标定 Planner.pitch_offset。")
     print(sep)
+
+    if args.save_report is not None:
+        if not args.save_report.strip():
+            print("[ERROR] --save-report 输出路径不能为空", file=sys.stderr)
+            return 1
+        total_raw = int(len(d))
+        samples_used = int(res["n"])
+        report_doc = {
+            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tool": "calibrate_camera_pitch",
+            "git_rev": detect_git_rev(),
+            "input_source": src_label,
+            "samples_used": samples_used,
+            "samples_rejected": max(0, total_raw - samples_used),
+            "metrics": {
+                "d_min_m": float(res["d_min_m"]),
+                "d_max_m": float(res["d_max_m"]),
+                "d_span_p5_p95_m": float(res["d_span_p5_p95_m"]),
+                "std_before_mm": float(res["std_before_mm"]),
+                "std_after_mm": float(res["std_after_mm"]),
+                "mad_after_mm": float(res["mad_after_mm"]),
+                "var_reduction_r2": float(res["var_reduction_r2"]),
+                "se_deg": float(res["se_deg"]),
+            },
+            "result": {
+                "identifiable": bool(res["identifiable"]),
+                "delta_ry_deg": float(res["delta_ry_deg"]),
+                "delta_ry_rad": float(res["delta_ry_rad"]),
+                "z_mean_before_m": float(res["z_mean_before_m"]),
+                "z_mean_after_m": float(res["z_mean_after_m"]),
+                "warnings": list(res["warnings"]),
+            },
+        }
+        if candidate_r_flat is not None:
+            report_doc["result"]["candidate_r_camera_to_gimbal"] = candidate_r_flat
+        try:
+            save_report_yaml(args.save_report, report_doc)
+            print(f"[CALIB-PITCH] 已落盘标定证据报告: {args.save_report}")
+        except Exception as exc:
+            print(f"[ERROR] 写入标定报告失败 ({args.save_report}): {exc}", file=sys.stderr)
+            return 1
     return 0
 
 

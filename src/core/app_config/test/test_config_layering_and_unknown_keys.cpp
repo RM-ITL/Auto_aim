@@ -49,7 +49,7 @@ void write_file(const fs::path & path, const std::string & content)
 void test_zero_unknown_keys_on_all_repo_configs(const fs::path & config_dir)
 {
   const std::vector<std::string> files = {
-    "sentry.yaml", "standard3.yaml", "hero.yaml", "standard4.yaml",
+    "base_common.yaml", "sentry.yaml", "standard3.yaml", "hero.yaml", "standard4.yaml",
     "uav.yaml", "sim.yaml", "config.yaml", "dart.yaml", "usb_camera.yaml",
   };
   for (const auto & name : files) {

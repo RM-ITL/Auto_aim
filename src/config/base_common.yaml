@@ -1,0 +1,151 @@
+# ===================================================================================
+# base_common.yaml
+#
+# 实车配置公共算法基线（由 standard3 / sentry / hero / uav / config 通过
+# `extends: "base_common.yaml"` 继承，各单车 YAML 仅保留硬件与车端差异覆写）。
+#
+# 约定与边界：
+#   1. CalibParam、camera、Solver.coord_converter、Gimbal 严禁放入本文件：
+#      - CalibParam.INTRI.Camera 为 YAML Sequence（深合并按整组覆写而非按 profile 合并）；
+#      - 相机/镜头/手眼外参/串口波特率与时延偏移均属单车强绑定参数。
+#   2. sim.yaml / dart.yaml / usb_camera.yaml 保持独立，不继承本文件。
+#   3. 车端差异项与单车标定/调参旋钮（如 enemy_color、Traditional_Detector.threshold、
+#      delay_time、shoot_delay、air_drag_k、max_track_spin_omega、yaw/pitch_offset、
+#      use_uv_observation、英雄 42mm 弹速窗、Base_Hit 等）须在对应单车 YAML 中显式配置。
+# ===================================================================================
+
+# -----------------------------------------------------------------------------------
+# 神经网络识别公共参数
+# -----------------------------------------------------------------------------------
+yolo:
+  yolo_name: "yolov5"  # 仅支持 "yolov5"
+  yolov5_model_path: "src/model/yolov5.xml"
+  device: "CPU"        # 可选: CPU, GPU, MYRIAD
+  score_threshold: 0.7 # 初步筛选低置信度框
+  nms_threshold: 0.3   # 去除重叠框
+  use_traditional: true
+
+# -----------------------------------------------------------------------------------
+# 传统方法识别参数（二值化 threshold 与单车曝光绑定，由各单车 YAML 显式配置）
+# -----------------------------------------------------------------------------------
+Traditional_Detector:
+  max_angle_error: 45        # degree，灯条最大角度误差
+  min_lightbar_ratio: 1.5    # 灯条最小宽高比
+  max_lightbar_ratio: 20     # 灯条最大宽高比
+  min_lightbar_length: 8     # 灯条的最小长度像素
+  min_armor_ratio: 1         # 装甲板最小宽高比
+  max_armor_ratio: 5         # 装甲板的最大宽高比
+  max_side_ratio: 1.5        # 左右灯条的长度比上限
+  max_rectangular_error: 20  # degree，装甲板最大矩形度角度误差
+  enable_pca_subpixel: false # true 时对胜出双灯条启用灰度加权二阶矩亚像素端点精修
+
+# -----------------------------------------------------------------------------------
+# 数字分类器参数
+# -----------------------------------------------------------------------------------
+Classifier:
+  classify_model: "src/model/tiny_resnet.onnx"
+  min_confidence: 0.8        # 分类器的最小置信度
+
+# -----------------------------------------------------------------------------------
+# DM_IMU 公共默认配置
+# -----------------------------------------------------------------------------------
+DM_IMU:
+  imu_com_port: "/dev/ttyACM1"
+  baud: 921600
+  publish_rate: 333  # Hz
+
+# -----------------------------------------------------------------------------------
+# Tracker 公共基线参数（enemy_color 等单车项在各车 YAML 中覆写）
+# -----------------------------------------------------------------------------------
+Tracker:
+  # 跟踪状态机参数
+  min_detect_count: 3               # 最小检测次数
+  max_temp_lost_count: 10           # 普通目标的最大临时丢失容忍度
+  outpost_max_temp_lost_count: 30   # 前哨站的最大临时丢失容忍度
+  # 前哨站特化参数（120 fps 下 6 帧约 50 ms，既远短于 600–800 ms 可见窗又抑制 3 帧模糊误分类）
+  outpost_min_detect_count: 6       # 前哨站的最小检测次数
+  outpost_detect_fail_tolerance: 8  # 前哨站在 detecting 状态允许的连续失败帧数
+  # 单板观测模式参数
+  single_plate_threshold: 50        # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
+  omega_threshold: 0.5              # rad/s，角速度低于此值时才允许进入单板模式
+  single_plate_debug: false         # 单板调试：跳过普通目标 r/l 发散和 NIS 重置
+  # uv 像素观测（默认关闭；打开后 EKF 观测改为去畸变四角点 8D/9D 像素 uv 观测）
+  use_uv_observation: false         # 默认关闭；去畸变四角点 8D/9D 像素 uv 观测开关
+  uv_pixel_std: 6.0                 # uv 观测噪声标准差(px)，R = uv_pixel_std²·I
+  radius_min: 0.10                  # 状态 clamp：半径下界(m)
+  radius_max: 0.40                  # 状态 clamp：半径上界(m)
+  uv_jacobian_analytic: true        # uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍)
+  # 双模型目标跟踪参数
+  dual_model_enabled: true
+  model_switch_low_omega: 0.4
+  model_switch_high_omega: 0.8
+  model_switch_debounce_frames: 5
+  model_switch_cooldown_frames: 10
+  inactive_resync_interval_frames: 15
+  inactive_max_stale_frames: 60
+  vehicle_model_min_confidence: 0.4
+  armor_model_min_confidence: 0.5
+  vehicle_nis_fail_rate_threshold: 0.4
+  armor_nis_fail_rate_threshold: 0.4
+  switch_max_xy_jump: 0.15
+  switch_max_yaw_jump: 0.20
+  switch_blend_frames: 3
+  # h 过程噪声与上限
+  q_h: 0.12                         # h 过程噪声谱密度(m²/s)，Q(10,10)=q_h*|dt|
+  max_var_h: 0.01                   # P_h 上限，对应 σ_h=0.1m
+  # 按可观测性切单板
+  unobs_timeout: 1.0                # s，另一类槽位(0/2 vs 1/3)连续未观测超过此时间切单板
+  geom_var_threshold: 0.04          # P_r/P_l 低于此值才记为可靠几何
+  radius_margin: 0.05               # m，r 或 r+l 距发散边界(0.05,0.5)小于此值即降级
+  vehicle_nis_warn_rate: 0.25       # 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
+  # 单板模式关联门限
+  single_assoc_max_xy: 0.15         # m
+  single_assoc_max_yaw: 0.40        # rad
+  # 同号多车空间隔离、建轨物理包围与时间制 temp_lost 默认参数
+  max_same_id_center_dist_m: 1.2    # m，同号装甲板归属本车的最大允许车心距离
+  max_init_distance_m: 10.0         # m，新建轨最大物理距离门控
+  init_z_min_m: -1.5                # m，新建轨世界系 Z 下界
+  init_z_max_m: 2.0                 # m，新建轨世界系 Z 上界
+  max_temp_lost_time: 0.0           # s，0.0 沿用帧计数；>0.0 按单调图像时间戳判 temp_lost 超时
+
+# -----------------------------------------------------------------------------------
+# Shooter 公共默认
+# -----------------------------------------------------------------------------------
+Shooter:
+  judge_distance: 2  # 距离判断阈值 (m)
+
+# -----------------------------------------------------------------------------------
+# Planner 公共 MPC 默认（单车延迟/发弹延迟/风阻/偏置/加速度上限在各车 YAML 中显式配置）
+#
+# planner 调参速查：
+#   | 参数              | 作用         | 调节方向 | 目的            |
+#   |-------------------|--------------|----------|-----------------|
+#   | fire_thresh       | 开火阈值     | ↓ 减小   | 给PID误差留余量 |
+#   | max_yaw/pitch_acc | 加速度限制   | ↓ 减小   | 轨迹更平滑      |
+#   | Q                 | 位置跟踪权重 | ↓ 减小   | 不那么急于跟踪  |
+#   | R                 | 控制平滑权重 | ↑ 增大   | 输出更平滑      |
+#   | delay_time        | 预测提前量   | ↑ 增大   | 补偿PID延迟     |
+# -----------------------------------------------------------------------------------
+Planner:
+  Q_yaw: [9e6, 0]    # 状态权重矩阵 Q 对角线：[位置权重, 速度权重]
+  R_yaw: [1]
+  Q_pitch: [9e6, 0]
+  R_pitch: [1]
+  decision_speed: 7  # rad/s，高低速判断阈值，大于此值为高速目标
+  # 17mm 弹丸默认弹速合法窗与兜底值（m/s；42mm 英雄在 hero.yaml 中覆写）
+  bullet_speed_min: 10.0
+  bullet_speed_max: 28.0
+  bullet_speed_default: 22.0
+
+# -----------------------------------------------------------------------------------
+# 视频离线回放默认
+# -----------------------------------------------------------------------------------
+Video:
+  video_path: "test/demo.mp4"
+
+# -----------------------------------------------------------------------------------
+# 打符兼容顶层参数
+# -----------------------------------------------------------------------------------
+buff_model: "src/model/yolo11_buff_int8.xml"
+fire_gap_time: 0.700  # s
+predict_time: 0.120   # s

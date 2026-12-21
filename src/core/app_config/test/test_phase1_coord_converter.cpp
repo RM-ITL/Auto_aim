@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "app_config/app_config.hpp"
+#include "app_config/validator.hpp"
 #include <yaml-cpp/yaml.h>
 
 namespace
@@ -65,7 +66,7 @@ int main()
   }
 
   const auto src_yaml = repo_root / "src/config/standard3.yaml";
-  const auto yaml = YAML::LoadFile(src_yaml.string());
+  const auto yaml = app_config::load_merged_yaml(src_yaml.string());
   if (yaml["t_camera_to_gimbal"]) {
     return fail("standard3.yaml still has root t_camera_to_gimbal");
   }

@@ -16,7 +16,6 @@
 
 #include "app_config/app_config.hpp"
 #include "app_config/validator.hpp"
-#include "yaml.hpp"
 
 namespace
 {
@@ -114,7 +113,7 @@ LoadedConfig load_config(const std::filesystem::path & repo_root, const std::str
   LoadedConfig loaded;
   loaded.file = file;
   loaded.cfg = app_config::AppConfig::load(yaml_path.string());
-  loaded.root = utils::load(yaml_path.string());
+  loaded.root = app_config::load_merged_yaml(yaml_path.string());
   return loaded;
 }
 
@@ -254,17 +253,6 @@ int assert_common_rule_rejections(const LoadedConfig & standard3)
   }
   if (const int ret = expect_rejects(standard3, "planner.max_pitch_acc", [](auto & cfg) {
         cfg.planner.max_pitch_acc = -1.0;
-      })) {
-    return ret;
-  }
-
-  if (const int ret = expect_rejects(standard3, "aimer.comming_angle", [](auto & cfg) {
-        cfg.aimer.comming_angle = 0.0;
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(standard3, "aimer.leaving_angle", [](auto & cfg) {
-        cfg.aimer.leaving_angle = -1.0;
       })) {
     return ret;
   }
@@ -437,6 +425,59 @@ int assert_common_rule_rejections(const LoadedConfig & standard3)
       })) {
     return ret;
   }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.max_same_id_center_dist_m", [](auto & cfg) {
+          cfg.tracker.max_same_id_center_dist_m = 0.0;
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.max_same_id_center_dist_m", [](auto & cfg) {
+          cfg.tracker.max_same_id_center_dist_m = std::numeric_limits<double>::infinity();
+        })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_init_distance_m", [](auto & cfg) {
+        cfg.tracker.max_init_distance_m = -1.0;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_init_distance_m", [](auto & cfg) {
+        cfg.tracker.max_init_distance_m = std::numeric_limits<double>::infinity();
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.init_z_min_m", [](auto & cfg) {
+        cfg.tracker.init_z_min_m = std::numeric_limits<double>::quiet_NaN();
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.init_z_max_m", [](auto & cfg) {
+        cfg.tracker.init_z_max_m = std::numeric_limits<double>::quiet_NaN();
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.init_z_max_m", [](auto & cfg) {
+        cfg.tracker.init_z_max_m = cfg.tracker.init_z_min_m;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_temp_lost_time", [](auto & cfg) {
+        cfg.tracker.max_temp_lost_time = -0.01;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "tracker.max_temp_lost_time", [](auto & cfg) {
+        cfg.tracker.max_temp_lost_time = std::numeric_limits<double>::infinity();
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(
+        standard3, "tracker.auto_enemy_color_from_referee", [](auto & cfg) {
+          cfg.tracker.auto_enemy_color_from_referee = true;
+        })) {
+    return ret;
+  }
 
   if (const int ret = expect_rejects(standard3, "classifier.min_confidence", [](auto & cfg) {
         cfg.detector.classifier.min_confidence = 2.0;
@@ -484,72 +525,6 @@ int assert_common_rule_rejections(const LoadedConfig & standard3)
   return 0;
 }
 
-int assert_aim_planner_rules(const LoadedConfig & hero, const LoadedConfig & standard3)
-{
-  if (const int ret = assert_empty(
-        app_config::validate_collect_errors(hero.cfg, hero.root),
-        "hero aim_planner positive baseline")) {
-    return ret;
-  }
-
-  if (const int ret = expect_rejects(hero, "aim_planner.Q_yaw", [](auto & cfg) {
-        cfg.aim_planner.Q_yaw = {1.0};
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.R_yaw", [](auto & cfg) {
-        cfg.aim_planner.R_yaw = {1.0, 2.0};
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.Q_pitch", [](auto & cfg) {
-        cfg.aim_planner.Q_pitch = {1.0};
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.R_pitch", [](auto & cfg) {
-        cfg.aim_planner.R_pitch = {1.0, 2.0};
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.max_yaw_acc", [](auto & cfg) {
-        cfg.aim_planner.max_yaw_acc = 0.0;
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.max_pitch_acc", [](auto & cfg) {
-        cfg.aim_planner.max_pitch_acc = -1.0;
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.window_angle", [](auto & cfg) {
-        cfg.aim_planner.window_angle = -1.0;
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.omega_threshold", [](auto & cfg) {
-        cfg.aim_planner.omega_threshold = 0.0;
-      })) {
-    return ret;
-  }
-  if (const int ret = expect_rejects(hero, "aim_planner.armor_hysteresis", [](auto & cfg) {
-        cfg.aim_planner.armor_hysteresis = -1.0;
-      })) {
-    return ret;
-  }
-
-  if (standard3.cfg.aim_planner.window_angle != 0.0) {
-    return fail("standard3 aim_planner.window_angle expected default 0");
-  }
-  const auto standard3_errors = app_config::validate_collect_errors(standard3.cfg, standard3.root);
-  if (const int ret = assert_not_contains(
-        standard3_errors, "aim_planner.",
-        "standard3 must not validate absent AimPlanner fields")) {
-    return ret;
-  }
-  return 0;
-}
-
 int assert_dart_and_light_rules(const LoadedConfig & dart, const LoadedConfig & standard3)
 {
   const auto dart_errors = app_config::validate_collect_errors(dart.cfg, dart.root);
@@ -558,9 +533,7 @@ int assert_dart_and_light_rules(const LoadedConfig & dart, const LoadedConfig & 
   }
   for (const auto & absent_field : {
       std::string{"planner."},
-      std::string{"aim_planner."},
       std::string{"tracker."},
-      std::string{"aimer."},
       std::string{"shooter."},
       std::string{"dm_imu."},
       std::string{"detector.yolo"},
@@ -623,19 +596,18 @@ yolo:
 
   {
     auto cfg = minimal_valid_cfg();
-    cfg.detector.yolo_name = "yolo11";
-    cfg.detector.yolo11.min_confidence = 0.5;
+    cfg.detector.yolov5.min_confidence = 0.5;
     const auto root = YAML::Load(R"yaml(
 yolo:
   yolo_name: "yolo11"
 )yaml");
-    if (const int ret = assert_empty(
-          app_config::validate_collect_errors(cfg, root),
-          "synthetic yolo11 positive baseline")) {
+    if (const int ret = expect_synthetic_rejects(cfg, root, "detector.yolo_name", [](auto & bad) {
+          bad.detector.yolo_name = "yolo11";
+        })) {
       return ret;
     }
-    if (const int ret = expect_synthetic_rejects(cfg, root, "detector.yolo11.min_confidence", [](auto & bad) {
-          bad.detector.yolo11.min_confidence = 2.0;
+    if (const int ret = expect_synthetic_rejects(cfg, root, "detector.yolo_name", [](auto & bad) {
+          bad.detector.yolo_name = "yolov5_typo";
         })) {
       return ret;
     }
@@ -720,6 +692,46 @@ int assert_camera_resolution_rules(const LoadedConfig & standard3)
     }
   }
 
+  // HikCamera 白平衡枚举与比值范围校验
+  for (const char * mode : {"off", "once", "continuous"}) {
+    auto cfg = standard3.cfg;
+    cfg.camera.hik.balance_white_auto = mode;
+    cfg.camera.hik.balance_ratio_red = 0;
+    cfg.camera.hik.balance_ratio_green = 1024;
+    cfg.camera.hik.balance_ratio_blue = 4095;
+    cfg.camera.hik.allow_aspect_distortion = false;
+    if (const int ret = assert_empty(
+          app_config::validate_collect_errors(cfg, standard3.root),
+          std::string("hik valid balance_white_auto=") + mode)) {
+      return ret;
+    }
+  }
+  if (const int ret = expect_rejects(standard3, "camera.hik.balance_white_auto", [](auto & cfg) {
+        cfg.camera.hik.balance_white_auto = "auto";
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "camera.hik.balance_ratio_red", [](auto & cfg) {
+        cfg.camera.hik.balance_ratio_red = -1;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "camera.hik.balance_ratio_red", [](auto & cfg) {
+        cfg.camera.hik.balance_ratio_red = 4096;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "camera.hik.balance_ratio_green", [](auto & cfg) {
+        cfg.camera.hik.balance_ratio_green = -5;
+      })) {
+    return ret;
+  }
+  if (const int ret = expect_rejects(standard3, "camera.hik.balance_ratio_blue", [](auto & cfg) {
+        cfg.camera.hik.balance_ratio_blue = 5000;
+      })) {
+    return ret;
+  }
+
   return 0;
 }
 
@@ -757,16 +769,12 @@ int main()
   }
 
   const auto standard3 = load_config(repo_root, "standard3.yaml");
-  const auto hero = load_config(repo_root, "hero.yaml");
   const auto dart = load_config(repo_root, "dart.yaml");
 
   if (const int ret = assert_all_configs_pass(repo_root)) {
     return ret;
   }
   if (const int ret = assert_common_rule_rejections(standard3)) {
-    return ret;
-  }
-  if (const int ret = assert_aim_planner_rules(hero, standard3)) {
     return ret;
   }
   if (const int ret = assert_dart_and_light_rules(dart, standard3)) {

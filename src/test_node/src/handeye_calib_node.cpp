@@ -23,6 +23,7 @@
 
 #include "app_config/app_config.hpp"
 #include "calibration_common.hpp"
+#include "draw_tools.hpp"
 #include "logger.hpp"
 #include "math_tools.hpp"
 
@@ -524,6 +525,7 @@ struct Options
   double max_reproj_error{1.5};  // PnP 重投影误差闸门(px)，超过丢弃该帧
   double ambiguity_ratio{1.5};   // IPPE 次优/最优重投影误差比，低于此视为高二义性丢弃
   double ba_huber_delta{1.0};     // BA 像素残差 Huber 阈值(px)，<=0 时不用鲁棒核
+  std::string save_report_path;
 };
 
 class HandeyeCalibApp
@@ -542,6 +544,12 @@ public:
 
   int run()
   {
+    if (opt_.show_detection && !utils::has_usable_display()) {
+      utils::logger()->warn(
+        "[HandeyeCalib] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，已自动关闭 --show 调试窗口");
+      opt_.show_detection = false;
+    }
+
 #ifdef HANDEYE_WITH_CERES
     utils::logger()->info("[HandeyeCalib] build: BA support = ON (Ceres {})", CERES_VERSION_STRING);
 #else
@@ -770,6 +778,36 @@ public:
         "rotation_max_deg={:.6f} translation_mean_mm={:.6f} translation_max_mm={:.6f}",
         opt_.input_folder, stats.sample_count, stats.rotation_mean_deg, stats.rotation_max_deg,
         stats.translation_mean_mm, stats.translation_max_mm);
+      if (!opt_.save_report_path.empty()) {
+        const int total_samples = static_cast<int>(sample_paths.size());
+        YAML::Node doc;
+        doc["timestamp_utc"] = calibration::current_utc_iso8601();
+        doc["tool"] = "handeye_calib_node";
+        doc["git_rev"] = calibration::detect_git_rev();
+        doc["input_source"] = opt_.input_folder;
+        doc["mode"] = opt_.mode;
+        doc["verify_only"] = true;
+        doc["samples_used"] = success_count;
+        doc["samples_rejected"] = total_samples - success_count;
+        doc["samples_total"] = total_samples;
+
+        YAML::Node metrics;
+        metrics["board_to_world_rotation_mean_deg"] = stats.rotation_mean_deg;
+        metrics["board_to_world_rotation_max_deg"] = stats.rotation_max_deg;
+        metrics["board_to_world_translation_mean_mm"] = stats.translation_mean_mm;
+        metrics["board_to_world_translation_max_mm"] = stats.translation_max_mm;
+        doc["metrics"] = metrics;
+
+        YAML::Node result;
+        result["lens"] = app_config_.camera.lens;
+        result["rotation_matrix_camera_to_gimbal"] =
+          calibration::eigen_matrix_to_row_major_vector(r_camera_to_gimbal);
+        result["t_camera_to_gimbal_m"] =
+          calibration::eigen_vector_to_std(t_camera_to_gimbal_m);
+        doc["result"] = result;
+
+        calibration::write_yaml_report(opt_.save_report_path, doc);
+      }
       return 0;
     }
 
@@ -873,7 +911,7 @@ public:
     const Eigen::Vector3d t_camera_to_gimbal_m = t_camera_to_gimbal_mm / 1e3;
 
     // P4: 残差/一致性报告。
-    report_board_to_world_consistency(
+    const auto consistency_stats = report_board_to_world_consistency(
       r_gripper_to_base_list, r_target_to_cam_list, t_target_to_cam_list, r_camera_to_gimbal_cv,
       t_camera_to_gimbal_cv);
     if (opt_.mode != "robotworld") {
@@ -899,6 +937,52 @@ public:
                    r_camera_to_gimbal, r_gimbal_to_imu, t_camera_to_gimbal_m,
                    r_board_to_world, t_board_to_world_m, provenance.str())
               << std::endl;
+
+    if (!opt_.save_report_path.empty()) {
+      const int total_samples = static_cast<int>(sample_paths.size());
+      YAML::Node doc;
+      doc["timestamp_utc"] = calibration::current_utc_iso8601();
+      doc["tool"] = "handeye_calib_node";
+      doc["git_rev"] = calibration::detect_git_rev();
+      doc["input_source"] = opt_.input_folder;
+      doc["mode"] = opt_.mode;
+      doc["verify_only"] = false;
+      doc["samples_used"] = success_count;
+      doc["samples_rejected"] = total_samples - success_count;
+      doc["samples_total"] = total_samples;
+
+      YAML::Node rejected;
+      rejected["pnp_failed"] = pnp_fail_count;
+      rejected["high_ambiguity"] = ambiguous_count;
+      rejected["reproj_gated"] = gated_count;
+      doc["rejected_breakdown"] = rejected;
+
+      YAML::Node metrics;
+      metrics["board_to_world_rotation_mean_deg"] = consistency_stats.rotation_mean_deg;
+      metrics["board_to_world_rotation_max_deg"] = consistency_stats.rotation_max_deg;
+      metrics["board_to_world_translation_mean_mm"] = consistency_stats.translation_mean_mm;
+      metrics["board_to_world_translation_max_mm"] = consistency_stats.translation_max_mm;
+      metrics["ba_attempted"] = ba_result.attempted;
+      metrics["ba_applied"] = ba_result.applied;
+      metrics["ba_status"] = ba_result.status;
+      if (ba_result.applied) {
+        metrics["ba_before_reproj_mean_px"] = ba_result.before_reproj.mean_px;
+        metrics["ba_after_reproj_mean_px"] = ba_result.after_reproj.mean_px;
+        metrics["ba_after_reproj_max_px"] = ba_result.after_reproj.max_px;
+      }
+      doc["metrics"] = metrics;
+
+      YAML::Node result;
+      result["lens"] = app_config_.camera.lens;
+      result["provenance"] = provenance.str();
+      result["rotation_matrix_camera_to_gimbal"] =
+        calibration::eigen_matrix_to_row_major_vector(r_camera_to_gimbal);
+      result["t_camera_to_gimbal_m"] =
+        calibration::eigen_vector_to_std(t_camera_to_gimbal_m);
+      doc["result"] = result;
+
+      calibration::write_yaml_report(opt_.save_report_path, doc);
+    }
     return 0;
   }
 
@@ -928,9 +1012,19 @@ int main(int argc, char ** argv)
     "{max-reproj-error| 1.5   | PnP 重投影误差闸门(px)，超过丢弃该帧}"
     "{ambiguity-ratio | 1.5   | IPPE 次优/最优重投影误差比，低于此视为高二义性丢弃}"
     "{ba-max-iter     | 80    | BA 最大迭代次数}"
-    "{ba-huber-delta  | 1.0   | BA 像素残差 Huber 阈值(px)，<=0 表示不用鲁棒核}";
+    "{ba-huber-delta  | 1.0   | BA 像素残差 Huber 阈值(px)，<=0 表示不用鲁棒核}"
+    "{save-report     |       | 可选：将标定证据报告写入指定 YAML 文件}";
 
-  cv::CommandLineParser cli(argc, argv, keys);
+  std::vector<char *> filtered_argv;
+  std::string save_report_path;
+  try {
+    save_report_path = calibration::extract_save_report_arg(argc, argv, filtered_argv);
+  } catch (const std::exception & e) {
+    utils::logger()->error("[HandeyeCalib] 命令行参数错误: {}", e.what());
+    return 1;
+  }
+
+  cv::CommandLineParser cli(static_cast<int>(filtered_argv.size()), filtered_argv.data(), keys);
   if (cli.has("help")) {
     cli.printMessage();
     return 0;
@@ -952,6 +1046,7 @@ int main(int argc, char ** argv)
   options.ambiguity_ratio = cli.get<double>("ambiguity-ratio");
   options.ba_max_iterations = cli.get<int>("ba-max-iter");
   options.ba_huber_delta = cli.get<double>("ba-huber-delta");
+  options.save_report_path = save_report_path;
 
   try {
     Application::HandeyeCalibApp app(app_config::AppConfig::load(config_path), std::move(options));

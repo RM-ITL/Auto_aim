@@ -27,7 +27,7 @@ int main(int argc, char ** argv)
           legacy.tracker.model_switch_cooldown_time == 0.0 &&
           legacy.tracker.single_observation_time == 0.0 && legacy.tracker.switch_blend_time == 0.0,
           "missing seconds preserve legacy timing");
-    auto root = YAML::LoadFile(argv[1]);
+    auto root = app_config::load_merged_yaml(argv[1]);
     root["Tracker"]["single_observation_time"] = 0.9;
     root["Tracker"]["model_switch_debounce_time"] = 0.23;
     root["Tracker"]["model_switch_cooldown_time"] = 0.45;

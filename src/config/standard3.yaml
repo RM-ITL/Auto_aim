@@ -1,3 +1,5 @@
+extends: "base_common.yaml"
+
 CalibParam:  
   # 内参校准参数（已更新）
   INTRI:
@@ -52,7 +54,7 @@ CalibParam:
                     - -0.0035685183642176046
                     - 0.002876545526120485
                     - -0.594006385480322
-  
+
 
 ## 老步兵——摆臂
 
@@ -67,51 +69,19 @@ camera:
     fps: 120.0
     target_width: 1280
     target_height: 1024
+    hardware_roi: false
     image_topic: "image_topic"
     vid_pid: "2bdf:0283"  # MindVision相机的VID:PID
 
-# 神经网络识别参数
+# 神经网络识别单车覆写（其余公共项继承自 base_common.yaml）
 yolo:
-  yolo_name: "yolov5"  # 可选: "yolo11", "yolov5"
-  yolo11_model_path: "src/model/yolo11.xml"
-  yolov5_model_path: "src/model/yolov5.xml"
-  # 推理设备
-  device: "CPU"  # 可选: CPU, GPU, MYRIAD
-  enemy_color: "red"  # 须与 Tracker.enemy_color 一致（实际生效真源为 Tracker.enemy_color）
-  # 检测阈值
-  min_confidence: 0.6   # 最终过滤
-  score_threshold: 0.7  # 初步筛选低置信度框
-  nms_threshold: 0.3    # 去除重叠框
-  use_traditional: true
+  enemy_color: "red"   # 须与 Tracker.enemy_color 一致（实际生效真源为 Tracker.enemy_color）
+  min_confidence: 0.6  # 最终过滤
 
-
-# 传统方法识别参数：
-# 参数解析
+# 传统方法识别单车旋钮（与本车相机曝光绑定，其余几何门限继承自 base_common.yaml）
 Traditional_Detector:
-  threshold: 150  # 固定阈值二值化的阈值
-  max_angle_error: 45 # degree，灯条最大角度误差
-  min_lightbar_ratio: 1.5 # 灯条最小宽高比
-  max_lightbar_ratio: 20  # 灯条最大宽高比
-  min_lightbar_length: 8  # 灯条的最小长度像素
-  min_armor_ratio: 1      # 装甲板最小宽高比
-  max_armor_ratio: 5      # 装甲板的最大宽高比
-  max_side_ratio: 1.5     # 左右灯条的长度比上限
-  max_rectangular_error: 20 # degree，最大灯条的长度比上限
+  threshold: 150       # 固定阈值二值化的阈值
 
-Classifier:
-  classify_model: "src/model/tiny_resnet.onnx"
-  min_confidence: 0.8     # 分类器的最小置信度
-
-
-# DM_IMU相关配置
-DM_IMU:
-  # 串口配置
-  imu_com_port: "/dev/ttyACM1"
-  baud: 921600
-
-  # 发布频率相关
-  publish_rate: 333  # Hz
-  
 
 # 坐标系配置
 # 相机坐标系即标准的相机坐标系，以相机为视角向前看，向前是Z轴正向，向右是X轴正向，向下是Y轴正向，左手坐标系
@@ -135,7 +105,7 @@ Solver:
       data: [0.0323194340, -0.0218352061, 0.9992390495,
              -0.9992544820, -0.0218290676, 0.0318429280,
              0.0211171598, -0.9995232441, -0.0225244307]
-            
+
     rotation_matrix_gimbal_to_imu:
       data: [0, 1, 0,
             -1, 0, 0,
@@ -148,106 +118,41 @@ Solver:
       [0.1646769765, 0.0536741778, 0.0210330192]
 
 
-# Tracker参数
+# Tracker 单车覆写（公共基线继承自 base_common.yaml）
 Tracker:
-  enemy_color: "red"  # 或 "blue"
-  # 跟踪状态机参数
-  min_detect_count: 3              # 最小检测次数
-  max_temp_lost_count: 15          # 普通目标的最大临时丢失容忍度
-  outpost_max_temp_lost_count: 30  # 前哨站的最大临时丢失容忍度
-  # 前哨站特化参数（120 fps 下 6 帧约 50 ms，既远短于 600–800 ms 前哨站可见窗又抑制 3 帧模糊误分类）
-  outpost_min_detect_count: 6      # 前哨站的最小检测次数
-  outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
-  # 单板观测模式参数
-  single_plate_threshold: 20       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
-  omega_threshold: 0.4             # rad/s，角速度低于此值时才允许进入单板模式
-  # uv 像素观测（默认关闭；true 时 EKF 观测改为灯条端点像素 uv）
-  use_uv_observation: true        # 打开切到 uv 观测（单灯条 4 维）
-  uv_pixel_std: 6.0                # uv 观测噪声标准差(px)，R = uv_pixel_std²·I₄
-  radius_min: 0.10                 # 状态 clamp：半径下界(m)
-  radius_max: 0.45                 # 状态 clamp：半径上界(m)（内缩 0.02m 后红线 0.43m，给 0.33m 靶车留足 10cm 裕量）
-  uv_jacobian_analytic: true       # uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍)
-  single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
-  # 双模型目标跟踪参数
-  dual_model_enabled: true
-  model_switch_low_omega: 0.4
-  model_switch_high_omega: 0.8
-  model_switch_debounce_frames: 5
-  model_switch_cooldown_frames: 10
-  inactive_resync_interval_frames: 15
-  inactive_max_stale_frames: 60
-  vehicle_model_min_confidence: 0.4
-  armor_model_min_confidence: 0.5
-  vehicle_nis_fail_rate_threshold: 0.4
-  armor_nis_fail_rate_threshold: 0.4
-  switch_max_xy_jump: 0.15
-  switch_max_yaw_jump: 0.20
-  switch_blend_frames: 3
-  # h 过程噪声与上限
-  q_h: 0.12                        # h 过程噪声谱密度(m²/s)，Q(10,10)=q_h*|dt|
-  max_var_h: 0.01                  # P_h 上限，对应 σ_h=0.1m
-  # 按可观测性切单板
-  unobs_timeout: 1.0               # s，另一类槽位(0/2 vs 1/3)连续未观测超过此时间切单板
-  geom_var_threshold: 0.04         # P_r/P_l 低于此值才记为可靠几何
-  radius_margin: 0.05              # m，r 或 r+l 距发散边界(0.05,0.5)小于此值即降级
-  vehicle_nis_warn_rate: 0.25      # 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
+  enemy_color: "red"          # 或 "blue"
+  max_temp_lost_count: 15     # 普通目标的最大临时丢失容忍度
+  single_plate_threshold: 20  # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
+  omega_threshold: 0.4        # rad/s，角速度低于此值时才允许进入单板模式
+  # uv 像素观测（打开后 EKF 观测改为去畸变四角点 8D/9D 像素 uv 观测）
+  use_uv_observation: true    # 打开切到去畸变四角点 8D/9D 像素 uv 观测
+  radius_max: 0.45            # 状态 clamp：半径上界(m)（内缩 0.02m 后红线 0.43m，给 0.33m 靶车留足 10cm 裕量）
   # 单板模式关联门限（2026-12-15 实车快甩复盘：0.15m 在急停折返边缘偏紧，放宽至 0.30m 防误拒 reinit 瞬跳）
-  single_assoc_max_xy: 0.30        # m
-  single_assoc_max_yaw: 0.40       # rad
+  single_assoc_max_xy: 0.30   # m
 
 
-# 瞄准器Aimer参数
-Aimer:
-  #####-----aimer参数-----#####
-  yaw_offset: 0 # degree -2.5
-  pitch_offset: 0  # degree 2
-  comming_angle: 60 # degree
-  leaving_angle: 20 # degree
-  decision_speed: 10 # rad/s
-  high_speed_delay_time: 0.026 # s
-  low_speed_delay_time: 0.035 # s
-
-
-#####-----shooter参数-----#####
+# Shooter 单车覆写（judge_distance 继承自 base_common.yaml）
 Shooter:
-  first_tolerance: 1.8 # 近距离射击容差上限，degree（与自适应物理弦宽取 std::min）
-  second_tolerance: 1.4 # 远距离射击容差上限，degree
-  judge_distance: 2 #距离判断阈值
-  auto_fire: false # 是否由自瞄控制射击（台架保持 false，实弹验收再改 true）
-
-# planner调参：
-
-  #| 参数              | 作用         | 调节方向 | 目的            |
-  #|-------------------|--------------|----------|-----------------|
-  #| max_yaw/pitch_acc | 加速度限制   | ↓ 减小   | 轨迹更平滑      |
-  #| Q                 | 位置跟踪权重 | ↓ 减小   | 不那么急于跟踪  |
-  #| R                 | 控制平滑权重 | ↑ 增大   | 输出更平滑      |
-  #| delay_time        | 预测提前量   | ↑ 增大   | 补偿PID延迟     |
+  first_tolerance: 1.8        # 近距离射击容差上限，degree（与自适应物理弦宽取 std::min）
+  second_tolerance: 1.4       # 远距离射击容差上限，degree
+  auto_fire: false            # 是否由自瞄控制射击（台架保持 false，实弹验收再改 true）
 
 
-###planner参数###
+# Planner 单车覆写（Q/R、decision_speed、17mm 弹速窗等继承自 base_common.yaml）
 Planner:
-  fire_thresh: 0.003 # Planner内部的判断，是其当前值与规划序列的判断，不是闭环反馈
-  max_yaw_acc: 20 # 2026-12-15 实车摆臂实测云台 |a_yaw| P95=69.6 rad/s^2，由 5 提至 20
-  Q_yaw: [9e6, 0] # 状态权重矩阵Q的对角线元素：[位置权重, 速度权重]。
-  # 9e6的高位置权重意味着强调精确跟踪目标角度，速度权重为0表示不惩罚速度偏差 
-  R_yaw: [1]
-  max_pitch_acc: 20  # 最大pitch加速度上限
-  Q_pitch: [9e6, 0]
-  R_pitch: [1]
-  yaw_offset: 1.0 # 2.2 degree，相机光心与枪管中心的yaw偏差
-  pitch_offset: 1.0 #1.9 degree，pitch相对枪管的中心补偿参数   
-  decision_speed: 7 # rad/s， 高低速的判断阈值，大于此值的为高速目标
-  # high_speed_delay_time: 0.1 # s，高速目标的额外时间补偿
-  # low_speed_delay_time: 0.3 # s，低速目标的额外时间补偿
+  fire_thresh: 0.003          # Planner内部的判断，是其当前值与规划序列的判断，不是闭环反馈
+  max_yaw_acc: 20             # 2026-12-15 实车摆臂实测云台 |a_yaw| P95=69.6 rad/s^2，由 5 提至 20
+  max_pitch_acc: 20           # 最大pitch加速度上限
+  yaw_offset: 1.0             # 2.2 degree，相机光心与枪管中心的yaw偏差
+  pitch_offset: 1.0           # 1.9 degree，pitch相对枪管的中心补偿参数
   # 2026-12-15 单板实车摆臂 1ms 精细对齐实测：yaw comm_latency=45~49ms (全段48ms)，pitch=45ms
   high_speed_delay_time: 0.048
   low_speed_delay_time: 0.048
-  # 拨盘发弹延迟：下发fire→弹丸出膛(通信+拨弹+摩擦轮)。高速摄影标定：弹着偏前调小、偏后调大。
-  # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
-  shoot_delay: 0.0 # s
-  # 超临界中心退化入口显式上限覆写 (rad/s)：0.0=关闭（由 max_yaw_acc 与 high_speed_delay_time 自动决定，48ms 约 8.2 rad/s）。
-  # 电控 Yaw BL-13 整改前若需在 5.0 rad/s 档应急稳瞄，可临时设为 4.5（5.5 滞回仅覆 10–30% 拦不住暴走）；改完电控后设回 0.0。
+  # 拨盘发弹延迟(s)：已与云台 lead_time 解耦，仅用于出膛双时刻判火，启用时切勿从 delay_time 扣除
+  shoot_delay: 0.0
+  # 二次空气阻力系数 (1/m)：0.0 走真空闭式解（17mm 典型值约 0.01903，靶场标定后启用）
+  air_drag_k: 0.0
+  # 超临界中心退化入口显式上限 (rad/s)：0.0=关闭（48ms 约 8.2 rad/s）；电控 BL-13 整改前应急可暂设 4.5
   max_track_spin_omega: 0.0
 
 
@@ -265,30 +170,11 @@ Gimbal:
   #   z: -0.02122380
   #   w: 0.99774530
 
-  # q_calib:
-  #   x: 1.0000
-  #   y: 1.0000
-  #   z: 1.0000
-  #   w: 1.0000
-
   # 图像<->IMU 相对时间偏移 Δt (秒)。查询曝光时刻姿态时用 q(image_t - Δt) 校正。
   # 由 tools/latency/measure_image_imu_offset.py 标定 (定靶转云台)。默认 0=不校正。
   image_imu_offset: 0.0
 
-
-
-# video视频测试参数
-Video:
-  video_path: "test/demo.mp4"
-
-#####-----buff_detector参数-----#####
-buff_model: "src/model/yolo11_buff_int8.xml"
-
-#####-----buff_aimer参数-----#####
-fire_gap_time: 0.700   # s
-predict_time: 0.120     # s
-  
-# 基地Base识别参数
+# 基地 Base 识别参数
 Base_Hit:
   Openvino_XML: src/model/Katrin.xml
   device: "CPU"

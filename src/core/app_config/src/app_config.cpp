@@ -91,6 +91,21 @@ void load_camera(CameraConfig & out, const YAML::Node & root)
     out.hik.image_topic = params["image_topic"].as<std::string>();
     out.hik.hardware_roi =
       params["hardware_roi"] ? params["hardware_roi"].as<bool>() : out.hik.hardware_roi;
+    out.hik.balance_white_auto =
+      params["balance_white_auto"] ? params["balance_white_auto"].as<std::string>()
+                                   : out.hik.balance_white_auto;
+    out.hik.balance_ratio_red =
+      params["balance_ratio_red"] ? params["balance_ratio_red"].as<int>()
+                                  : out.hik.balance_ratio_red;
+    out.hik.balance_ratio_green =
+      params["balance_ratio_green"] ? params["balance_ratio_green"].as<int>()
+                                    : out.hik.balance_ratio_green;
+    out.hik.balance_ratio_blue =
+      params["balance_ratio_blue"] ? params["balance_ratio_blue"].as<int>()
+                                   : out.hik.balance_ratio_blue;
+    out.hik.allow_aspect_distortion =
+      params["allow_aspect_distortion"] ? params["allow_aspect_distortion"].as<bool>()
+                                        : out.hik.allow_aspect_distortion;
   } else if (out.type == "mindvision") {
     out.mindvision.exposure_ms =
       params["exposure_ms"] ? params["exposure_ms"].as<double>() : out.mindvision.exposure_ms;
@@ -114,18 +129,6 @@ void load_detector_yolov5(DetectorYOLOv5Config & out, const YAML::Node & yolo_ya
   out.score_threshold = yolo_yaml["score_threshold"].as<float>(out.score_threshold);
   out.nms_threshold = yolo_yaml["nms_threshold"].as<float>(out.nms_threshold);
   out.use_traditional = yolo_yaml["use_traditional"].as<bool>(out.use_traditional);
-}
-
-void load_detector_yolo11(DetectorYOLO11Config & out, const YAML::Node & yolo_yaml)
-{
-  out.yolo11_model_path = yolo_yaml["yolo11_model_path"].as<std::string>();
-  out.device = yolo_yaml["device"].as<std::string>(out.device);
-  out.min_confidence = yolo_yaml["min_confidence"].as<double>(out.min_confidence);
-  out.score_threshold = yolo_yaml["score_threshold"].as<float>(out.score_threshold);
-  out.nms_threshold = yolo_yaml["nms_threshold"].as<float>(out.nms_threshold);
-  if (yolo_yaml["enemy_color"]) {
-    out.enemy_color = yolo_yaml["enemy_color"].as<std::string>();
-  }
 }
 
 void load_detector_traditional(DetectorTraditionalConfig & out, const YAML::Node & traditional_yaml)
@@ -153,20 +156,16 @@ void load_classifier(ClassifierConfig & out, const YAML::Node & classifier_yaml)
 
 void load_detector(DetectorConfig & out, const YAML::Node & root)
 {
-  // detect_node.cpp:14 条件读 + 默认 yolo11
+  // 条件读 yolo_name，默认 "yolov5"；非 "yolov5" 将由 validator.cpp fail-closed 拒启。
   if (root["yolo"] && root["yolo"]["yolo_name"]) {
     out.yolo_name = root["yolo"]["yolo_name"].as<std::string>();
   }
 
-  // 按 yolo_name 条件填充。规则：与原代码"按 yolo_name 选择性 new"等价。
   if (out.yolo_name == "yolov5" && root["yolo"]) {
     load_detector_yolov5(out.yolov5, root["yolo"]);
     // YOLOv5 内部 new Traditional_Detector + Classifier，所以这两段也必须填。
     load_detector_traditional(out.traditional, root["Traditional_Detector"]);
     load_classifier(out.classifier, root["Classifier"]);
-  } else if (out.yolo_name == "yolo11" && root["yolo"]) {
-    load_detector_yolo11(out.yolo11, root["yolo"]);
-    // YOLO11 不嵌套 Traditional/Classifier，但 SubConfig 仍预留默认值。
   }
 }
 
@@ -327,10 +326,18 @@ void load_tracker(TrackerConfig & out, const YAML::Node & root)
   out.vehicle_nis_warn_rate = tr["vehicle_nis_warn_rate"].as<double>(out.vehicle_nis_warn_rate);
   out.single_assoc_max_xy = tr["single_assoc_max_xy"].as<double>(out.single_assoc_max_xy);
   out.single_assoc_max_yaw = tr["single_assoc_max_yaw"].as<double>(out.single_assoc_max_yaw);
+  out.max_same_id_center_dist_m =
+    tr["max_same_id_center_dist_m"].as<double>(out.max_same_id_center_dist_m);
+  out.max_init_distance_m = tr["max_init_distance_m"].as<double>(out.max_init_distance_m);
+  out.init_z_min_m = tr["init_z_min_m"].as<double>(out.init_z_min_m);
+  out.init_z_max_m = tr["init_z_max_m"].as<double>(out.init_z_max_m);
+  out.max_temp_lost_time = tr["max_temp_lost_time"].as<double>(out.max_temp_lost_time);
+  out.auto_enemy_color_from_referee =
+    tr["auto_enemy_color_from_referee"].as<bool>(out.auto_enemy_color_from_referee);
 }
 
 // ---------------------------------------------------------------------------------
-// Planner / AimPlanner
+// Planner / Shooter
 // ---------------------------------------------------------------------------------
 
 void load_planner(PlannerConfig & out, const YAML::Node & root)
@@ -362,50 +369,6 @@ void load_planner(PlannerConfig & out, const YAML::Node & root)
   out.max_pitch_acc = utils::read<double>(pl, "max_pitch_acc");
   out.Q_pitch = utils::read<std::vector<double>>(pl, "Q_pitch");
   out.R_pitch = utils::read<std::vector<double>>(pl, "R_pitch");
-}
-
-void load_aim_planner(AimPlannerConfig & out, const YAML::Node & root)
-{
-  // AimPlanner 在 hero.yaml 才有 armor_hysteresis / omega_threshold / window_angle 三字段；
-  // 其余 12 字段同 Planner。为避免非 hero yaml 加载 AimPlanner 时 required 缺崩，
-  // 整段读取用 IsDefined 守卫：缺三字段则跳过整段 AimPlanner 填充（其他 SubConfig 仍正常）。
-  if (!root["Planner"]) return;
-  const auto pl = root["Planner"];
-  if (!pl["armor_hysteresis"] || !pl["omega_threshold"] || !pl["window_angle"]) {
-    return;  // 非 hero 兵种 yaml：AimPlanner SubConfig 不填充，沿用默认 0 值
-  }
-  out.yaw_offset = utils::read<double>(pl, "yaw_offset");
-  out.pitch_offset = utils::read<double>(pl, "pitch_offset");
-  out.fire_thresh = utils::read<double>(pl, "fire_thresh");
-  out.decision_speed = utils::read<double>(pl, "decision_speed");
-  out.high_speed_delay_time = utils::read<double>(pl, "high_speed_delay_time");
-  out.low_speed_delay_time = utils::read<double>(pl, "low_speed_delay_time");
-  out.max_yaw_acc = utils::read<double>(pl, "max_yaw_acc");
-  out.Q_yaw = utils::read<std::vector<double>>(pl, "Q_yaw");
-  out.R_yaw = utils::read<std::vector<double>>(pl, "R_yaw");
-  out.max_pitch_acc = utils::read<double>(pl, "max_pitch_acc");
-  out.Q_pitch = utils::read<std::vector<double>>(pl, "Q_pitch");
-  out.R_pitch = utils::read<std::vector<double>>(pl, "R_pitch");
-  out.armor_hysteresis = utils::read<double>(pl, "armor_hysteresis");
-  out.omega_threshold = utils::read<double>(pl, "omega_threshold");
-  out.window_angle = utils::read<double>(pl, "window_angle");
-}
-
-// ---------------------------------------------------------------------------------
-// Aimer / Shooter
-// ---------------------------------------------------------------------------------
-
-void load_aimer(AimerConfig & out, const YAML::Node & root)
-{
-  if (!root["Aimer"]) return;
-  const auto ai = root["Aimer"];
-  out.yaw_offset = ai["yaw_offset"].as<double>();
-  out.pitch_offset = ai["pitch_offset"].as<double>();
-  out.comming_angle = ai["comming_angle"].as<double>();
-  out.leaving_angle = ai["leaving_angle"].as<double>();
-  out.high_speed_delay_time = ai["high_speed_delay_time"].as<double>();
-  out.low_speed_delay_time = ai["low_speed_delay_time"].as<double>();
-  out.decision_speed = ai["decision_speed"].as<double>();
 }
 
 void load_shooter(ShooterConfig & out, const YAML::Node & root)
@@ -600,7 +563,8 @@ void collect_yaml_layers_dfs(
   int depth,
   std::vector<std::filesystem::path> & visiting,
   std::unordered_set<std::string> & visited,
-  std::vector<YAML::Node> & ordered_layers)
+  std::vector<YAML::Node> & ordered_layers,
+  std::vector<std::filesystem::path> & ordered_paths)
 {
   if (depth > kMaxExtendsDepth) {
     throw std::runtime_error("Exceeded max 'extends' nesting depth at: " + path.string());
@@ -632,6 +596,7 @@ void collect_yaml_layers_dfs(
     visiting.pop_back();
     visited.insert(canon_str);
     ordered_layers.emplace_back(YAML::NodeType::Map);
+    ordered_paths.push_back(canon);
     return;
   }
   if (!current.IsMap()) {
@@ -666,7 +631,8 @@ void collect_yaml_layers_dfs(
       if (parent_path.is_relative()) {
         parent_path = base_dir / parent_path;
       }
-      collect_yaml_layers_dfs(parent_path, depth + 1, visiting, visited, ordered_layers);
+      collect_yaml_layers_dfs(
+        parent_path, depth + 1, visiting, visited, ordered_layers, ordered_paths);
     }
   }
 
@@ -675,6 +641,43 @@ void collect_yaml_layers_dfs(
   visiting.pop_back();
   visited.insert(canon_str);
   ordered_layers.push_back(std::move(own_clean));
+  ordered_paths.push_back(canon);
+}
+
+YAML::Node load_merged_yaml_impl(
+  const std::string & yaml_path,
+  std::vector<std::filesystem::path> * ordered_paths_out)
+{
+  if (yaml_path.empty()) {
+    throw std::runtime_error("Empty config file path");
+  }
+  std::vector<std::filesystem::path> visiting;
+  std::unordered_set<std::string> visited;
+  std::vector<YAML::Node> ordered_layers;
+  std::vector<std::filesystem::path> ordered_paths;
+  collect_yaml_layers_dfs(
+    std::filesystem::path(yaml_path), 0, visiting, visited, ordered_layers, ordered_paths);
+
+  YAML::Node merged(YAML::NodeType::Map);
+  for (const auto & layer : ordered_layers) {
+    merged = deep_merge_nodes(merged, layer);
+  }
+  if (ordered_paths_out != nullptr) {
+    *ordered_paths_out = std::move(ordered_paths);
+  }
+  return merged;
+}
+
+std::string format_layer_chain(const std::vector<std::filesystem::path> & ordered_paths)
+{
+  const auto leaf_dir = ordered_paths.empty() ? std::filesystem::path{} : ordered_paths.back().parent_path();
+  std::string chain;
+  for (std::size_t i = 0; i < ordered_paths.size(); ++i) {
+    if (i > 0) chain += " -> ";
+    const auto & p = ordered_paths[i];
+    chain += (p.parent_path() == leaf_dir) ? p.filename().string() : p.string();
+  }
+  return chain;
 }
 
 void check_map_keys(
@@ -697,19 +700,7 @@ void check_map_keys(
 
 YAML::Node load_merged_yaml(const std::string & yaml_path)
 {
-  if (yaml_path.empty()) {
-    throw std::runtime_error("Empty config file path");
-  }
-  std::vector<std::filesystem::path> visiting;
-  std::unordered_set<std::string> visited;
-  std::vector<YAML::Node> ordered_layers;
-  collect_yaml_layers_dfs(std::filesystem::path(yaml_path), 0, visiting, visited, ordered_layers);
-
-  YAML::Node merged(YAML::NodeType::Map);
-  for (const auto & layer : ordered_layers) {
-    merged = deep_merge_nodes(merged, layer);
-  }
-  return merged;
+  return load_merged_yaml_impl(yaml_path, nullptr);
 }
 
 std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
@@ -727,7 +718,7 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
     "Solver",
     "Tracker",
     "Planner",
-    "Aimer",
+    "Aimer",  // 历史兼容只读 standard4.yaml（旧 Aimer 已移除，不校验子键）
     "Shooter",
     "Gimbal",
     "DM_IMU",
@@ -754,7 +745,10 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
     if (root["camera"]["parameters"] && root["camera"]["parameters"].IsMap()) {
       static const std::unordered_set<std::string> kCameraParamKeys = {
         "exposure_ms", "gain", "fps", "target_width", "target_height",
-        "image_topic", "hardware_roi", "gamma", "vid_pid", "debug",
+        "image_topic", "hardware_roi",
+        "balance_white_auto", "balance_ratio_red", "balance_ratio_green", "balance_ratio_blue",
+        "allow_aspect_distortion",
+        "gamma", "vid_pid",
       };
       check_map_keys(root["camera"]["parameters"], "camera.parameters", kCameraParamKeys, unknown);
     }
@@ -762,9 +756,13 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
 
   if (root["yolo"] && root["yolo"].IsMap()) {
     static const std::unordered_set<std::string> kYoloKeys = {
-      "yolo_name", "yolov5_model_path", "yolo11_model_path", "device",
-      "min_confidence", "score_threshold", "nms_threshold", "threshold",
-      "use_traditional", "enemy_color",
+      "yolo_name", "yolov5_model_path", "device",
+      "min_confidence", "score_threshold", "nms_threshold",
+      "use_traditional",
+      // 保留可选冗余键：由 validator 与 Tracker.enemy_color 做一致性校验
+      "enemy_color",
+      // 历史兼容只读 standard4.yaml
+      "yolo11_model_path",
     };
     check_map_keys(root["yolo"], "yolo", kYoloKeys, unknown);
   }
@@ -837,6 +835,8 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
       "q_h", "max_var_h", "unobs_timeout", "geom_var_threshold", "radius_margin",
       "single_assoc_max_xy", "single_assoc_max_yaw",
       "use_uv_observation", "uv_pixel_std", "radius_min", "radius_max", "uv_jacobian_analytic",
+      "max_same_id_center_dist_m", "max_init_distance_m",
+      "init_z_min_m", "init_z_max_m", "max_temp_lost_time", "auto_enemy_color_from_referee",
     };
     check_map_keys(root["Tracker"], "Tracker", kTrackerKeys, unknown);
   }
@@ -849,19 +849,8 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
       "max_track_spin_omega", "max_yaw_vel", "max_pitch_vel", "vel_ff_ramp_time",
       "plate_switch_margin", "plate_switch_hold_time", "max_fire_aim_jump",
       "max_yaw_acc", "Q_yaw", "R_yaw", "max_pitch_acc", "Q_pitch", "R_pitch",
-      // AimPlanner 与历史兼容键
-      "armor_hysteresis", "omega_threshold", "window_angle",
-      "fly_time_convergence_thresh", "max_fly_time_iterations",
     };
     check_map_keys(root["Planner"], "Planner", kPlannerKeys, unknown);
-  }
-
-  if (root["Aimer"] && root["Aimer"].IsMap()) {
-    static const std::unordered_set<std::string> kAimerKeys = {
-      "yaw_offset", "pitch_offset", "comming_angle", "leaving_angle",
-      "high_speed_delay_time", "low_speed_delay_time", "decision_speed",
-    };
-    check_map_keys(root["Aimer"], "Aimer", kAimerKeys, unknown);
   }
 
   if (root["Shooter"] && root["Shooter"].IsMap()) {
@@ -930,8 +919,9 @@ AppConfig AppConfig::load(const std::string & yaml_path)
   AppConfig cfg;
 
   YAML::Node root;
+  std::vector<std::filesystem::path> ordered_paths;
   try {
-    root = load_merged_yaml(yaml_path);
+    root = load_merged_yaml_impl(yaml_path, &ordered_paths);
   } catch (const std::exception & e) {
     utils::logger()->error("[AppConfig] Failed to load '{}': {}", yaml_path, e.what());
     std::exit(1);
@@ -940,6 +930,9 @@ AppConfig AppConfig::load(const std::string & yaml_path)
   fill_source_metadata(cfg, yaml_path);
 
   utils::logger()->info("[AppConfig] loading: {}", cfg.source_path);
+  if (ordered_paths.size() > 1) {
+    utils::logger()->info("[AppConfig] merged layers: {}", format_layer_chain(ordered_paths));
+  }
   utils::logger()->info("[AppConfig] file_size            = {} bytes", cfg.source_file_size);
   utils::logger()->info("[AppConfig] last_write_time_raw  = {}", cfg.source_last_write_raw);
 
@@ -954,8 +947,6 @@ AppConfig AppConfig::load(const std::string & yaml_path)
   load_solver(cfg.solver, root, cfg.camera.lens);
   load_tracker(cfg.tracker, root);
   load_planner(cfg.planner, root);
-  load_aim_planner(cfg.aim_planner, root);
-  load_aimer(cfg.aimer, root);
   load_shooter(cfg.shooter, root);
   load_gimbal(cfg.gimbal, root);
   load_dm_imu(cfg.dm_imu, root);

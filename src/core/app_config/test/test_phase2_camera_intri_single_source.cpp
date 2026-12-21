@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "app_config/app_config.hpp"
+#include "app_config/validator.hpp"
 #include <yaml-cpp/yaml.h>
 
 namespace
@@ -130,7 +131,7 @@ int assert_standard3_selected_profile()
   }
 
   const auto yaml_path = repo_root / "src/config/standard3.yaml";
-  const auto yaml = YAML::LoadFile(yaml_path.string());
+  const auto yaml = app_config::load_merged_yaml(yaml_path.string());
   const auto cfg = app_config::AppConfig::load(yaml_path.string());
 
   const auto data = camera_intri_data_node(yaml);

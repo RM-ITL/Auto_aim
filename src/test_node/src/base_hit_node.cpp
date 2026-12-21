@@ -8,6 +8,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "app_config/app_config.hpp"
+#include "draw_tools.hpp"
 #include "logger.hpp"
 
 namespace auto_base
@@ -69,6 +70,10 @@ int BaseHitNode::run()
   std::signal(SIGINT, handle_signal);
 
   // 创建可视化窗口
+  if (enable_visualization_ && !utils::has_usable_display()) {
+    utils::logger()->warn("[BaseHitNode] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动关闭可视化窗口");
+    enable_visualization_ = false;
+  }
   if (enable_visualization_) {
     try {
       cv::namedWindow(window_name_, cv::WINDOW_NORMAL);

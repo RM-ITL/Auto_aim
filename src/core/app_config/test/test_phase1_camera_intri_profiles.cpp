@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "app_config/app_config.hpp"
+#include "app_config/validator.hpp"
 #include <yaml-cpp/yaml.h>
 
 namespace
@@ -176,7 +177,7 @@ int assert_all_configs(const std::filesystem::path & repo_root)
 {
   for (const auto & file : kConfigFiles) {
     const auto yaml_path = repo_root / "src/config" / file;
-    const auto yaml = YAML::LoadFile(yaml_path.string());
+    const auto yaml = app_config::load_merged_yaml(yaml_path.string());
 
     if (!yaml["camera"]) {
       return fail(file + ": camera section missing");
@@ -206,7 +207,7 @@ int assert_all_configs(const std::filesystem::path & repo_root)
 int assert_reverse_lens_switch(const std::filesystem::path & repo_root)
 {
   const auto src_yaml = repo_root / "src/config/standard3.yaml";
-  auto yaml = YAML::LoadFile(src_yaml.string());
+  auto yaml = app_config::load_merged_yaml(src_yaml.string());
   yaml["camera"]["lens"] = "4mm";
 
   const auto temp_dir = std::filesystem::path{"/tmp/opencode"};

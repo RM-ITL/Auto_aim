@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -359,6 +362,115 @@ inline void log_gimbal_euler_hint(const Eigen::Matrix3d & r_gimbal_to_world)
   utils::logger()->info(
     "[Calibration] gimbal yaw/pitch/roll = {:.2f} {:.2f} {:.2f} deg",
     ypr_deg[0], ypr_deg[1], ypr_deg[2]);
+}
+
+inline std::string current_utc_iso8601()
+{
+  const std::time_t now = std::time(nullptr);
+  std::tm utc_tm{};
+  gmtime_r(&now, &utc_tm);
+  char buf[32]{};
+  if (std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &utc_tm) == 0) {
+    return "unknown";
+  }
+  return std::string(buf);
+}
+
+inline std::string detect_git_rev()
+{
+  FILE * pipe = ::popen("git rev-parse --short HEAD 2>/dev/null", "r");
+  if (!pipe) {
+    return "unknown";
+  }
+  char buf[128]{};
+  std::string out;
+  if (std::fgets(buf, sizeof(buf), pipe) != nullptr) {
+    out = buf;
+  }
+  const int rc = ::pclose(pipe);
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+    out.pop_back();
+  }
+  if (rc != 0 || out.empty()) {
+    return "unknown";
+  }
+  return out;
+}
+
+inline void write_yaml_report(const std::string & report_path, const YAML::Node & report)
+{
+  if (report_path.empty()) {
+    return;
+  }
+  const std::filesystem::path p(report_path);
+  if (p.has_parent_path() && !p.parent_path().empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    if (ec) {
+      throw std::runtime_error(
+        "无法创建标定报告目录 '" + p.parent_path().string() + "': " + ec.message());
+    }
+  }
+  YAML::Emitter emitter;
+  emitter.SetDoublePrecision(10);
+  emitter << report;
+  if (!emitter.good()) {
+    throw std::runtime_error("YAML 报告序列化失败: " + emitter.GetLastError());
+  }
+  std::ofstream ofs(p);
+  if (!ofs.is_open()) {
+    throw std::runtime_error("无法写入标定报告文件: " + report_path);
+  }
+  ofs << emitter.c_str() << "\n";
+  ofs.flush();
+  ofs.close();
+  if (!ofs) {
+    throw std::runtime_error("写入标定报告文件失败: " + report_path);
+  }
+  utils::logger()->info("[Calibration] 已落盘标定证据报告: {}", report_path);
+}
+
+// 兼容 --save-report <path>、-save-report <path> 与 --save-report=<path>、-save-report=<path>，
+// 避免 cv::CommandLineParser 把空格分隔的 <path> 误识别为位置参数。
+inline std::string extract_save_report_arg(
+  int argc, char ** argv, std::vector<char *> & filtered_argv)
+{
+  filtered_argv.clear();
+  filtered_argv.reserve(static_cast<size_t>(argc));
+  if (argc > 0) {
+    filtered_argv.push_back(argv[0]);
+  }
+  auto is_blank = [](const std::string & s) {
+    return s.find_first_not_of(" \t\r\n") == std::string::npos;
+  };
+  std::string save_report_path;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg(argv[i]);
+    if (arg == "--save-report" || arg == "-save-report") {
+      if (i + 1 >= argc) {
+        throw std::invalid_argument(arg + " 缺少输出路径参数");
+      }
+      const std::string next(argv[++i]);
+      if (is_blank(next) || next[0] == '-') {
+        throw std::invalid_argument(arg + " 缺少有效输出路径参数: '" + next + "'");
+      }
+      save_report_path = next;
+      continue;
+    }
+    const std::string prefix_long = "--save-report=";
+    const std::string prefix_short = "-save-report=";
+    if (arg.rfind(prefix_long, 0) == 0 || arg.rfind(prefix_short, 0) == 0) {
+      const size_t prefix_len =
+        (arg.rfind(prefix_long, 0) == 0) ? prefix_long.size() : prefix_short.size();
+      save_report_path = arg.substr(prefix_len);
+      if (is_blank(save_report_path)) {
+        throw std::invalid_argument(arg.substr(0, prefix_len) + " 路径不能为空");
+      }
+      continue;
+    }
+    filtered_argv.push_back(argv[i]);
+  }
+  return save_report_path;
 }
 
 }  // namespace calibration

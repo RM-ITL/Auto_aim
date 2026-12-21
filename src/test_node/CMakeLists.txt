@@ -19,7 +19,6 @@ find_package(yaml-cpp REQUIRED)
 find_package(autoaim_msgs REQUIRED)
 find_package(deveice REQUIRED)
 find_package(auto_aim REQUIRED)
-find_package(auto_buff REQUIRED)
 find_package(auto_base REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
@@ -41,10 +40,6 @@ add_executable(base_hit_node
 
 add_executable(cv_node
   src/test_node_cv.cpp
-)
-
-add_executable(aimer_node
-  src/test_node_aimer.cpp
 )
 
 add_executable(capture_node
@@ -108,10 +103,6 @@ target_include_directories(handeye_calib_node PRIVATE
 )
 
 target_include_directories(gimbal_imu_calib_node PRIVATE
-  include
-)
-
-target_include_directories(aimer_node  PRIVATE
   include
 )
 
@@ -195,17 +186,6 @@ ament_target_dependencies(handeye_calib_node
 ament_target_dependencies(gimbal_imu_calib_node
   utils
   app_config
-)
-
-ament_target_dependencies(aimer_node
-  rclcpp
-  Eigen3
-  deveice
-  auto_aim
-  utils
-  app_config
-  serial
-  autoaim_msgs
 )
 
 ament_target_dependencies(record_node
@@ -308,12 +288,6 @@ else()
   message(STATUS "handeye_calib_node: Ceres not found, BA disabled (closed-form solver still builds)")
 endif()
 
-target_link_libraries(aimer_node
-  ${OpenCV_LIBS}
-  deveice::deveice
-  auto_aim::auto_aim
-)
-
 target_link_libraries(record_node
   ${OpenCV_LIBS}
   deveice::deveice
@@ -333,7 +307,6 @@ install(TARGETS
   camera_calib_node
   handeye_calib_node
   gimbal_imu_calib_node
-  aimer_node
   gimbal_comm_test
   record_node
   usb_detect_node

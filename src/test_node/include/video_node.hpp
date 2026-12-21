@@ -93,7 +93,6 @@ private:
   double decision_speed_{0.0};
   double high_delay_{0.0};
   double low_delay_{0.0};
-  double shoot_delay_{0.0};
 
   bool use_enemy_color_{true};  // 由 options_.enemy_color 推导；"any" => false
 

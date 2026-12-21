@@ -76,6 +76,7 @@ Thumbs.db
 !/scripts/setup_mindvision_udev.sh
 !/scripts/串口设备映射.txt
 !/scripts/99-gimbal.rules
+!/scripts/ci_local.sh
 # Local tools
 /tools/model_compare
 /.github/workflows/

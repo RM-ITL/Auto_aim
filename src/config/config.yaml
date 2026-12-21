@@ -1,3 +1,5 @@
+extends: "base_common.yaml"
+
 CalibParam:  
   # 内参校准参数（已更新）
   INTRI:
@@ -51,7 +53,7 @@ CalibParam:
                     - -0.0035685183642176046
                     - 0.002876545526120485
                     - -0.594006385480322
-  
+
 
 # 相机参数
 camera:
@@ -60,56 +62,22 @@ camera:
   parameters:
     exposure_ms: 8.0  # 曝光
     gain: 14.0        # 增益
-    gamma: 1.0      # MindVision的gamma
+    gamma: 1.0        # MindVision的gamma
     fps: 120.0        # 海康的帧率
     target_width: 1280
     target_height: 1024
     image_topic: "image_topic"
     vid_pid: "2bdf:0283"  # MindVision相机的VID:PID
-    debug: false
 
-# 神经网络识别参数
+# 神经网络识别单车覆写（其余公共项继承自 base_common.yaml）
 yolo:
-  yolo_name: "yolov5"  # 可选: "yolo11", "yolov5"
-  yolo11_model_path: "src/model/yolo11.xml"
-  yolov5_model_path: "src/model/yolov5.xml"
-  # 推理设备
-  device: "CPU"  # 可选: CPU, GPU, MYRIAD
   enemy_color: "red"
-  # 检测阈值
   min_confidence: 0.8
-  score_threshold: 0.7
-  nms_threshold: 0.3
-  use_traditional: true
 
-
-# 传统方法识别参数：
-# 参数解析
+# 传统方法识别单车旋钮（与本车相机曝光绑定，其余几何门限继承自 base_common.yaml）
 Traditional_Detector:
-  threshold: 150  # 固定阈值二值化的阈值
-  max_angle_error: 45 # degree，灯条最大角度误差
-  min_lightbar_ratio: 1.5 # 灯条最小宽高比
-  max_lightbar_ratio: 20  # 灯条最大宽高比
-  min_lightbar_length: 8  # 灯条的最小长度像素
-  min_armor_ratio: 1      # 装甲板最小宽高比
-  max_armor_ratio: 5      # 装甲板的最大宽高比
-  max_side_ratio: 1.5     # 左右灯条的长度比上限
-  max_rectangular_error: 20 # degree，最大灯条的长度比上限
+  threshold: 150       # 固定阈值二值化的阈值
 
-Classifier:
-  classify_model: "src/model/tiny_resnet.onnx"
-  min_confidence: 0.8     # 分类器的最小置信度
-
-
-# DM_IMU相关配置
-DM_IMU:
-  # 串口配置
-  imu_com_port: "/dev/ttyACM1"
-  baud: 921600
-
-  # 发布频率相关
-  publish_rate: 333  # Hz
-  
 
 # 坐标系配置
 # 相机坐标系即标准的相机坐标系，以相机为视角向前看，向前是Z轴正向，向右是X轴正向，向下是Y轴正向，左手坐标系
@@ -139,108 +107,40 @@ Solver:
       [0.00, 0.055, 0.00]
 
 
-# Tracker参数
+# Tracker 单车覆写（公共基线继承自 base_common.yaml）
 Tracker:
   enemy_color: "red"  # 或 "blue"
-  # 跟踪状态机参数
-  min_detect_count: 3              # 最小检测次数
-  max_temp_lost_count: 10          # 普通目标的最大临时丢失容忍度
-  outpost_max_temp_lost_count: 30  # 前哨站的最大临时丢失容忍度
-  # 前哨站特化参数
-  outpost_min_detect_count: 6      # 前哨站的最小检测次数（抑制 3 帧运动模糊误分类）
-  outpost_detect_fail_tolerance: 8  # 前哨站在detecting状态允许的连续失败帧数
-  # 单板观测模式参数
-  single_plate_threshold: 50       # 自动双模型：连续单槽位帧数；关闭双模型时保留原无换板计数
-  omega_threshold: 0.5             # rad/s，角速度低于此值时才允许进入单板模式
-  single_plate_debug: false        # 单板调试：跳过普通目标r/l发散和NIS重置
-  # 双模型目标跟踪参数
-  dual_model_enabled: true
-  model_switch_low_omega: 0.4
-  model_switch_high_omega: 0.8
-  model_switch_debounce_frames: 5
-  model_switch_cooldown_frames: 10
-  inactive_resync_interval_frames: 15
-  inactive_max_stale_frames: 60
-  vehicle_model_min_confidence: 0.4
-  armor_model_min_confidence: 0.5
-  vehicle_nis_fail_rate_threshold: 0.4
-  armor_nis_fail_rate_threshold: 0.4
-  switch_max_xy_jump: 0.15
-  switch_max_yaw_jump: 0.20
-  switch_blend_frames: 3
-  # h 过程噪声与上限
-  q_h: 0.12                        # h 过程噪声谱密度(m²/s)，Q(10,10)=q_h*|dt|
-  max_var_h: 0.01                  # P_h 上限，对应 σ_h=0.1m
-  # 按可观测性切单板
-  unobs_timeout: 1.0               # s，另一类槽位(0/2 vs 1/3)连续未观测超过此时间切单板
-  geom_var_threshold: 0.04         # P_r/P_l 低于此值才记为可靠几何
-  radius_margin: 0.05              # m，r 或 r+l 距发散边界(0.05,0.5)小于此值即降级
-  vehicle_nis_warn_rate: 0.25      # 整车 NIS 失败率预警线，须低于 vehicle_nis_fail_rate_threshold
-  # 单板模式关联门限
-  single_assoc_max_xy: 0.15        # m
-  single_assoc_max_yaw: 0.40       # rad
 
 
-# 瞄准器Aimer参数
-Aimer:
-  #####-----aimer参数-----#####
-  yaw_offset: -0.8 # degree -2.5
-  pitch_offset: -1  # degree 2
-  comming_angle: 60 # degree
-  leaving_angle: 20 # degree
-  decision_speed: 10 # rad/s
-  high_speed_delay_time: 0.026 # s
-  low_speed_delay_time: 0.010 # s
-
-
-#####-----shooter参数-----#####
+# Shooter 单车覆写（judge_distance 继承自 base_common.yaml）
 Shooter:
-  first_tolerance: 3 # 近距离射击容差，degree
-  second_tolerance: 2 # 远距离射击容差，degree
-  judge_distance: 2 #距离判断阈值
-  auto_fire: true # 是否由自瞄控制射击
-
-# planner调参：
-
-  #| 参数              | 作用         | 调节方向 | 目的            |
-  #|-------------------|--------------|----------|-----------------|
-  #| fire_thresh       | 开火阈值     | ↓ 减小   | 给PID误差留余量 |
-  #| max_yaw/pitch_acc | 加速度限制   | ↓ 减小   | 轨迹更平滑      |
-  #| Q                 | 位置跟踪权重 | ↓ 减小   | 不那么急于跟踪  |
-  #| R                 | 控制平滑权重 | ↑ 增大   | 输出更平滑      |
-  #| delay_time        | 预测提前量   | ↑ 增大   | 补偿PID延迟     |
+  first_tolerance: 3           # 近距离射击容差，degree
+  second_tolerance: 2          # 远距离射击容差，degree
+  auto_fire: true              # 是否由自瞄控制射击
 
 
-###planner参数###
+# Planner 单车覆写（Q/R、decision_speed、17mm 弹速窗等继承自 base_common.yaml）
 Planner:
-  fire_thresh: 0.0015 # 允许开火阈值，值越小要求精度越高，代表着实际角度和规划角度之间的误差
-  max_yaw_acc: 50 # 最大Yaw加速度上限
-  Q_yaw: [9e6, 0] # 状态权重矩阵Q的对角线元素：[位置权重, 速度权重]。
-  # 9e6的高位置权重意味着强调精确跟踪目标角度，速度权重为0表示不惩罚速度偏差 
-  R_yaw: [1]
-  max_pitch_acc: 100  # 最大pitch加速度上限
-  Q_pitch: [9e6, 0]
-  R_pitch: [1]
-  yaw_offset: 0 # degree，相机光心与枪管中心的yaw偏差
-  pitch_offset: 0 # degree，pitch相对枪管的中心补偿参数
+  fire_thresh: 0.0015                 # 允许开火阈值，值越小要求精度越高，代表着实际角度和规划角度之间的误差
+  max_yaw_acc: 50                     # 最大Yaw加速度上限
+  max_pitch_acc: 100                  # 最大pitch加速度上限
+  yaw_offset: 0                       # degree，相机光心与枪管中心的yaw偏差
+  pitch_offset: 0                     # degree，pitch相对枪管的中心补偿参数
 
   # 延迟补偿参数
-  decision_speed: 7              # rad/s，高低速判断阈值
-  high_speed_delay_time: 0.03    # s，高速目标系统延迟
-  low_speed_delay_time: 0.01     # s，低速目标系统延迟
-  # 拨盘发弹延迟：下发fire→弹丸出膛(通信+拨弹+摩擦轮)。高速摄影标定：弹着偏前调小、偏后调大。
-  # 默认0=行为不变；启用时应从上面 delay_time 里扣除等量，避免重复计入。
-  shoot_delay: 0.0 # s
-
-  # 迭代收敛参数
-  max_fly_time_iterations: 5     # 飞行时间迭代最大次数
-  fly_time_convergence_thresh: 0.002  # s，收敛阈值
+  high_speed_delay_time: 0.03         # s，高速目标系统延迟
+  low_speed_delay_time: 0.01          # s，低速目标系统延迟
+  # 拨盘发弹延迟(s)：已与云台 lead_time 解耦，仅用于出膛双时刻判火，启用时切勿从 delay_time 扣除
+  shoot_delay: 0.0
+  # 二次空气阻力系数 (1/m)：0.0 走真空闭式解（17mm 典型值约 0.01903，靶场标定后启用）
+  air_drag_k: 0.0
+  # 超临界中心退化入口显式上限 (rad/s)：0.0=关闭（由加速度与闭环延迟带宽自动决定）
+  max_track_spin_omega: 0.0
 
 # Gimbal通讯参数
 Gimbal:
   # com_port: "/dev/ttyUSB0"
   com_port: "/dev/ttyACM0"
-
   # 校正下位机的四元数 [x, y, z, w], q_corrected = q_calib * q_lower
   # q_calib:
   #   x: 0.01168210
@@ -248,26 +148,11 @@ Gimbal:
   #   z: -0.02122380
   #   w: 0.99774530
 
-  # q_calib:
-  #   x: 1.0000
-  #   y: 1.0000
-  #   z: 1.0000
-  #   w: 1.0000
-
-
-
-# video视频测试参数
+# video视频测试参数覆写
 Video:
   video_path: "test/buff_simulation_record.mp4"
 
-#####-----buff_detector参数-----#####
-buff_model: "src/model/yolo11_buff_int8.xml"
-
-#####-----buff_aimer参数-----#####
-fire_gap_time: 0.700   # s
-predict_time: 0.120     # s
-  
-# 基地Base识别参数
+# 基地 Base 识别参数
 Base_Hit:
   Openvino_XML: src/model/Katrin.xml
   device: "CPU"

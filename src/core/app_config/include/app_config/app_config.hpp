@@ -6,9 +6,7 @@
 // 设计原则（严格遵守，1.C 不破坏）：
 //
 //   1. 字段名 1:1 映射当前 yaml 字面字段名（snake_case 保留，不规整命名）。
-//   2. 严格零行为变化：默认值与原模块硬编码默认值字节级一致；同名漂移（如
-//      Planner.yaw_offset vs Aimer.yaw_offset）保留独立字段不合并。语义合并
-//      留给 Sprint 1.C.1。
+//   2. 严格零行为变化：默认值与原模块硬编码默认值字节级一致。
 //   3. 单位保留 yaml 字面值（如 yaw_offset 存 deg），模块构造时再换算（/ 57.3）。
 //   4. required 字段不在结构体声明处给默认值，from_yaml 用 utils::read<T>(node, key)
 //      无默认重载，缺崩；可选字段给默认值，from_yaml 用 utils::read<T>(node, key,
@@ -51,6 +49,11 @@ struct CameraHikConfig
   int target_height{};             // required
   std::string image_topic{};       // required
   bool hardware_roi = false;       // 可选：true 时通过 MVS SDK 设传感器居中硬件 ROI（零拉伸）
+  std::string balance_white_auto = "continuous";  // 可选："off" | "once" | "continuous"
+  int balance_ratio_red = 0;       // 可选：[0, 4095]，仅 balance_white_auto="off" 且 >0 时写入
+  int balance_ratio_green = 0;     // 可选：[0, 4095]，仅 balance_white_auto="off" 且 >0 时写入
+  int balance_ratio_blue = 0;      // 可选：[0, 4095]，仅 balance_white_auto="off" 且 >0 时写入
+  bool allow_aspect_distortion = true;  // 可选：false 时 hardware_roi=false 且非等比拉伸 >1% 拒启
 };
 
 // 来源：yaml["camera"]["parameters"]（type=mindvision 时生效）
@@ -76,28 +79,16 @@ struct CameraConfig
 // Detector（auto_aim）
 // ===================================================================================
 
-// 来源：yaml["yolo"]（yolo_name="yolov5" 时生效）
+// 来源：yaml["yolo"]（仅支持 yolo_name="yolov5"）
 // 使用：armor_auto_aim::YOLOV5Detector 构造
 struct DetectorYOLOv5Config
 {
   std::string yolov5_model_path{};   // required
-  std::string device{};              // required（注意：YOLO11 是 default "CPU"，此处 required）
+  std::string device{};              // required
   double min_confidence{};           // required
   float score_threshold = 0.7f;
   float nms_threshold = 0.3f;
   bool use_traditional = false;
-};
-
-// 来源：yaml["yolo"]（yolo_name="yolo11" 时生效）
-// 使用：armor_auto_aim::YOLO11Detector 构造
-struct DetectorYOLO11Config
-{
-  std::string yolo11_model_path{};   // required
-  std::string device = "CPU";
-  double min_confidence = 0.8;
-  float score_threshold = 0.7f;
-  float nms_threshold = 0.3f;
-  std::string enemy_color = "red";   // 条件读取；YOLOV5Detector 不读此字段
 };
 
 // 来源：yaml["Traditional_Detector"]
@@ -134,12 +125,11 @@ struct ClassifierConfig
 };
 
 // 来源：yaml["yolo"]["yolo_name"] + yaml["yolo"] / yaml["Traditional_Detector"] / yaml["Classifier"]
-// 使用：armor_auto_aim::Detector 外壳根据 yolo_name 选 yolov5 / yolo11
+// 使用：armor_auto_aim::Detector 外壳（fail-closed，仅支持 "yolov5"）
 struct DetectorConfig
 {
-  std::string yolo_name = "yolo11";  // 条件读 + 外壳默认 "yolo11"
+  std::string yolo_name = "yolov5";  // 条件读 + 默认 "yolov5"
   DetectorYOLOv5Config yolov5{};
-  DetectorYOLO11Config yolo11{};
   DetectorTraditionalConfig traditional{};
   ClassifierConfig classifier{};
 };
@@ -209,9 +199,6 @@ struct SolverConfig
 
 // 来源：yaml["Tracker"]
 // 使用：tracker::Tracker 构造
-//
-// 注意：Tracker.omega_threshold 与 Planner.omega_threshold（AimPlanner）同名不同
-//       语义：前者是单板模式触发，后者是高低速模式切换。1.C 保留独立。
 struct TrackerConfig
 {
   std::string enemy_color{};            // required
@@ -225,8 +212,8 @@ struct TrackerConfig
   bool single_plate_debug = false;
 
   // uv 像素观测（默认关闭；关闭时行为与原 YPDA 路径完全一致）
-  bool use_uv_observation = false;  // 打开后 EKF 观测改为灯条端点像素 uv（单灯条 4 维）
-  double uv_pixel_std = 6.0;        // uv 观测噪声标准差(px)，R = uv_pixel_std²·I₄（A 库≈6.3px）
+  bool use_uv_observation = false;  // 打开后 EKF 观测改为去畸变四角点 8D/9D 像素 uv 观测
+  double uv_pixel_std = 6.0;        // uv 观测噪声标准差(px)，R = uv_pixel_std²·I（A 库≈6.3px）
   double radius_min = 0.10;         // 状态 clamp：半径下界(m)，防 r 穿负
   double radius_max = 0.40;         // 状态 clamp：半径上界(m)
   bool uv_jacobian_analytic = true; // uv 雅可比：true=混合解析(§9-C)，false=数值中心差分(对拍用)
@@ -265,18 +252,25 @@ struct TrackerConfig
   // 单板模式关联门限
   double single_assoc_max_xy = 0.15;   // m
   double single_assoc_max_yaw = 0.40;  // rad
+
+  // 同号多车空间隔离、建轨物理包围门控、时间制 temp_lost 及裁判系统动态换色预留开关
+  double max_same_id_center_dist_m = 1.2;
+  double max_init_distance_m = 10.0;
+  double init_z_min_m = -1.5;
+  double init_z_max_m = 2.0;
+  double max_temp_lost_time = 0.0;  // s；0.0 保持帧计数，>0.0 按单调图像时间戳判超时
+  // 预留开关：裁判系统红蓝阵营遥测尚未接入，validator 强制校验必须为 false
+  bool auto_enemy_color_from_referee = false;
 };
 
 // ===================================================================================
-// Planner / AimPlanner / Aimer / Shooter（auto_aim）
+// Planner / Shooter（auto_aim）
 // ===================================================================================
 
 // 来源：yaml["Planner"]
 // 使用：plan::Planner 构造（ctor + setup_yaw_solver + setup_pitch_solver 三段读取）
 //
 // 注意：yaw_offset / pitch_offset 在 yaml 是 deg，模块构造时 / 57.3。SubConfig 存 deg。
-//
-// 同名漂移：yaw_offset 字段在 Planner / AimPlanner / Aimer 三处独立（1.C 不合并）。
 struct PlannerConfig
 {
   // Plate selection is evaluated once per observation, then fixed over the MPC horizon.
@@ -316,50 +310,6 @@ struct PlannerConfig
   std::vector<double> R_pitch{};        // required
 };
 
-// 来源：yaml["Planner"]（hero.yaml 才有完整字段）
-// 使用：plan::AimPlanner 构造（hero 入口当前实际仍用 plan::Planner，AimPlanner
-//       为孤儿构造函数；本 sprint 仍预留 SubConfig）
-//
-// 注意：armor_hysteresis / omega_threshold / window_angle 是 AimPlanner 独有，
-//       Planner ctor 不读这三个字段，所以当前 hero.cpp 用 Planner 时这些字段被忽略。
-struct AimPlannerConfig
-{
-  // 与 PlannerConfig 完全重复的 12 个字段
-  double yaw_offset{};                  // required（deg）
-  double pitch_offset{};                // required（deg）
-  double fire_thresh{};                 // required
-  double decision_speed{};              // required
-  double high_speed_delay_time{};       // required
-  double low_speed_delay_time{};        // required
-  double max_yaw_acc{};                 // required
-  std::vector<double> Q_yaw{};          // required
-  std::vector<double> R_yaw{};          // required
-  double max_pitch_acc{};               // required
-  std::vector<double> Q_pitch{};        // required
-  std::vector<double> R_pitch{};        // required
-  // AimPlanner ctor 独有 3 个字段
-  double armor_hysteresis{};            // required（仅 hero）
-  double omega_threshold{};             // required（仅 hero；与 Tracker.omega_threshold 同名不同语义）
-  double window_angle{};                // required（deg, 模块 / 57.3，仅 hero）
-};
-
-// 来源：yaml["Aimer"]
-// 使用：aimer::Aimer 构造
-//
-// 注意：yaw_offset / pitch_offset / comming_angle / leaving_angle 是 deg，
-//       模块 / 57.3。注意拼写 "comming_angle" 不是 "coming_angle"。
-//       left_yaw_offset / right_yaw_offset 已于 2026-04-30 删除（audit §5.1.b §5）。
-struct AimerConfig
-{
-  double yaw_offset{};                  // required（deg）
-  double pitch_offset{};                // required（deg）
-  double comming_angle{};               // required（deg）
-  double leaving_angle{};               // required（deg）
-  double high_speed_delay_time{};       // required
-  double low_speed_delay_time{};        // required
-  double decision_speed{};              // required
-};
-
 // 来源：yaml["Shooter"]
 // 使用：shooter::Shooter 构造
 struct ShooterConfig
@@ -377,8 +327,8 @@ struct ShooterConfig
 // 来源：yaml["Gimbal"]
 // 使用：io::Gimbal 构造
 //
-// 注意：baud 在 Gimbal 实现里硬编码 115200（启动日志带 (HARDCODED) 标注），
-//       不进 SubConfig。q_calib 整组可缺，缺则模块用 identity 并 warn。
+// 注意：baud 支持通过 YAML 配置（缺省 115200，须与下位机两端一致）。
+//       q_calib 整组可缺，缺则模块用 identity 并 warn。
 struct GimbalConfig
 {
   std::string com_port{};                              // required
@@ -410,7 +360,7 @@ struct DmImuConfig
 //       决策见 DECISIONS 2026-05-12）
 // 使用：io::Sentry 构造
 //
-// 字段含义同 GimbalConfig。baud 同样硬编码 115200。
+// 字段含义同 GimbalConfig。baud 支持通过 YAML 配置（缺省 115200，须与下位机两端一致）。
 struct SentryConfig
 {
   std::string com_port{};                              // required
@@ -422,7 +372,7 @@ struct SentryConfig
 // 来源：yaml["lower_Dart"]（1.D 已真嵌套）
 // 使用：io::Dart 构造
 //
-// 注意：baud 同样硬编码 115200。
+// 注意：Dart 实现中 baud 当前仍硬编码 115200。
 struct DartConfig
 {
   std::string com_port{};   // required
@@ -494,8 +444,6 @@ struct AppConfig
   SolverConfig solver{};
   TrackerConfig tracker{};
   PlannerConfig planner{};
-  AimPlannerConfig aim_planner{};
-  AimerConfig aimer{};
   ShooterConfig shooter{};
   GimbalConfig gimbal{};
   DmImuConfig dm_imu{};

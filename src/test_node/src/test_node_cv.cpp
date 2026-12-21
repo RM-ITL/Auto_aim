@@ -80,6 +80,11 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   // visualization_center_point_ = detector_->config().center_point;
   visualization_frame_counter_.store(0);
 
+  if (enable_visualization_ && !utils::has_usable_display()) {
+    utils::logger()->warn("[Pipeline] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动关闭可视化窗口");
+    enable_visualization_ = false;
+  }
+
   if (enable_visualization_) {
     utils::logger()->info("[Pipeline] 启用实时可视化输出");
   } else {

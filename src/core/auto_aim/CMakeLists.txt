@@ -36,7 +36,6 @@ find_package(fmt REQUIRED)
 set(AUTO_AIM_DETECTED_SOURCES
   detected/src/armor.cpp
   detected/src/detector.cpp
-  detected/src/yolo11.cpp
   detected/src/yolov5.cpp
   detected/src/classifier.cpp
   detected/src/detect_node.cpp
@@ -172,7 +171,6 @@ set(TINYMPC_INCLUDE_SRC_DIR ${TINYMPC_SOURCE_DIR}/include)
 
 set(AUTO_AIM_PLANNER_SOURCES
   planner/src/planner.cpp
-  planner/src/aim_planner.cpp
   planner/tinympc/src/tiny_api.cpp
   planner/tinympc/src/codegen.cpp
   planner/tinympc/src/rho_benchmark.cpp
@@ -203,37 +201,6 @@ ament_target_dependencies(auto_aim_planner
 )
 
 # ====================================================================================
-# auto_aim_aimer
-# ====================================================================================
-add_library(auto_aim_aimer STATIC
-  aimer/src/aimer.cpp
-)
-add_library(auto_aim::aimer ALIAS auto_aim_aimer)
-
-target_include_directories(auto_aim_aimer
-  PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/aimer/include>
-    $<INSTALL_INTERFACE:include>
-)
-
-target_link_libraries(auto_aim_aimer
-  PUBLIC
-    Eigen3::Eigen
-    yaml-cpp
-    fmt::fmt
-    deveice::deveice
-    serial::serial
-    auto_aim_predictor
-    utils::utils
-    app_config::app_config
-)
-
-ament_target_dependencies(auto_aim_aimer
-  PUBLIC
-    rclcpp
-)
-
-# ====================================================================================
 # auto_aim_shooter
 # ====================================================================================
 
@@ -256,7 +223,6 @@ target_link_libraries(auto_aim_shooter
     deveice::deveice
     serial::serial
     auto_aim_predictor
-    auto_aim_aimer
     utils::utils
     app_config::app_config
 )
@@ -288,7 +254,6 @@ target_link_libraries(auto_aim_tracker
     yaml-cpp
     auto_aim_solver
     auto_aim_predictor
-    auto_aim_aimer
     utils::utils
     app_config::app_config
 )
@@ -306,7 +271,6 @@ ament_target_dependencies(auto_aim_tracker
 # 集成共享库
 # ====================================================================================
 set(AUTO_AIM_PUBLIC_INCLUDE_DIRS
-  ${CMAKE_CURRENT_SOURCE_DIR}/aimer/include
   ${CMAKE_CURRENT_SOURCE_DIR}/detected/include
   ${CMAKE_CURRENT_SOURCE_DIR}/planner/include
   ${CMAKE_CURRENT_SOURCE_DIR}/shooter/include
@@ -329,7 +293,6 @@ add_library(auto_aim SHARED ${AUTO_AIM_DUMMY_SRC})
 add_library(auto_aim::auto_aim ALIAS auto_aim)
 
 set(AUTO_AIM_MODULE_LIBS
-  auto_aim_aimer
   auto_aim_detected
   auto_aim_planner
   auto_aim_solver
@@ -402,7 +365,7 @@ install(
   INCLUDES DESTINATION include
 )
 
-foreach(dir IN ITEMS aimer detected planner solver target/predictor target/motion_model tracker shooter)
+foreach(dir IN ITEMS detected planner solver target/predictor target/motion_model tracker shooter)
   install(
     DIRECTORY ${dir}/include/
     DESTINATION include

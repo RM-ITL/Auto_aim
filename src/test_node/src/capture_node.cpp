@@ -36,12 +36,6 @@ void handle_signal(int)
   g_stop_requested.store(true);
 }
 
-bool env_display_available()
-{
-  const char * d = std::getenv("DISPLAY");
-  return d != nullptr && d[0] != '\0';
-}
-
 // 非交互后台或管道重定向 stdin 时绝不轮询，避免 EOF 造成 100% 忙等；
 // 交互终端按字符读取（例如输入 "s" + 回车 触发存图，"q" + 回车 退出）。
 char poll_headless_key(bool & stdin_enabled)
@@ -87,9 +81,9 @@ CaptureApp::CaptureApp(const app_config::AppConfig & app_config, const std::stri
   pose_source_ = ros_node_->declare_parameter<std::string>("pose_source", "gimbal");
   diag_mode_ = ros_node_->declare_parameter<bool>("diag", false);
   const bool headless_param = ros_node_->declare_parameter<bool>("headless", false);
-  headless_ = headless_param || !env_display_available();
+  headless_ = headless_param || !utils::has_usable_display();
   if (!headless_param && headless_) {
-    utils::logger()->warn("[Capture] 未检测到 DISPLAY 环境变量，自动降级为无头纯终端模式");
+    utils::logger()->warn("[Capture] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动降级为无头纯终端模式");
   }
 
   const int pattern_cols = ros_node_->declare_parameter<int>("pattern_cols", 8);

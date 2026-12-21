@@ -374,12 +374,16 @@ UsbGuideApp::UsbGuideApp(
   gimbal_ = std::make_unique<io::Gimbal>(app_config.gimbal);
   shooter_ = std::make_unique<shooter::Shooter>(app_config.shooter);
 
+  if (enable_visualization_ && !utils::has_usable_display()) {
+    utils::logger()->warn("[UsbGuide] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动关闭本地可视化窗口");
+    enable_visualization_ = false;
+  }
+
   // USB 引导：独立检测器实例，检测参数默认与主链路相同
   auto usb_detector_config = guide_config_.detector_config.empty() ?
     app_config.detector : app_config::AppConfig::load(guide_config_.detector_config).detector;
   if (!guide_config_.detector_device.empty()) {
     usb_detector_config.yolov5.device = guide_config_.detector_device;
-    usb_detector_config.yolo11.device = guide_config_.detector_device;
   }
   usb_detector_ = std::make_unique<armor_auto_aim::Detector>(usb_detector_config);
   usb_camera_ = std::make_unique<UsbCamera>(guide_config_.camera);
@@ -984,13 +988,17 @@ void UsbGuideApp::visualization_loop()
 // 只测 USB 识别 + 引导角计算（原 usb_detect_node 行为），不连主相机/下位机
 int run_detect_only(const UsbGuideConfig & guide_config, bool show)
 {
+  if (show && !utils::has_usable_display()) {
+    utils::logger()->warn("[USBDetect] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动关闭本地可视化窗口");
+    show = false;
+  }
+
   const std::string detector_cfg = guide_config.detector_config.empty() ?
     guide_config.pipeline_config : guide_config.detector_config;
   const auto app_config = app_config::AppConfig::load(detector_cfg);
   auto detector_config = app_config.detector;
   if (!guide_config.detector_device.empty()) {
     detector_config.yolov5.device = guide_config.detector_device;
-    detector_config.yolo11.device = guide_config.detector_device;
   }
   armor_auto_aim::Detector detector(detector_config);
   const std::string enemy_str = guide_config.enemy_color.empty() ?

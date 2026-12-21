@@ -44,7 +44,6 @@ camera:
 # 神经网络识别参数（仅 image 模式构造 Detector 时加载模型文件）。
 yolo:
   yolo_name: "yolov5"
-  yolo11_model_path: "src/model/yolo11.xml"
   yolov5_model_path: "src/model/yolov5.xml"
   device: "CPU"
   enemy_color: "blue"   # 必须与仿真靶车 appearance.team 一致（仿真默认 blue）

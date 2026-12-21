@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -44,8 +45,14 @@ public:
   template <typename T>
   void check_positive(const std::string & field, const T & value)
   {
-    if (!(value > 0)) {
-      errors_.push_back(fmt::format("{} = {} not positive", field, value));
+    if constexpr (std::is_floating_point_v<T>) {
+      if (!std::isfinite(value) || !(value > 0)) {
+        errors_.push_back(fmt::format("{} = {} must be finite and positive", field, value));
+      }
+    } else {
+      if (!(value > 0)) {
+        errors_.push_back(fmt::format("{} = {} not positive", field, value));
+      }
     }
   }
 
@@ -109,15 +116,6 @@ private:
   std::vector<std::string> errors_;
 };
 
-bool aim_planner_loaded(const YAML::Node & root)
-{
-  if (!root["Planner"]) {
-    return false;
-  }
-  const auto pl = root["Planner"];
-  return pl["armor_hysteresis"] && pl["omega_threshold"] && pl["window_angle"];
-}
-
 void validate_camera_intri(ConfigValidator & v, const CameraIntriConfig & c, const CameraConfig & cam)
 {
   v.check_size("solver.camera_intri.focal_length", c.focal_length.size(), 2);
@@ -152,6 +150,21 @@ void validate_camera_intri(ConfigValidator & v, const CameraIntriConfig & c, con
   }
 }
 
+void validate_camera_hik(ConfigValidator & v, const CameraHikConfig & h)
+{
+  if (
+    h.balance_white_auto != "off" &&
+    h.balance_white_auto != "once" &&
+    h.balance_white_auto != "continuous") {
+    v.add_error(fmt::format(
+      "camera.hik.balance_white_auto: must be 'off', 'once', or 'continuous', got '{}'",
+      h.balance_white_auto));
+  }
+  v.check_range("camera.hik.balance_ratio_red", static_cast<double>(h.balance_ratio_red), 0.0, 4095.0);
+  v.check_range("camera.hik.balance_ratio_green", static_cast<double>(h.balance_ratio_green), 0.0, 4095.0);
+  v.check_range("camera.hik.balance_ratio_blue", static_cast<double>(h.balance_ratio_blue), 0.0, 4095.0);
+}
+
 void validate_coord_converter(ConfigValidator & v, const CoordConverterConfig & c)
 {
   v.check_size_or_empty(
@@ -165,20 +178,14 @@ void validate_coord_converter(ConfigValidator & v, const CoordConverterConfig & 
     c.t_camera_to_gimbal.size(), 3);
 }
 
-template <typename PlannerLike>
-void validate_planner_common(ConfigValidator & v, const std::string & prefix, const PlannerLike & p)
-{
-  v.check_size(prefix + ".Q_yaw", p.Q_yaw.size(), 2);
-  v.check_size(prefix + ".R_yaw", p.R_yaw.size(), 1);
-  v.check_size(prefix + ".Q_pitch", p.Q_pitch.size(), 2);
-  v.check_size(prefix + ".R_pitch", p.R_pitch.size(), 1);
-  v.check_positive(prefix + ".max_yaw_acc", p.max_yaw_acc);
-  v.check_positive(prefix + ".max_pitch_acc", p.max_pitch_acc);
-}
-
 void validate_planner(ConfigValidator & v, const PlannerConfig & p)
 {
-  validate_planner_common(v, "planner", p);
+  v.check_size("planner.Q_yaw", p.Q_yaw.size(), 2);
+  v.check_size("planner.R_yaw", p.R_yaw.size(), 1);
+  v.check_size("planner.Q_pitch", p.Q_pitch.size(), 2);
+  v.check_size("planner.R_pitch", p.R_pitch.size(), 1);
+  v.check_positive("planner.max_yaw_acc", p.max_yaw_acc);
+  v.check_positive("planner.max_pitch_acc", p.max_pitch_acc);
   v.check_finite_non_negative("planner.plate_switch_margin", p.plate_switch_margin);
   v.check_finite_non_negative("planner.plate_switch_hold_time", p.plate_switch_hold_time);
   v.check_range("planner.max_fire_aim_jump", p.max_fire_aim_jump, 1e-6, 3.141592653589793);
@@ -197,20 +204,6 @@ void validate_planner(ConfigValidator & v, const PlannerConfig & p)
   v.check_range("planner.max_yaw_vel", p.max_yaw_vel, 1e-3, 50.0);
   v.check_range("planner.max_pitch_vel", p.max_pitch_vel, 1e-3, 50.0);
   v.check_range("planner.vel_ff_ramp_time", p.vel_ff_ramp_time, 0.0, 1.0);
-}
-
-void validate_aim_planner(ConfigValidator & v, const AimPlannerConfig & p)
-{
-  validate_planner_common(v, "aim_planner", p);
-  v.check_positive("aim_planner.window_angle", p.window_angle);
-  v.check_positive("aim_planner.omega_threshold", p.omega_threshold);
-  v.check_positive("aim_planner.armor_hysteresis", p.armor_hysteresis);
-}
-
-void validate_aimer(ConfigValidator & v, const AimerConfig & a)
-{
-  v.check_positive("aimer.comming_angle", a.comming_angle);
-  v.check_positive("aimer.leaving_angle", a.leaving_angle);
 }
 
 void validate_shooter(ConfigValidator & v, const ShooterConfig & s)
@@ -279,6 +272,20 @@ void validate_tracker(ConfigValidator & v, const TrackerConfig & t)
   v.check_positive("tracker.radius_min", t.radius_min);
   v.check_positive("tracker.radius_max", t.radius_max);
   v.check_greater_than("tracker.radius_max", t.radius_max, "tracker.radius_min", t.radius_min);
+  v.check_positive("tracker.max_same_id_center_dist_m", t.max_same_id_center_dist_m);
+  v.check_positive("tracker.max_init_distance_m", t.max_init_distance_m);
+  if (!std::isfinite(t.init_z_min_m)) {
+    v.add_error(fmt::format("tracker.init_z_min_m = {} not finite", t.init_z_min_m));
+  }
+  if (!std::isfinite(t.init_z_max_m)) {
+    v.add_error(fmt::format("tracker.init_z_max_m = {} not finite", t.init_z_max_m));
+  }
+  v.check_greater_than("tracker.init_z_max_m", t.init_z_max_m, "tracker.init_z_min_m", t.init_z_min_m);
+  v.check_finite_non_negative("tracker.max_temp_lost_time", t.max_temp_lost_time);
+  if (t.auto_enemy_color_from_referee) {
+    v.add_error(
+      "tracker.auto_enemy_color_from_referee: referee team color telemetry is not wired yet (must be false)");
+  }
 }
 
 void validate_classifier(ConfigValidator & v, const ClassifierConfig & c)
@@ -289,11 +296,6 @@ void validate_classifier(ConfigValidator & v, const ClassifierConfig & c)
 void validate_detector_yolov5(ConfigValidator & v, const DetectorYOLOv5Config & d)
 {
   v.check_range("detector.yolov5.min_confidence", d.min_confidence, 0.0, 1.0);
-}
-
-void validate_detector_yolo11(ConfigValidator & v, const DetectorYOLO11Config & d)
-{
-  v.check_range("detector.yolo11.min_confidence", d.min_confidence, 0.0, 1.0);
 }
 
 void validate_dm_imu(ConfigValidator & v, const DmImuConfig & d)
@@ -341,18 +343,15 @@ std::vector<std::string> validate_collect_errors(const AppConfig & cfg, const YA
   ConfigValidator v;
 
   validate_camera_intri(v, cfg.solver.camera_intri, cfg.camera);
+  if (root["camera"] && cfg.camera.type == "hik") {
+    validate_camera_hik(v, cfg.camera.hik);
+  }
 
   if (root["Solver"] && root["Solver"]["coord_converter"]) {
     validate_coord_converter(v, cfg.solver.coord_converter);
   }
   if (root["Planner"]) {
     validate_planner(v, cfg.planner);
-  }
-  if (aim_planner_loaded(root)) {
-    validate_aim_planner(v, cfg.aim_planner);
-  }
-  if (root["Aimer"]) {
-    validate_aimer(v, cfg.aimer);
   }
   if (root["Shooter"]) {
     validate_shooter(v, cfg.shooter);
@@ -364,10 +363,12 @@ std::vector<std::string> validate_collect_errors(const AppConfig & cfg, const YA
     validate_classifier(v, cfg.detector.classifier);
   }
   if (root["yolo"]) {
-    if (cfg.detector.yolo_name == "yolov5") {
+    if (cfg.detector.yolo_name != "yolov5") {
+      v.add_error(fmt::format(
+        "detector.yolo_name: unsupported '{}' (only 'yolov5' is supported)",
+        cfg.detector.yolo_name));
+    } else {
       validate_detector_yolov5(v, cfg.detector.yolov5);
-    } else if (cfg.detector.yolo_name == "yolo11") {
-      validate_detector_yolo11(v, cfg.detector.yolo11);
     }
     if (root["Tracker"] && root["yolo"]["enemy_color"]) {
       const auto yolo_color = root["yolo"]["enemy_color"].as<std::string>();

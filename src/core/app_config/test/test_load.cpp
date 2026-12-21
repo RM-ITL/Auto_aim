@@ -77,13 +77,6 @@ void dump(const app_config::AppConfig & c)
               << "\n"
               << "  classifier.min_confidence    = " << c.detector.classifier.min_confidence
               << "\n";
-  } else if (c.detector.yolo_name == "yolo11") {
-    std::cout << "  yolo11.model_path = " << c.detector.yolo11.yolo11_model_path << "\n"
-              << "  yolo11.device     = " << c.detector.yolo11.device << "\n"
-              << "  yolo11.min_conf   = " << c.detector.yolo11.min_confidence << "\n"
-              << "  yolo11.score_th   = " << c.detector.yolo11.score_threshold << "\n"
-              << "  yolo11.nms_th     = " << c.detector.yolo11.nms_threshold << "\n"
-              << "  yolo11.enemy_color = " << c.detector.yolo11.enemy_color << "\n";
   }
 
   std::cout << "[solver.camera_intri]\n";
@@ -154,21 +147,6 @@ void dump(const app_config::AppConfig & c)
   print_vec("R_yaw", c.planner.R_yaw);
   print_vec("Q_pitch", c.planner.Q_pitch);
   print_vec("R_pitch", c.planner.R_pitch);
-
-  std::cout << "[aim_planner]\n"
-            << "  yaw_offset (deg)   = " << c.aim_planner.yaw_offset << "\n"
-            << "  armor_hysteresis   = " << c.aim_planner.armor_hysteresis << "\n"
-            << "  omega_threshold    = " << c.aim_planner.omega_threshold << "\n"
-            << "  window_angle (deg) = " << c.aim_planner.window_angle << "\n";
-
-  std::cout << "[aimer]\n"
-            << "  yaw_offset (deg)       = " << c.aimer.yaw_offset << "\n"
-            << "  pitch_offset (deg)     = " << c.aimer.pitch_offset << "\n"
-            << "  comming_angle (deg)    = " << c.aimer.comming_angle << "\n"
-            << "  leaving_angle (deg)    = " << c.aimer.leaving_angle << "\n"
-            << "  decision_speed         = " << c.aimer.decision_speed << "\n"
-            << "  high_speed_delay_time  = " << c.aimer.high_speed_delay_time << "\n"
-            << "  low_speed_delay_time   = " << c.aimer.low_speed_delay_time << "\n";
 
   std::cout << "[shooter]\n"
             << "  first_tolerance (deg)  = " << c.shooter.first_tolerance << "\n"

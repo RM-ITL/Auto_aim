@@ -78,10 +78,10 @@ VideoApp::VideoApp(const app_config::AppConfig & app_config, const Options & opt
   planner_ = std::make_unique<plan::Planner>(app_config_.planner);
 
   // 复刻 Planner::plan(optional) 的系统延迟前瞻参数（离线在合成时间轴上用）。
+  // 注：shoot_delay 已与云台瞄准角 lead_time 解耦（仅在 Planner 内部用于出膛判火与可见性校验）。
   decision_speed_ = app_config_.planner.decision_speed;
   high_delay_ = app_config_.planner.high_speed_delay_time;
   low_delay_ = app_config_.planner.low_speed_delay_time;
-  shoot_delay_ = app_config_.planner.shoot_delay;
 
   utils::logger()->info(
     "[VideoAutoAim] 初始化完成 | config={} | bullet_speed={:.1f} | 无 IMU(静止云台假设)",
@@ -209,6 +209,11 @@ int VideoApp::run()
     "[VideoAutoAim] 回放 fps={:.3f} (帧间隔={:.1f}ms) realtime={} show={}", fps, frame_dt * 1000.0,
     options_.realtime, options_.show);
 
+  if (options_.show && !utils::has_usable_display()) {
+    utils::logger()->warn("[VideoAutoAim] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，转为无窗口模式");
+    options_.show = false;
+  }
+
   if (options_.show) {
     try {
       cv::namedWindow(window_name_, cv::WINDOW_NORMAL);
@@ -271,7 +276,7 @@ int VideoApp::run()
       const double omega = std::visit(
         [](auto & t) { return std::abs(t.ekf_x()[7]); }, tv_plan);
       const double delay = omega > decision_speed_ ? high_delay_ : low_delay_;
-      const double lead = delay + shoot_delay_;
+      const double lead = delay;
       const auto future = t_point + std::chrono::nanoseconds(static_cast<std::int64_t>(lead * 1e9));
       std::visit([&future](auto & t) { t.predict(future); }, tv_plan);
 
