@@ -70,6 +70,8 @@ Armor::Armor(const Lightbar & left, const Lightbar & right)
   auto left_rectangular_error = std::abs(left.angle - roll - CV_PI / 2);
   auto right_rectangular_error = std::abs(right.angle - roll - CV_PI / 2);
   rectangular_error = std::max(left_rectangular_error, right_rectangular_error);
+  corner_refined = true;
+  corner_source = CornerSource::TraditionalRect;
 }
 
 // YOLO11构造函数实现

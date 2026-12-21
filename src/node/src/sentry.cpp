@@ -45,12 +45,6 @@ void handle_signal(int)
   g_stop_requested.store(true);
 }
 
-bool has_usable_display()
-{
-  const char * disp = std::getenv("DISPLAY");
-  return disp != nullptr && disp[0] != '\0';
-}
-
 void log_app_config(const std::string & prefix, const app_config::AppConfig & app_config)
 {
   utils::logger()->info("[{}] config.absolute_path = {}", prefix, app_config.source_path);
@@ -73,9 +67,9 @@ PipelineApp::PipelineApp(const app_config::AppConfig & app_config)
   run_mode_ = parse_run_mode(run_mode_name_);
   enable_visualization_ = ros_node_->declare_parameter<bool>(
     "enable_visualization", false);
-  if (enable_visualization_ && !has_usable_display()) {
+  if (enable_visualization_ && !utils::has_usable_display()) {
     utils::logger()->warn(
-      "[Pipeline] 未检测到 DISPLAY 环境变量，已自动降级无头模式 (enable_visualization=false)");
+      "[Pipeline] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，已自动降级无头模式 (enable_visualization=false)");
     enable_visualization_ = false;
   }
   enable_record_stream_ = ros_node_->declare_parameter<bool>(
@@ -306,10 +300,8 @@ int PipelineApp::run()
   const bool is_mindvision = (camera_ && camera_->camera_type() == "mindvision");
   auto detect_fps_tick = std::chrono::steady_clock::now();
   int detect_fps_frames = 0;
-  std::optional<tracker::TargetVariant> latest_roi_target;
-  std::chrono::steady_clock::time_point latest_roi_target_time{};
-  std::optional<cv::Point2f> last_matched_center;
-  int roi_temp_lost_frames = 0;
+  tracker::DynamicRoiHelper dynamic_roi_helper;
+  auto last_enemy_color = tracker_->enemy_color();
 
   while (!quit_.load()) {
     if (g_stop_requested.load()) {
@@ -387,30 +379,25 @@ int PipelineApp::run()
         ? self_vel_estimator_->step_average_velocity(exposure_stamp)
         : Eigen::Vector3d::Zero();
 
-    // 基于 EKF 目标状态 + 本帧最新云台姿态重投影动态 ROI（detecting / tracking / 短暂 temp_lost <= 3 帧维持）：
-    // 彻底免疫 6 m 起跟失锁、单帧受击闪烁/数字误判失焦雪崩与友军/他车占窗
-    constexpr int kMaxTempLostRoiFrames = 3;
-    std::optional<cv::Point2f> roi_hint;
-    const std::string pre_track_state = tracker_->state();
-    if (
-      latest_roi_target.has_value() &&
-      (pre_track_state == "tracking" || pre_track_state == "detecting" ||
-       (pre_track_state == "temp_lost" && roi_temp_lost_frames <= kMaxTempLostRoiFrames))) {
-      const double roi_dt = utils::delta_time(timestamp, latest_roi_target_time);
-      roi_hint = tracker::predict_roi_center_hint(
-        *latest_roi_target, roi_dt, *solver_, debug_packet.bgr_image.cols,
-        debug_packet.bgr_image.rows, track_self_vel);
-      if (!roi_hint.has_value() && pre_track_state == "detecting" &&
-          std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
-        roi_hint = last_matched_center;
-      }
+    // 每帧顶部单次采样当前敌方颜色贯穿 detect()/track()/DebugPacket，颜色切换时同步清零动态 ROI
+    const auto active_enemy_color = tracker_->enemy_color();
+    if (active_enemy_color != last_enemy_color) {
+      dynamic_roi_helper.reset();
+      last_enemy_color = active_enemy_color;
     }
 
-    auto armor = detector_->detect(debug_packet.bgr_image, roi_hint, nullptr, tracker_->enemy_color());
+    // 基于 EKF 目标状态 + 本帧最新云台姿态重投影动态 ROI（detecting / tracking / 短暂 temp_lost <= 3 帧维持）：
+    // 彻底免疫 6 m 起跟失锁、单帧受击闪烁/数字误判失焦雪崩与友军/他车占窗
+    const auto roi_hint = dynamic_roi_helper.predict_hint(
+      tracker_->state(), timestamp, *solver_,
+      debug_packet.bgr_image.cols, debug_packet.bgr_image.rows, track_self_vel);
+
+    auto armor = detector_->detect(debug_packet.bgr_image, roi_hint, nullptr, active_enemy_color);
 
     std::list<armor_auto_aim::Armor> armor_list(
       armor.begin(), armor.end());
-    auto targets = tracker_->track(armor_list, timestamp, true, track_self_vel);
+    auto targets = tracker_->track(
+      armor_list, timestamp, true, track_self_vel, active_enemy_color);
 
     const std::string post_track_state = tracker_->state();
     ++detect_fps_frames;
@@ -452,25 +439,7 @@ int PipelineApp::run()
       }
     }
 
-    if (!targets.empty() && (post_track_state == "tracking" || post_track_state == "detecting" ||
-                             post_track_state == "temp_lost")) {
-      latest_roi_target = targets.front();
-      latest_roi_target_time = timestamp;
-      roi_temp_lost_frames = (post_track_state == "temp_lost") ? (roi_temp_lost_frames + 1) : 0;
-      const auto tracked_name = std::visit([](const auto & t) { return t.name; }, targets.front());
-      const auto tracked_type = std::visit([](const auto & t) { return t.armor_type; }, targets.front());
-      last_matched_center.reset();
-      for (const auto & a : armor_list) {
-        if (a.name == tracked_name && a.type == tracked_type) {
-          last_matched_center = a.center;
-          break;
-        }
-      }
-    } else {
-      latest_roi_target.reset();
-      last_matched_center.reset();
-      roi_temp_lost_frames = 0;
-    }
+    dynamic_roi_helper.update(post_track_state, targets, timestamp, armor_list);
 
     // 图像<->IMU 偏移标定：核对 last_pnp.success 且本帧确实执行过 PnP
     // （注意 tracker.cpp 传给 solver_.processArmor() 的是 steady_clock 绝对秒数而非相对 start_time_ 的秒数）。
@@ -506,7 +475,7 @@ int PipelineApp::run()
         debug_packet.bullet_speed = runtime_state().bullet_speed;
       }
       debug_packet.enemy_color =
-        (tracker_->enemy_color() == armor_auto_aim::Color::red) ? "RED" : "BLUE";
+        (active_enemy_color == armor_auto_aim::Color::red) ? "RED" : "BLUE";
 
       debug_packet.reprojected_armors.reserve(targets.size() * 4);
       for (const auto & target : targets) {

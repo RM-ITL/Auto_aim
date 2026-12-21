@@ -101,23 +101,18 @@ CoordConverter::CoordConverter(
 }
 
 void CoordConverter::updateIMU(const Eigen::Quaterniond& q_absolute, double timestamp) {
-    current_q_abs_ = q_absolute;
+    if (!q_absolute.coeffs().allFinite()) {
+        return;
+    }
+    const double q_norm = q_absolute.norm();
+    if (!std::isfinite(q_norm) || q_norm <= 1e-6) {
+        return;
+    }
+
+    current_q_abs_ = q_absolute.normalized();
     current_timestamp_ = timestamp;
-    
-    // if (!is_initialized_) {
-    //     initializeWorldFrame();
-    // }
-    
+
     R_imu_current = current_q_abs_.toRotationMatrix();
-
-    // 这是上个版本的变换接口，暂时保留
-
-    // R_imu_to_world_ = R_yaw_init_ * R_world_alignment_ * R_imu_current;
-
-    // double yaw = std::atan2(R_imu_to_world_(1,0), R_imu_to_world_(0,0)) * 180.0 / M_PI;
-    // double pitch = std::asin(-R_imu_to_world_(2,0)) * 180.0 / M_PI;
-    // current_imu_angles_ = YawPitch(yaw, pitch, timestamp);
-
     R_gimbal_to_world = R_gimbal_to_imu.transpose() * R_imu_current * R_gimbal_to_imu;
 
     // 从旋转矩阵提取欧拉角 (ZYX顺序: yaw, pitch, roll)
@@ -125,36 +120,25 @@ void CoordConverter::updateIMU(const Eigen::Quaterniond& q_absolute, double time
 
     // 更新当前云台角度（弧度值）
     current_imu_angles_ = Orientation(ypr[0], ypr[1], ypr[2], timestamp);
-
-    // utils::logger()->debug("R_yaw_init旋转矩阵:");
-    // for (int i = 0; i < 3; ++i) {
-    //     // 使用 Eigen 的括号运算符来访问矩阵元素
-    //     utils::logger()->debug("  [{:.3f}, {:.3f}, {:.3f}]", 
-    //         R_yaw_init_(i,0), R_yaw_init_(i,1), R_yaw_init_(i,2));
-    // }
-
-    // utils::logger()->debug("wrold_alignment旋转矩阵:");
-    // for (int i = 0; i < 3; ++i) {
-    //     // 使用 Eigen 的括号运算符来访问矩阵元素
-    //     utils::logger()->debug("  [{:.3f}, {:.3f}, {:.3f}]", 
-    //         R_world_alignment_(i,0), R_world_alignment_(i,1), R_world_alignment_(i,2));
-    // }
+    is_initialized_ = true;
 }
 
 void CoordConverter::updateIMU(double yaw, double pitch, double timestamp) {
+    if (!std::isfinite(yaw) || !std::isfinite(pitch)) {
+        return;
+    }
+
+    // 统一弧度语义：yaw / pitch 均为弧度，同步更新 R_gimbal_to_world 与 current_q_abs_
     current_imu_angles_ = Orientation(yaw, pitch, 0.0, timestamp);
     current_timestamp_ = timestamp;
-    
-    double yaw_rad = yaw * M_PI / 180.0;
-    double pitch_rad = pitch * M_PI / 180.0;
-    
-    R_imu_to_world_ = Eigen::AngleAxisd(yaw_rad, Eigen::Vector3d::UnitZ()) *
-                      Eigen::AngleAxisd(pitch_rad, Eigen::Vector3d::UnitY()) *
-                      Eigen::Matrix3d::Identity();
-    
-    if (!is_initialized_) {
-        is_initialized_ = true;
-    }
+
+    R_gimbal_to_world =
+        (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY())).toRotationMatrix();
+    R_imu_to_world_ = R_gimbal_to_world;
+    R_imu_current = R_gimbal_to_imu * R_gimbal_to_world * R_gimbal_to_imu.transpose();
+    current_q_abs_ = Eigen::Quaterniond(R_imu_current).normalized();
+    is_initialized_ = true;
 }
 
 

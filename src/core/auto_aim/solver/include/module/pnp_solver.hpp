@@ -22,9 +22,12 @@ public:
     void setCameraMatrix(const cv::Mat& camera_matrix);
     void setDistortionCoeffs(const cv::Mat& dist_coeffs);
 
-    solver::PnPResult solvePnP(const std::vector<cv::Point2f>& corners,
-                       ArmorType armor_type,
-                       double timestamp = 0.0);
+    solver::PnPResult solvePnP(
+        const std::vector<cv::Point2f>& corners,
+        ArmorType armor_type,
+        double timestamp = 0.0,
+        const Eigen::Matrix3d* R_camera_to_world = nullptr,
+        armor_auto_aim::ArmorName armor_name = armor_auto_aim::ArmorName::not_armor);
 
     bool isInitialized() const {
         return !camera_matrix_.empty() && !dist_coeffs_.empty();
@@ -34,10 +37,11 @@ public:
 private:
     std::vector<cv::Point2f> undistortPoints(const std::vector<cv::Point2f>& distorted_points);
     bool validatePnPResult(const solver::PnPResult& result) const;
-    double calculateReprojectionError(const std::vector<cv::Point3f>& world_points,
-                                     const std::vector<cv::Point2f>& image_points,
-                                     const cv::Mat& rvec,
-                                     const cv::Mat& tvec) const;
+    double calculateReprojectionError(
+        const std::vector<cv::Point3f>& world_points,
+        const std::vector<cv::Point2f>& image_points,
+        const Eigen::Matrix3d& R_a2c,
+        const Eigen::Vector3d& t_cam) const;
 
 private:
     cv::Mat camera_matrix_;

@@ -159,6 +159,7 @@ private:
   double active_lead_time_ = 0.0;  // 本帧 plan(optional, ...) 注入的 lead_time，用于填充同时钟域 check_yaw/pitch
   bool compensate_compute_time_ = true;  // 是否叠加挂钟 MPC 求解耗时 EMA
   double compute_lead_ = 0.0;  // MPC求解耗时的EMA估计(s)，用上一帧补这一帧(now→下发的compute空档)
+  std::chrono::steady_clock::time_point last_fly_time_warn_{};
   utils::PerformanceMonitor perf_;  // 统计 mpc_compute 耗时，定期打印
 
   double filter_bullet_speed(double raw_speed);
@@ -191,7 +192,8 @@ private:
   // 轨迹生成过程中的连续预测（同步透传 self_vel，使 MPC 前馈包含自车平移产生的视在角速度）
   Trajectory get_trajectory(
     predict::Target & target, double yaw0, double bullet_speed,
-    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero(),
+    int delay_offset = 2);
 
   // OutpostTarget 版本
   Eigen::Matrix<double, 2, 1> aim(

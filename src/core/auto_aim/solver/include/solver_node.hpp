@@ -32,7 +32,7 @@ public:
     
     // Gimbal getCurrentGimbal() const;
     
-    // bool isInitialized() const { return coord_converter_->isInitialized(); }
+    bool isInitialized() const { return coord_converter_->isInitialized(); }
     Orientation getCurrentAngles() const { return coord_converter_->getCurrentAngles(); }
     
     PnPResult getLastPnPResult() const { return last_pnp_result_; }
@@ -40,6 +40,8 @@ public:
     CoordConverter* getCoordConverter() { return coord_converter_.get(); }
     YawOptimizer* getYawOptimizer() { return yaw_optimizer_.get(); }
     const cv::Mat& getCameraMatrix() const { return pnp_solver_->getCameraMatrix(); }
+    int getImageWidth() const { return img_width_; }
+    int getImageHeight() const { return img_height_; }
     
 private:
     ArmorName parseArmorNumber(int number) const;
@@ -53,6 +55,8 @@ private:
     
     Armor_pose last_armor_pose_;
     PnPResult last_pnp_result_;
+    int img_width_{0};
+    int img_height_{0};
 };
 
 }

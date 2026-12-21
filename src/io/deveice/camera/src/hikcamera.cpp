@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <MvErrorDefine.h>
 #include <stdexcept>
@@ -45,21 +46,32 @@ HikCamera::HikCamera(const app_config::CameraHikConfig & config)
 : queue_(1, [this] { frame_audit_.record_queue_full(); })
 {
   // 字段直接从 SubConfig 取，与原 load_config 中 yaml 字段值字节级一致。
-  exposure_us_ = config.exposure_ms * 1000.0;
+  configured_exposure_us_ = config.exposure_ms * 1000.0;
+  effective_exposure_us_ = configured_exposure_us_;
   gain_ = config.gain;
   fps_ = config.fps;
   target_size_ = cv::Size(config.target_width, config.target_height);
   hardware_roi_ = config.hardware_roi;
+  balance_white_auto_ = config.balance_white_auto;
+  balance_ratio_red_ = config.balance_ratio_red;
+  balance_ratio_green_ = config.balance_ratio_green;
+  balance_ratio_blue_ = config.balance_ratio_blue;
+  allow_aspect_distortion_ = config.allow_aspect_distortion;
   image_topic_ = config.image_topic;
 
-  utils::logger()->info("[HikCamera] exposure_ms       = {:.3f} ms", exposure_us_ / 1000.0);
-  utils::logger()->info("[HikCamera] exposure_us       = {:.1f} us", exposure_us_);
-  utils::logger()->info("[HikCamera] gain              = {:.3f}", gain_);
-  utils::logger()->info("[HikCamera] fps               = {:.3f}", fps_);
-  utils::logger()->info("[HikCamera] target_width      = {}", target_size_.width);
-  utils::logger()->info("[HikCamera] target_height     = {}", target_size_.height);
-  utils::logger()->info("[HikCamera] hardware_roi      = {}", hardware_roi_);
-  utils::logger()->info("[HikCamera] image_topic       = {}", image_topic_);
+  utils::logger()->info("[HikCamera] exposure_ms             = {:.3f} ms", configured_exposure_us_ / 1000.0);
+  utils::logger()->info("[HikCamera] exposure_us             = {:.1f} us", configured_exposure_us_);
+  utils::logger()->info("[HikCamera] gain                    = {:.3f}", gain_);
+  utils::logger()->info("[HikCamera] fps                     = {:.3f}", fps_);
+  utils::logger()->info("[HikCamera] target_width            = {}", target_size_.width);
+  utils::logger()->info("[HikCamera] target_height           = {}", target_size_.height);
+  utils::logger()->info("[HikCamera] hardware_roi            = {}", hardware_roi_);
+  utils::logger()->info("[HikCamera] balance_white_auto      = {}", balance_white_auto_);
+  utils::logger()->info(
+    "[HikCamera] balance_ratio (R/G/B)   = {}/{}/{}",
+    balance_ratio_red_, balance_ratio_green_, balance_ratio_blue_);
+  utils::logger()->info("[HikCamera] allow_aspect_distortion = {}", allow_aspect_distortion_);
+  utils::logger()->info("[HikCamera] image_topic             = {}", image_topic_);
 
   if (libusb_init(&usb_ctx_) != LIBUSB_SUCCESS) {
     utils::logger()->error("[HikCamera] libusb初始化失败");
@@ -199,11 +211,11 @@ void HikCamera::capture_loop()
       // 曝光中点 = 映射时刻(≈曝光结束附近) - 半个曝光。
       // 曝光优先用帧自带 fExposureTime(μs)——对自动曝光/量化裁剪鲁棒；但海康 USB 相机在
       // GetOneFrameTimeout 里默认不填该字段(需开 ChunkData)，实测恒为 0，故 <1μs 视为无效，
-      // 退回配置曝光 exposure_us_(本代码自动曝光已关，配置值即真实固定曝光)。
+      // 退回生效曝光 effective_exposure_us_(已于帧率设置后读回传感器量化/钳位后的真实固定曝光)。
       // dev_tick==0(不支持) 或映射未收敛 → 回退旧行为 host_recv。
       std::chrono::steady_clock::time_point timestamp;
       if (dev_tick != 0 && mapped) {
-        double exp_us = frame_info.fExposureTime > 1.0 ? frame_info.fExposureTime : exposure_us_;
+        double exp_us = frame_info.fExposureTime > 1.0 ? frame_info.fExposureTime : effective_exposure_us_;
         timestamp = *mapped - std::chrono::microseconds(static_cast<int>(exp_us / 2.0));
         // 诊断(验证期)：host-mapped 应 ≥0 且地板贴近0，说明抖动被剥离；exposure 应≈配置值。
         if (++diag_frame_count_ % 200 == 0) {
@@ -407,6 +419,16 @@ bool HikCamera::start_capture()
   payload_size_ = payload.nCurValue;
   raw_buffer_.reset(new unsigned char[payload_size_]);
 
+  // 显式将 SDK 内部流缓存节点数设为 3（兼顾 USB3 突帧吸收与低队列延迟）
+  const int ret_node_num = MV_CC_SetImageNodeNum(camera_handle_, 3);
+  if (ret_node_num != MV_OK) {
+    utils::logger()->warn(
+      "[HikCamera] MV_CC_SetImageNodeNum(3) 失败 ret=0x{:08x} ({})",
+      static_cast<unsigned int>(ret_node_num), describe_error(ret_node_num));
+  } else {
+    utils::logger()->info("[HikCamera] MV_CC_SetImageNodeNum(3) 设置成功");
+  }
+
   if (MV_CC_StartGrabbing(camera_handle_) != MV_OK) {
     utils::logger()->error("[HikCamera] 启动采集失败");
     release_camera_handle(camera_handle_);
@@ -491,6 +513,15 @@ HikCamera::ParamApplyStatus HikCamera::set_camera_parameters(std::string & error
 
   sensor_max_width_ = static_cast<int>(width_info.nMax);
   sensor_max_height_ = static_cast<int>(height_info.nMax);
+
+  // 非等比软件拉伸防呆：hardware_roi=false 且 allow_aspect_distortion=false 且拉伸 >1% 直接拒启
+  if (!check_aspect_distortion_allowed(
+        hardware_roi_, allow_aspect_distortion_,
+        sensor_max_width_, sensor_max_height_,
+        target_size_.width, target_size_.height, error_out)) {
+    utils::logger()->error("[HikCamera] {}", error_out);
+    return ParamApplyStatus::FatalConfigError;
+  }
 
   const RoiAxisSpec w_spec{width_info.nMin, width_info.nMax, width_info.nInc};
   const RoiAxisSpec h_spec{height_info.nMin, height_info.nMax, height_info.nInc};
@@ -598,11 +629,100 @@ HikCamera::ParamApplyStatus HikCamera::set_camera_parameters(std::string & error
     target_size_.width, target_size_.height, hardware_roi_);
 
   MV_CC_SetEnumValue(camera_handle_, "TriggerMode", MV_TRIGGER_MODE_OFF);
-  MV_CC_SetEnumValue(camera_handle_, "BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_CONTINUOUS);
+
+  // 白平衡模式配置（支持 off / once / continuous）
+  unsigned int wb_mode = MV_BALANCEWHITE_AUTO_CONTINUOUS;
+  if (balance_white_auto_ == "off") {
+    wb_mode = MV_BALANCEWHITE_AUTO_OFF;
+  } else if (balance_white_auto_ == "once") {
+    wb_mode = MV_BALANCEWHITE_AUTO_ONCE;
+  }
+  const int ret_wb = MV_CC_SetEnumValue(camera_handle_, "BalanceWhiteAuto", wb_mode);
+  if (ret_wb != MV_OK) {
+    utils::logger()->warn(
+      "[HikCamera] 设置 BalanceWhiteAuto={} (enum={}) 失败 ret=0x{:08x}",
+      balance_white_auto_, wb_mode, static_cast<unsigned int>(ret_wb));
+  }
+
+  // 当 BalanceWhiteAuto == off 且某通道配置比值 > 0 时，自动探测 Int/Float 寄存器类型写入
+  auto set_balance_ratio_channel = [&](const char * selector_name, int ratio_val) {
+    if (ratio_val <= 0) {
+      return;
+    }
+    const int ret_sel =
+      MV_CC_SetEnumValueByString(camera_handle_, "BalanceRatioSelector", selector_name);
+    if (ret_sel != MV_OK) {
+      utils::logger()->warn(
+        "[HikCamera] 设置 BalanceRatioSelector={} 失败 ret=0x{:08x}",
+        selector_name, static_cast<unsigned int>(ret_sel));
+      return;
+    }
+    MVCC_INTVALUE iv{};
+    if (MV_CC_GetIntValue(camera_handle_, "BalanceRatio", &iv) == MV_OK) {
+      const unsigned int clamped = static_cast<unsigned int>(
+        std::clamp<int64_t>(ratio_val, static_cast<int64_t>(iv.nMin), static_cast<int64_t>(iv.nMax)));
+      const int ret_set = MV_CC_SetIntValue(camera_handle_, "BalanceRatio", clamped);
+      if (ret_set != MV_OK) {
+        utils::logger()->warn(
+          "[HikCamera] 写入 Int BalanceRatio({})={} 失败 ret=0x{:08x}",
+          selector_name, clamped, static_cast<unsigned int>(ret_set));
+      }
+      return;
+    }
+    MVCC_FLOATVALUE fv{};
+    if (MV_CC_GetFloatValue(camera_handle_, "BalanceRatio", &fv) == MV_OK) {
+      const float clamped = std::clamp(
+        static_cast<float>(ratio_val), fv.fMin, fv.fMax);
+      const int ret_set = MV_CC_SetFloatValue(camera_handle_, "BalanceRatio", clamped);
+      if (ret_set != MV_OK) {
+        utils::logger()->warn(
+          "[HikCamera] 写入 Float BalanceRatio({})={:.2f} 失败 ret=0x{:08x}",
+          selector_name, clamped, static_cast<unsigned int>(ret_set));
+      }
+      return;
+    }
+    utils::logger()->warn(
+      "[HikCamera] 相机不支持 Int/Float 读写 BalanceRatio({})", selector_name);
+  };
+
+  if (balance_white_auto_ == "off") {
+    set_balance_ratio_channel("Red", balance_ratio_red_);
+    set_balance_ratio_channel("Green", balance_ratio_green_);
+    set_balance_ratio_channel("Blue", balance_ratio_blue_);
+  }
+
+  auto read_balance_ratio_str = [&](const char * selector_name) -> std::string {
+    if (MV_CC_SetEnumValueByString(camera_handle_, "BalanceRatioSelector", selector_name) != MV_OK) {
+      return "N/A";
+    }
+    MVCC_INTVALUE iv{};
+    if (MV_CC_GetIntValue(camera_handle_, "BalanceRatio", &iv) == MV_OK) {
+      return std::to_string(iv.nCurValue);
+    }
+    MVCC_FLOATVALUE fv{};
+    if (MV_CC_GetFloatValue(camera_handle_, "BalanceRatio", &fv) == MV_OK) {
+      char buf[32]{};
+      std::snprintf(buf, sizeof(buf), "%.2f", fv.fCurValue);
+      return std::string(buf);
+    }
+    return "N/A";
+  };
+
+  const std::string wb_r_str = read_balance_ratio_str("Red");
+  const std::string wb_g_str = read_balance_ratio_str("Green");
+  const std::string wb_b_str = read_balance_ratio_str("Blue");
+
   MV_CC_SetEnumValue(camera_handle_, "ExposureAuto", MV_EXPOSURE_AUTO_MODE_OFF);
-  MV_CC_SetFloatValue(camera_handle_, "ExposureTime", exposure_us_);
+  const int ret_exp = MV_CC_SetFloatValue(
+    camera_handle_, "ExposureTime", static_cast<float>(configured_exposure_us_));
+  if (ret_exp != MV_OK) {
+    utils::logger()->warn(
+      "[HikCamera] 设置 ExposureTime={:.1f}us 失败 ret=0x{:08x}",
+      configured_exposure_us_, static_cast<unsigned int>(ret_exp));
+  }
+
   MV_CC_SetEnumValue(camera_handle_, "GainAuto", MV_GAIN_MODE_OFF);
-  MV_CC_SetFloatValue(camera_handle_, "Gain", gain_);
+  MV_CC_SetFloatValue(camera_handle_, "Gain", static_cast<float>(gain_));
 
   // 显式开启帧率控制，并按当前曝光允许的 [fMin, fMax] 钳位写入，避免超界被静默忽略或跑飞
   const int ret_en = MV_CC_SetBoolValue(camera_handle_, "AcquisitionFrameRateEnable", true);
@@ -631,6 +751,29 @@ HikCamera::ParamApplyStatus HikCamera::set_camera_parameters(std::string & error
       "[HikCamera] 设置 AcquisitionFrameRate={:.2f} 失败 ret=0x{:08x}",
       effective_fps, static_cast<unsigned int>(ret_fps));
   }
+  double actual_fps = effective_fps;
+  MVCC_FLOATVALUE actual_fps_val{};
+  if (MV_CC_GetFloatValue(camera_handle_, "AcquisitionFrameRate", &actual_fps_val) == MV_OK &&
+      std::isfinite(actual_fps_val.fCurValue) && actual_fps_val.fCurValue > 0.0f) {
+    actual_fps = static_cast<double>(actual_fps_val.fCurValue);
+  }
+  // 在 AcquisitionFrameRate 写入后再读回最终生效的 ExposureTime，避免帧率钳位/固件联动改写曝光，
+  // 且只更新 effective_exposure_us_，确保只读配置值 configured_exposure_us_ 在重连重配时绝不漂移。
+  effective_exposure_us_ = configured_exposure_us_;
+  MVCC_FLOATVALUE actual_exp{};
+  if (MV_CC_GetFloatValue(camera_handle_, "ExposureTime", &actual_exp) == MV_OK &&
+      std::isfinite(actual_exp.fCurValue) && actual_exp.fCurValue > 0.0f) {
+    effective_exposure_us_ = static_cast<double>(actual_exp.fCurValue);
+  }
+
+  utils::logger()->info(
+    "[HikCameraSnapshot] sensor={}x{} target={}x{} roi={}x{}+({},{}) hardware_roi={} "
+    "exposure_us={:.1f} (configured={:.1f}) gain={:.2f} wb_mode={} wb_ratio(R/G/B)={}/{}/{} fps={:.2f} (target={:.2f})",
+    sensor_max_width_, sensor_max_height_,
+    target_size_.width, target_size_.height,
+    actual.width, actual.height, actual.offset_x, actual.offset_y, hardware_roi_,
+    effective_exposure_us_, configured_exposure_us_, gain_, balance_white_auto_, wb_r_str, wb_g_str, wb_b_str,
+    actual_fps, fps_);
   return ParamApplyStatus::Ok;
 }
 

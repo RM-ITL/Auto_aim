@@ -12,6 +12,7 @@
 #include <opencv2/highgui.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "draw_tools.hpp"
 #include "logger.hpp"
 #include "math_tools.hpp"
 
@@ -32,12 +33,6 @@ void log_direct_app_config(const std::string & prefix, const app_config::AppConf
   utils::logger()->info("[{}] config.file_size     = {} bytes", prefix, app_config.source_file_size);
   utils::logger()->info(
     "[{}] config.last_write_time_raw = {}", prefix, app_config.source_last_write_raw);
-}
-
-bool has_usable_display()
-{
-  const char * display = std::getenv("DISPLAY");
-  return display != nullptr && display[0] != '\0';
 }
 
 }  // namespace
@@ -69,9 +64,9 @@ DirectAutoAimApp::DirectAutoAimApp(
   if (!std::isfinite(state_timeout_sec_) || state_timeout_sec_ <= 0.05) {
     state_timeout_sec_ = 0.3;
   }
-  if (enable_visualization_ && !has_usable_display()) {
+  if (enable_visualization_ && !utils::has_usable_display()) {
     utils::logger()->warn(
-      "[{}] 未检测到 DISPLAY 环境变量，已自动降级无头模式 (enable_visualization=false)", app_tag_);
+      "[{}] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，已自动降级无头模式 (enable_visualization=false)", app_tag_);
     enable_visualization_ = false;
   }
 
@@ -165,10 +160,9 @@ int DirectAutoAimApp::run()
   int detect_fps_frames = 0;
 
   // EKF 重投影动态 ROI 缓存（与 sentry_node 同源：detecting / tracking / 短暂 temp_lost <= 3 帧维持）
-  std::optional<tracker::TargetVariant> latest_roi_target;
-  std::chrono::steady_clock::time_point latest_roi_target_time{};
-  std::optional<cv::Point2f> last_matched_center;
-  int roi_temp_lost_frames = 0;
+  tracker::DynamicRoiHelper dynamic_roi_helper;
+  auto last_enemy_color = tracker_->enemy_color();
+  int non_auto_aim_frames = 0;
 
   while (!quit_.load()) {
     if (g_direct_stop_requested.load() || !rclcpp::ok()) {
@@ -223,30 +217,54 @@ int DirectAutoAimApp::run()
       debug_packet.bgr_image = img;
     }
 
-    constexpr int kMaxTempLostRoiFrames = 3;
-    std::optional<cv::Point2f> roi_hint;
-    const std::string pre_track_state = tracker_->state();
-    if (
-      latest_roi_target.has_value() &&
-      (pre_track_state == "tracking" || pre_track_state == "detecting" ||
-       (pre_track_state == "temp_lost" && roi_temp_lost_frames <= kMaxTempLostRoiFrames))) {
-      const double roi_dt = utils::delta_time(timestamp, latest_roi_target_time);
-      roi_hint = tracker::predict_roi_center_hint(
-        *latest_roi_target, roi_dt, *solver_,
-        debug_packet.bgr_image.cols, debug_packet.bgr_image.rows);
-      if (
-        !roi_hint.has_value() && pre_track_state == "detecting" &&
-        std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
-        roi_hint = last_matched_center;
+    // 每帧顶部单次采样敌方颜色贯穿 detect()/track()/DebugPacket，变色时同步清零动态 ROI
+    const auto active_enemy_color = tracker_->enemy_color();
+    if (active_enemy_color != last_enemy_color) {
+      dynamic_roi_helper.reset();
+      last_enemy_color = active_enemy_color;
+    }
+
+    // 直连车操作手自瞄意图边沿解锁：连续 5 帧非 AUTO_AIM 模式复位 Tracker 与动态 ROI，释放旧目标锁
+    bool entered_aim_unlocked = false;
+    if (respect_gimbal_mode_ && gimbal_) {
+      if (gimbal_->mode() != io::GimbalMode::AUTO_AIM) {
+        if (non_auto_aim_frames < 5) {
+          ++non_auto_aim_frames;
+          if (non_auto_aim_frames == 5) {
+            entered_aim_unlocked = true;
+            utils::logger()->info(
+              "[{}] 连续 5 帧非 AUTO_AIM 模式，复位 Tracker 与动态 ROI 释放旧目标锁", app_tag_);
+          }
+        }
+      } else {
+        non_auto_aim_frames = 0;
       }
     }
 
-    auto armors = detector_->detect(
-      debug_packet.bgr_image, roi_hint, nullptr, tracker_->enemy_color());
-    std::list<armor_auto_aim::Armor> armor_list(armors.begin(), armors.end());
-    auto targets = tracker_->track(armor_list, timestamp);
+    const bool aim_unlocked =
+      respect_gimbal_mode_ && gimbal_ && (non_auto_aim_frames >= 5);
 
-    const std::string post_track_state = tracker_->state();
+    std::list<armor_auto_aim::Armor> armor_list;
+    std::list<tracker::TargetVariant> targets;
+    std::string post_track_state = "lost";
+
+    if (aim_unlocked) {
+      if (entered_aim_unlocked || tracker_->state() != "lost") {
+        tracker_->reset();
+        dynamic_roi_helper.reset();
+      }
+    } else {
+      const auto roi_hint = dynamic_roi_helper.predict_hint(
+        tracker_->state(), timestamp, *solver_,
+        debug_packet.bgr_image.cols, debug_packet.bgr_image.rows);
+
+      auto armors = detector_->detect(
+        debug_packet.bgr_image, roi_hint, nullptr, active_enemy_color);
+      armor_list.assign(armors.begin(), armors.end());
+      targets = tracker_->track(
+        armor_list, timestamp, true, Eigen::Vector3d::Zero(), active_enemy_color);
+      post_track_state = tracker_->state();
+    }
     ++detect_fps_frames;
     {
       const auto now_fps = std::chrono::steady_clock::now();
@@ -263,28 +281,7 @@ int DirectAutoAimApp::run()
         debug_packet.bgr_image, timestamp, orientation, post_track_state != "lost");
     }
 
-    if (
-      !targets.empty() &&
-      (post_track_state == "tracking" || post_track_state == "detecting" ||
-       post_track_state == "temp_lost")) {
-      latest_roi_target = targets.front();
-      latest_roi_target_time = timestamp;
-      roi_temp_lost_frames = (post_track_state == "temp_lost") ? (roi_temp_lost_frames + 1) : 0;
-      const auto tracked_name = std::visit([](const auto & t) { return t.name; }, targets.front());
-      const auto tracked_type =
-        std::visit([](const auto & t) { return t.armor_type; }, targets.front());
-      last_matched_center.reset();
-      for (const auto & a : armor_list) {
-        if (a.name == tracked_name && a.type == tracked_type) {
-          last_matched_center = a.center;
-          break;
-        }
-      }
-    } else {
-      latest_roi_target.reset();
-      last_matched_center.reset();
-      roi_temp_lost_frames = 0;
-    }
+    dynamic_roi_helper.update(post_track_state, targets, timestamp, armor_list);
 
     // 同帧去重图像<->IMU 偏移标定缓存
     {
@@ -319,7 +316,7 @@ int DirectAutoAimApp::run()
         debug_packet.bullet_speed = gimbal_->state().bullet_speed;
       }
       debug_packet.enemy_color =
-        (tracker_->enemy_color() == armor_auto_aim::Color::red) ? "RED" : "BLUE";
+        (active_enemy_color == armor_auto_aim::Color::red) ? "RED" : "BLUE";
       debug_packet.tracker_state = post_track_state;
       debug_packet.reprojected_armors.reserve(targets.size() * 4);
 

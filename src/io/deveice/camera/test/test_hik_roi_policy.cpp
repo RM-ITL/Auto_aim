@@ -131,6 +131,30 @@ void test_output_queue_try_pop_times_out_when_empty_and_wakes_on_shutdown()
   expect(!got_after_shutdown, "try_pop after shutdown must return false immediately");
 }
 
+void test_aspect_distortion_guard()
+{
+  std::string err;
+  // 1440x1080 -> 1280x1024: sx=0.8889, sy=0.9481 -> 相对差异 ~6.25% > 1%
+  expect(
+    !camera::check_aspect_distortion_allowed(false, false, 1440, 1080, 1280, 1024, err),
+    "non-uniform scaling >1% must be rejected when hardware_roi=false and allow_aspect_distortion=false");
+  expect(!err.empty(), "rejection must populate error message");
+
+  err.clear();
+  expect(
+    camera::check_aspect_distortion_allowed(false, true, 1440, 1080, 1280, 1024, err),
+    "allow_aspect_distortion=true must permit non-uniform scaling for legacy compatibility");
+
+  expect(
+    camera::check_aspect_distortion_allowed(true, false, 1440, 1080, 1280, 1024, err),
+    "hardware_roi=true performs sensor crop without distortion, must pass");
+
+  // 等比缩放 (1440x1080 -> 720x540) 即使 allow_aspect_distortion=false 也必须放行
+  expect(
+    camera::check_aspect_distortion_allowed(false, false, 1440, 1080, 720, 540, err),
+    "uniform scaling must pass even when allow_aspect_distortion=false");
+}
+
 }  // namespace
 
 int main()
@@ -141,5 +165,6 @@ int main()
   test_hardware_roi_unaligned_inc_is_fatal_config_error();
   test_invalid_sensor_spec_is_transient_error();
   test_output_queue_try_pop_times_out_when_empty_and_wakes_on_shutdown();
+  test_aspect_distortion_guard();
   return 0;
 }

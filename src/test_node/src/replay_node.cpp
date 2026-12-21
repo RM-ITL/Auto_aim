@@ -24,6 +24,7 @@
 
 #include "app_config/app_config.hpp"
 #include "armor.hpp"
+#include "draw_tools.hpp"
 #include "logger.hpp"
 
 namespace Application
@@ -102,8 +103,7 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
       [this](const autoaim_msgs::msg::Orienta::ConstSharedPtr msg) { imu_callback(msg); });
   }
 
-  const char * display = std::getenv("DISPLAY");
-  if (display != nullptr && display[0] != '\0') {
+  if (utils::has_usable_display()) {
     try {
       cv::namedWindow(visualization_window_name_, cv::WINDOW_NORMAL);
       window_created_ = true;
@@ -111,7 +111,7 @@ ReplayApp::ReplayApp(const app_config::AppConfig & app_config)
       utils::logger()->warn("[Replay] 创建可视化窗口失败: {}", e.what());
     }
   } else {
-    utils::logger()->info("[Replay] 未检测到 DISPLAY，自动无头模式运行");
+    utils::logger()->warn("[Replay] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，自动无头模式运行");
   }
 
   utils::logger()->info(
@@ -212,23 +212,10 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
     std::chrono::nanoseconds(static_cast<std::int64_t>(last_ts_sec_ * 1e9)));
 
   // 可选 EKF 重投影动态 ROI（与实车节点 100% 同源）
-  constexpr int kMaxTempLostRoiFrames = 3;
   std::optional<cv::Point2f> roi_hint;
   if (use_dynamic_roi_) {
-    const std::string pre_track_state = tracker_->state();
-    if (
-      latest_roi_target_.has_value() &&
-      (pre_track_state == "tracking" || pre_track_state == "detecting" ||
-       (pre_track_state == "temp_lost" && roi_temp_lost_frames_ <= kMaxTempLostRoiFrames))) {
-      const double roi_dt = utils::delta_time(track_t, latest_roi_target_time_);
-      roi_hint = tracker::predict_roi_center_hint(
-        *latest_roi_target_, roi_dt, *solver_, input_bgr.cols, input_bgr.rows);
-      if (
-        !roi_hint.has_value() && pre_track_state == "detecting" &&
-        std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
-        roi_hint = last_matched_center_;
-      }
-    }
+    roi_hint = dynamic_roi_helper_.predict_hint(
+      tracker_->state(), track_t, *solver_, input_bgr.cols, input_bgr.rows);
   }
 
   const auto armors = detector_->detect(input_bgr, roi_hint, nullptr, tracker_->enemy_color());
@@ -269,28 +256,7 @@ void ReplayApp::imu_callback(const autoaim_msgs::msg::Orienta::ConstSharedPtr & 
   auto targets = tracker_->track(armor_list, track_t);
 
   const std::string post_track_state = tracker_->state();
-  if (
-    !targets.empty() &&
-    (post_track_state == "tracking" || post_track_state == "detecting" ||
-     post_track_state == "temp_lost")) {
-    latest_roi_target_ = targets.front();
-    latest_roi_target_time_ = track_t;
-    roi_temp_lost_frames_ = (post_track_state == "temp_lost") ? (roi_temp_lost_frames_ + 1) : 0;
-    const auto tracked_name = std::visit([](const auto & t) { return t.name; }, targets.front());
-    const auto tracked_type =
-      std::visit([](const auto & t) { return t.armor_type; }, targets.front());
-    last_matched_center_.reset();
-    for (const auto & a : armor_list) {
-      if (a.name == tracked_name && a.type == tracked_type) {
-        last_matched_center_ = a.center;
-        break;
-      }
-    }
-  } else {
-    latest_roi_target_.reset();
-    last_matched_center_.reset();
-    roi_temp_lost_frames_ = 0;
-  }
+  dynamic_roi_helper_.update(post_track_state, targets, track_t, armor_list);
 
   // 全链路 Planner + Shooter 离线评估（使用包内同步时间戳与当前云台角）
   std::optional<tracker::TargetVariant> opt_target;

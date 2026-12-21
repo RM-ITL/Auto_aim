@@ -306,11 +306,12 @@ std::vector<cv::Point2f> YawOptimizer::undistort_corners(
     return out;
 }
 
-std::vector<cv::Point2f> YawOptimizer::project_armor_pinhole(
-    const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const
+bool YawOptimizer::project_armor_pinhole(
+    const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name,
+    std::array<cv::Point2f, 4> & out) const
 {
     if (CoordConverter_ == nullptr || camera_matrix_.empty() || !xyz_in_world.allFinite() || !std::isfinite(yaw)) {
-        return {};
+        return false;
     }
     const double pitch_to_use =
         (name == ArmorName::outpost) ? -15.0 * CV_PI / 180.0 : 15.0 * CV_PI / 180.0;
@@ -320,7 +321,7 @@ std::vector<cv::Point2f> YawOptimizer::project_armor_pinhole(
     const Eigen::Vector3d t_cam_mm = CoordConverter_->transform(
         xyz_in_world, CoordinateFrame::WORLD, CoordinateFrame::CAMERA) * 1000.0;
     if (!R_a2c.allFinite() || !t_cam_mm.allFinite()) {
-        return {};
+        return false;
     }
 
     const double fx = camera_matrix_.at<double>(0, 0);
@@ -329,19 +330,27 @@ std::vector<cv::Point2f> YawOptimizer::project_armor_pinhole(
     const double cy = camera_matrix_.at<double>(1, 2);
     const auto & object_points = (type == ArmorType::big) ? PW_BIG : PW_SMALL;
 
-    std::vector<cv::Point2f> pts;
-    pts.reserve(4);
     for (int i = 0; i < 4; ++i) {
         const Eigen::Vector3d obj(object_points[i].x, object_points[i].y, object_points[i].z);
         const Eigen::Vector3d p = R_a2c * obj + t_cam_mm;
         if (p.z() <= 1e-3 || !p.allFinite()) {
-            return {};
+            return false;
         }
-        pts.emplace_back(
+        out[static_cast<std::size_t>(i)] = cv::Point2f(
             static_cast<float>(fx * (p.x() / p.z()) + cx),
             static_cast<float>(fy * (p.y() / p.z()) + cy));
     }
-    return pts;
+    return true;
+}
+
+std::vector<cv::Point2f> YawOptimizer::project_armor_pinhole(
+    const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name) const
+{
+    std::array<cv::Point2f, 4> pts{};
+    if (!project_armor_pinhole(xyz_in_world, yaw, type, name, pts)) {
+        return {};
+    }
+    return std::vector<cv::Point2f>(pts.begin(), pts.end());
 }
 
 Eigen::Matrix<double, 2, 3> YawOptimizer::pixel_jacobian(const Eigen::Vector3d & world_point) const

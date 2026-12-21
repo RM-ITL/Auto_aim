@@ -1,5 +1,6 @@
 #include "extended_kalman_filter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -32,6 +33,7 @@ Eigen::VectorXd ExtendedKalmanFilter::predict(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> f)
 {
   P = F * P * F.transpose() + Q;
+  P = 0.5 * (P + P.transpose()).eval();
   x = f(x);
   return x;
 }
@@ -74,6 +76,7 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
+  P = 0.5 * (P + P.transpose()).eval();
 
   x = x_add(x, K * innovation);
 
@@ -108,14 +111,19 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   total_count_++;
   last_nis = nis;
 
-  recent_nis_failures.push_back(nis_failed ? 1 : 0);
-
-  if (recent_nis_failures.size() > window_size) {
-    recent_nis_failures.pop_front();
+  double recent_rate = 1.0;
+  if (window_size == 0) {
+    recent_nis_failures.clear();
+  } else {
+    recent_nis_failures.push_back(nis_failed ? 1 : 0);
+    while (recent_nis_failures.size() > window_size) {
+      recent_nis_failures.pop_front();
+    }
+    const int recent_failures =
+      std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+    const std::size_t denom = std::max<std::size_t>(20, recent_nis_failures.size());
+    recent_rate = static_cast<double>(recent_failures) / static_cast<double>(denom);
   }
-
-  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
 
   if (innovation.size() >= 4) {
     data["residual_cx"] = innovation[0];

@@ -133,7 +133,6 @@ Traditional_Detector::Traditional_Detector(
     "[Traditional_Detector] enable_pca_subpixel   = {}", enable_pca_subpixel_);
 
   save_path_ = "save/cv";
-  std::filesystem::create_directories(save_path_);
 }
 
 std::list<Armor> Traditional_Detector::detect(const cv::Mat & bgr_img, int frame_count)
@@ -146,7 +145,6 @@ std::list<Armor> Traditional_Detector::detect(const cv::Mat & bgr_img, int frame
   cv::Mat binary_img;
   // cv::threshold(gray_img, binary_img, 0, 255, cv::THRESH_BINARY | cv::THRESH_OTSU); // 采用OTSU阈值
   cv::threshold(gray_img, binary_img, threshold_, 255, cv::THRESH_BINARY);   // 常规阈值
-  cv::imshow("binary_img", binary_img);
 
   // 获取轮廓点
   std::vector<std::vector<cv::Point>> contours;
@@ -315,6 +313,10 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
     for (const auto & contour : contours) {
       if (contour.size() < 4) continue;
       auto rotated_rect = cv::minAreaRect(contour);
+      const double rect_area = static_cast<double>(rotated_rect.size.area());
+      if (cv::contourArea(contour) / std::max(1.0, rect_area) < 0.45) {
+        continue;
+      }
       auto lightbar = Lightbar(rotated_rect, lightbar_id);
 
       if (!check_geometry(lightbar)) continue;
@@ -418,6 +420,7 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
     matched = try_match_pair(threshold_, left_final, right_final);
   }
   if (!matched) return false;
+  bool subpixel_applied = false;
   if (enable_pca_subpixel_) {
     auto refine_with_guard = [&](Lightbar & lb) -> bool {
       const cv::Point2f orig_top = lb.top;
@@ -451,6 +454,7 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
     if (refine_with_guard(left_cand) && refine_with_guard(right_cand)) {
       left_final = left_cand;
       right_final = right_cand;
+      subpixel_applied = true;
     }
   }
 
@@ -468,6 +472,10 @@ bool Traditional_Detector::detect(Armor & armor, const cv::Mat & bgr_img)
   // 同步重算 armor.center，保证紧随其后的 yolov5.cpp center_norm 与精修后四角点一致
   armor.center =
     (armor.points[0] + armor.points[1] + armor.points[2] + armor.points[3]) * 0.25f;
+  armor.corner_refined = true;
+  armor.corner_source = subpixel_applied
+    ? CornerSource::TraditionalSubpixel
+    : CornerSource::TraditionalRect;
   return true;
 }
 
@@ -620,6 +628,12 @@ cv::Point2f Traditional_Detector::get_center_norm(const cv::Mat & bgr_img, const
 
 void Traditional_Detector::save(const Armor & armor) const
 {
+  std::error_code ec;
+  std::filesystem::create_directories(save_path_, ec);
+  if (ec) {
+    utils::logger()->warn("[Traditional_Detector] 创建保存目录 {} 失败: {}", save_path_, ec.message());
+    return;
+  }
   auto file_name = fmt::format("{:%Y-%m-%d_%H-%M-%S}", std::chrono::system_clock::now());
   auto img_path = fmt::format("{}/{}_{}.jpg", save_path_, armor.name, file_name);
   cv::imwrite(img_path, armor.pattern);
@@ -664,6 +678,15 @@ void Traditional_Detector::show_result(
   const cv::Mat & binary_img, const cv::Mat & bgr_img, const std::list<Lightbar> & lightbars,
   const std::list<Armor> & armors, int frame_count) const
 {
+  if (!utils::has_usable_display()) {
+    static bool warned_headless = false;
+    if (!warned_headless) {
+      utils::logger()->warn("[Traditional_Detector] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，跳过调试窗口绘制");
+      warned_headless = true;
+    }
+    return;
+  }
+
   auto detection = bgr_img.clone();
   utils::draw_text(detection, fmt::format("[{}]", frame_count), {10, 30}, {255, 255, 255});
 

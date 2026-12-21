@@ -1,5 +1,6 @@
 #include "full_model.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -38,6 +39,7 @@ Eigen::VectorXd ExtendedKalmanFilter::predict(
   std::function<Eigen::VectorXd(const Eigen::VectorXd &)> f)
 {
   P = F * P * F.transpose() + Q;
+  P = 0.5 * (P + P.transpose()).eval();
   x = f(x);
   return x;
 }
@@ -81,6 +83,7 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   // Stable Compution of the Posterior Covariance
   // https://github.com/rlabbe/Kalman-and-Bayesian-Filters-in-Python/blob/master/07-Kalman-Filter-Math.ipynb
   P = (I - K * H) * P * (I - K * H).transpose() + K * R * K.transpose();
+  P = 0.5 * (P + P.transpose()).eval();
 
   x = x_add(x, K * innovation);  // 复用 pre-fit 新息，滤波输出与原实现一致
 
@@ -121,14 +124,19 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   total_count_++;
   last_nis = nis;
 
-  recent_nis_failures.push_back(nis_failed ? 1 : 0);
-
-  if (recent_nis_failures.size() > window_size) {
-    recent_nis_failures.pop_front();
+  double recent_rate = 1.0;
+  if (window_size == 0) {
+    recent_nis_failures.clear();
+  } else {
+    recent_nis_failures.push_back(nis_failed ? 1 : 0);
+    while (recent_nis_failures.size() > window_size) {
+      recent_nis_failures.pop_front();
+    }
+    const int recent_failures =
+      std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+    const std::size_t denom = std::max<std::size_t>(20, recent_nis_failures.size());
+    recent_rate = static_cast<double>(recent_failures) / static_cast<double>(denom);
   }
-
-  int recent_failures = std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  double recent_rate = static_cast<double>(recent_failures) / recent_nis_failures.size();
 
   if (innovation.size() >= 4) {
     data["residual_yaw"] = innovation[0];
@@ -147,6 +155,86 @@ Eigen::VectorXd ExtendedKalmanFilter::update(
   data["recent_nis_failures"] = recent_rate;
 
   return x;
+}
+
+bool ExtendedKalmanFilter::eval_nis_ldlt(
+  const Eigen::VectorXd & innovation, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
+  double & out_nis) const
+{
+  out_nis = std::numeric_limits<double>::quiet_NaN();
+  if (!innovation.allFinite() || !H.allFinite() || !R.allFinite() || !P.allFinite()) {
+    return false;
+  }
+  if (
+    H.rows() <= 0 || P.rows() <= 0 ||
+    H.cols() != P.rows() || P.rows() != P.cols() || H.rows() != R.rows() ||
+    R.rows() != R.cols() || innovation.size() != H.rows()) {
+    return false;
+  }
+
+  const Eigen::MatrixXd S = H * P * H.transpose() + R;
+  const Eigen::MatrixXd S_sym = 0.5 * (S + S.transpose());
+  if (!S_sym.allFinite()) {
+    return false;
+  }
+  const Eigen::LDLT<Eigen::MatrixXd> S_ldlt(S_sym);
+  const bool s_ok =
+    S_ldlt.info() == Eigen::Success &&
+    S_ldlt.isPositive() &&
+    S_ldlt.vectorD().minCoeff() > 1e-12;
+  if (!s_ok) {
+    return false;
+  }
+
+  const double nis = static_cast<double>(innovation.transpose() * S_ldlt.solve(innovation));
+  if (!std::isfinite(nis) || nis < 0.0) {
+    return false;
+  }
+  out_nis = nis;
+  return true;
+}
+
+void ExtendedKalmanFilter::record_nis_failure(double nis)
+{
+  nis_count_++;
+  last_nis = nis;
+  data["nis"] = nis;
+  data["nis_fail"] = 1.0;
+
+  if (window_size == 0) {
+    recent_nis_failures.clear();
+    data["recent_nis_failures"] = 1.0;
+    return;
+  }
+  recent_nis_failures.push_back(1);
+  while (recent_nis_failures.size() > window_size) {
+    recent_nis_failures.pop_front();
+  }
+  const int recent_failures =
+    std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
+  const std::size_t denom = std::max<std::size_t>(20, recent_nis_failures.size());
+  data["recent_nis_failures"] = static_cast<double>(recent_failures) / static_cast<double>(denom);
+}
+
+bool ExtendedKalmanFilter::update_gated(
+  const Eigen::VectorXd & z, const Eigen::MatrixXd & H, const Eigen::MatrixXd & R,
+  double nis_limit, bool record_rejection,
+  std::function<Eigen::VectorXd(const Eigen::VectorXd &)> h,
+  std::function<Eigen::VectorXd(const Eigen::VectorXd &, const Eigen::VectorXd &)> z_subtract)
+{
+  const Eigen::VectorXd zp = h(x);
+  const Eigen::VectorXd innovation = z_subtract(z, zp);
+  double nis = std::numeric_limits<double>::quiet_NaN();
+  const bool nis_ok = eval_nis_ldlt(innovation, H, R, nis);
+  if (!nis_ok || !std::isfinite(nis_limit) || nis > nis_limit) {
+    if (record_rejection) {
+      record_nis_failure(nis);
+    }
+    return false;
+  }
+
+  update(z, H, R, [&](const Eigen::VectorXd &) { return zp; }, z_subtract);
+  return true;
 }
 
 }  // namespace 

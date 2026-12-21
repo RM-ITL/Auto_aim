@@ -1,6 +1,7 @@
 #ifndef YAW_OPTIMIZER_HPP
 #define YAW_OPTIMIZER_HPP
 
+#include <array>
 #include <Eigen/Dense>
 #include <opencv2/opencv.hpp>
 #include "app_config/app_config.hpp"
@@ -51,6 +52,11 @@ public:
 
     // 去畸变角点至理想针孔像素系（与 project_armor_pinhole / pixel_jacobian 严格同口径）
     std::vector<cv::Point2f> undistort_corners(const std::vector<cv::Point2f> & corners) const;
+
+    // 无畸变纯 Eigen 针孔重投影 4 角点（零堆分配重载；任一角点在相机背面返回 false）
+    bool project_armor_pinhole(
+        const Eigen::Vector3d & xyz_in_world, double yaw, ArmorType type, ArmorName name,
+        std::array<cv::Point2f, 4> & out) const;
 
     // 无畸变纯 Eigen 针孔重投影 4 角点（单位：px；任一角点在相机背面返回空向量）
     std::vector<cv::Point2f> project_armor_pinhole(

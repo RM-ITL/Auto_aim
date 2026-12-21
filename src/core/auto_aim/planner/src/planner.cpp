@@ -1,6 +1,7 @@
 #include "planner.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <vector>
 
@@ -303,10 +304,13 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   // 0. 分兵种合法区间校验 + 变化触发一阶低通滤波
   bullet_speed = filter_bullet_speed(bullet_speed);
 
-  // 1. Predict fly_time（最多 10 轮不动点迭代闭合飞行时间、目标位移与自车出膛速度叠加，收敛阈 0.1 ms 早停）
+  // 1. Predict fly_time（最多 10 轮不动点迭代闭合飞行时间、目标位移与自车出膛速度叠加；
+  //    后半段 iter >= 4 采用 0.5 欠松弛阻尼抑制 2-周期振荡，收敛阈 0.1 ms 早停）
   constexpr double kMinPlanDistance = 1e-3;
   constexpr double kMaxFlyTime = 2.0;
   double fly_time = 0.0;
+  double fly_time_residual = 0.0;
+  bool fly_time_converged = false;
   for (int iter = 0; iter < 10; ++iter) {
     predict::Target pred = target;
     if (fly_time > 0.0) pred.predict(fly_time, safe_self_vel);
@@ -334,15 +338,34 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
       return {false};
     }
     const double next_fly_time = bullet_traj.fly_time;
-    const bool converged = std::abs(next_fly_time - fly_time) < 1e-4;
-    fly_time = next_fly_time;
-    if (converged) break;
+    fly_time_residual = std::abs(next_fly_time - fly_time);
+    if (fly_time_residual < 1e-4) {
+      fly_time = next_fly_time;
+      fly_time_converged = true;
+      break;
+    }
+    fly_time = (iter >= 4) ? (0.5 * (fly_time + next_fly_time)) : next_fly_time;
+  }
+  if (!fly_time_converged) {
+    const auto warn_now = std::chrono::steady_clock::now();
+    if (
+      last_fly_time_warn_ == std::chrono::steady_clock::time_point{} ||
+      utils::delta_time(warn_now, last_fly_time_warn_) >= 1.0)
+    {
+      utils::logger()->warn(
+        "[Planner] 飞时迭代 10 轮未收敛 (fly_time={:.4f}s, residual={:.4f}s, vb={:.2f}m/s)",
+        fly_time, fly_time_residual, bullet_speed);
+      last_fly_time_warn_ = warn_now;
+    }
   }
   target.predict(fly_time, safe_self_vel);
 
   const double max_future_delay = static_cast<double>(HORIZON - HALF_HORIZON - 1) * DT;
   const double safe_shoot_delay =
     std::isfinite(shoot_delay_) ? std::clamp(shoot_delay_, 0.0, max_future_delay) : 0.0;
+  const int delay_offset = std::clamp(
+    static_cast<int>(std::llround(safe_shoot_delay / DT)),
+    0, HORIZON - HALF_HORIZON - 1);
 
   // 2. Get trajectory
   double yaw0;
@@ -401,7 +424,7 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     }
     {
       DebugXyzaGuard guard(debug_xyza);
-      traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel);
+      traj = get_trajectory(target, yaw0, bullet_speed, safe_self_vel, std::max(2, delay_offset));
     }
   } catch (const std::exception & e) {
     utils::logger()->warn("Unsolvable target {:.2f}", bullet_speed);
@@ -435,9 +458,6 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
   }
 
   auto shoot_offset_ = 2;
-  const int delay_offset = std::clamp(
-    static_cast<int>(std::llround(safe_shoot_delay / DT)),
-    0, HORIZON - HALF_HORIZON - 1);
 
   Plan plan;
   plan.control = true;
@@ -485,7 +505,8 @@ Plan Planner::plan(predict::Target target, double bullet_speed, const Eigen::Vec
     plan, /*is_outpost=*/false, /*bypass_ramp=*/(!target.has_track_timestamp()),
     target.tracking_started_at(), eval_stamp);
   const bool settling = utils::delta_time(eval_stamp, selected_since_) < selection_settling_time_;
-  plan.fire = plan.fire && !target.transitioning() && !settling && !command_jump;
+  const bool fly_time_ok_for_fire = fly_time_converged || (fly_time_residual <= 0.01);
+  plan.fire = plan.fire && fly_time_ok_for_fire && !target.transitioning() && !settling && !command_jump;
   last_command_yaw_ = plan.yaw;
   last_command_pitch_ = plan.pitch;
   command_valid_ = plan.control;
@@ -658,9 +679,16 @@ double Planner::compute_spin_half_window(const predict::Target & target, bool & 
     return kMaxTrackHalfWindow;
   }
 
-  // 1) 全步距锯齿波 Bang-bang 加速度物理临界角速度：
-  //    omega_acc = phi_half * sqrt(max_yaw_acc_ / stroke)。
-  const double omega_acc = phi_half * std::sqrt(max_yaw_acc_ / stroke);
+  // 1) 全步距锯齿波物理临界角速度（含 max_yaw_vel_ C^1 连续梯形速度饱和支）：
+  //    - 三角支 (sqrt(stroke * a) <= v_max)：omega_acc = phi_half * sqrt(a / stroke)；
+  //    - 梯形支 (v_max > 0 且 sqrt(stroke * a) > v_max)：omega_acc = 2 * phi_half / (stroke / v_max + v_max / a)。
+  double omega_acc = phi_half * std::sqrt(max_yaw_acc_ / stroke);
+  if (
+    std::isfinite(max_yaw_vel_) && max_yaw_vel_ > 1e-6 &&
+    std::sqrt(stroke * max_yaw_acc_) > max_yaw_vel_)
+  {
+    omega_acc = (2.0 * phi_half) / (stroke / max_yaw_vel_ + max_yaw_vel_ / max_yaw_acc_);
+  }
   double omega_crit = omega_acc;
 
   // 2) 闭环响应延迟带宽约束（仅当 high_speed_delay_time_ > 1 ms 时启用，sim.yaml 零延迟不受影响）：
@@ -1165,33 +1193,72 @@ Eigen::Matrix<double, 2, 1> Planner::aim(const predict::Target & target, double 
 
 // 轨迹生成中的连续预测：
 // - CenterDegraded：全 HORIZON 沿车体中心前缘平顺推进（含目标平动与自车速度前馈），彻底消除超高速追板失锁；
-// - NormalPlate：沿当前选中板保持光滑无跳变参考斜坡，避免非因果双边 MPC 因未来阶跃提前拉偏当前板瞄准角。
+// - NormalPlate：沿当前选中板保持光滑无跳变参考斜坡，避免非因果双边 MPC 因未来阶跃提前拉偏当前板瞄准角；
+// - 核心窗 [HALF_HORIZON - 2, HALF_HORIZON + delay_offset] 严格 fail-closed，视界外围不可解采样点安全 hold 相邻有效角。
 Trajectory Planner::get_trajectory(
-  predict::Target & target, double yaw0, double bullet_speed, const Eigen::Vector3d & self_vel)
+  predict::Target & target, double yaw0, double bullet_speed, const Eigen::Vector3d & self_vel,
+  int delay_offset)
 {
   Trajectory traj;
 
-  target.predict(-DT * (HALF_HORIZON + 1), self_vel);
-  auto yaw_pitch_last = aim(target, bullet_speed);
+  // 采样 HORIZON + 2 个时刻：s = 0 对应 i = -1，s = i + 1 对应 traj.col(i)，s = HORIZON + 1 对应 i = HORIZON
+  constexpr int kNumSamples = HORIZON + 2;
+  std::array<Eigen::Matrix<double, 2, 1>, kNumSamples> samples{};
+  std::array<bool, kNumSamples> valid{};
+  valid.fill(false);
 
-  target.predict(DT, self_vel);  // [0] = -HALF_HORIZON * DT -> [HALF_HORIZON] = 0
-  auto yaw_pitch = aim(target, bullet_speed);
+  target.predict(-DT * (HALF_HORIZON + 1), self_vel);
+  for (int s = 0; s < kNumSamples; ++s) {
+    if (s > 0) {
+      target.predict(DT, self_vel);
+    }
+    try {
+      const auto yp = aim(target, bullet_speed);
+      if (yp.allFinite()) {
+        samples[static_cast<std::size_t>(s)] = yp;
+        valid[static_cast<std::size_t>(s)] = true;
+      }
+    } catch (const std::exception &) {
+      valid[static_cast<std::size_t>(s)] = false;
+    }
+  }
+
+  const int clamped_delay = std::clamp(delay_offset, 0, HORIZON - HALF_HORIZON - 1);
+  const int core_lo = std::max(0, HALF_HORIZON - 2);
+  const int core_hi = std::min(HORIZON - 1, HALF_HORIZON + clamped_delay);
+  for (int i = core_lo; i <= core_hi; ++i) {
+    if (!valid[static_cast<std::size_t>(i + 1)]) {
+      throw std::runtime_error("Unsolvable target in core horizon window!");
+    }
+  }
+
+  // 外围采样点无解时向远离核心窗方向 hold 相邻有效角（前向外围 hold 前一有效角，后向历史外围 hold 后一有效角）
+  for (int s = HALF_HORIZON + 2; s < kNumSamples; ++s) {
+    if (!valid[static_cast<std::size_t>(s)]) {
+      samples[static_cast<std::size_t>(s)] = samples[static_cast<std::size_t>(s - 1)];
+      valid[static_cast<std::size_t>(s)] = true;
+    }
+  }
+  for (int s = HALF_HORIZON; s >= 0; --s) {
+    if (!valid[static_cast<std::size_t>(s)]) {
+      samples[static_cast<std::size_t>(s)] = samples[static_cast<std::size_t>(s + 1)];
+      valid[static_cast<std::size_t>(s)] = true;
+    }
+  }
 
   for (int i = 0; i < HORIZON; i++) {
-    target.predict(DT, self_vel);
-    auto yaw_pitch_next = aim(target, bullet_speed);
+    const auto & yaw_pitch_last = samples[static_cast<std::size_t>(i)];
+    const auto & yaw_pitch = samples[static_cast<std::size_t>(i + 1)];
+    const auto & yaw_pitch_next = samples[static_cast<std::size_t>(i + 2)];
 
-    auto yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
-    auto pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
+    const double yaw_vel = utils::limit_rad(yaw_pitch_next(0) - yaw_pitch_last(0)) / (2 * DT);
+    const double pitch_vel = (yaw_pitch_next(1) - yaw_pitch_last(1)) / (2 * DT);
 
     // 相对 yaw0 连续解包裹，避免目标跨 ±π 远离 yaw0 时在 Xref 中注入 ±2π 跳变
     const double rel_yaw = (i == 0)
                              ? utils::limit_rad(yaw_pitch(0) - yaw0)
                              : (traj(0, i - 1) + utils::limit_rad(yaw_pitch(0) - yaw_pitch_last(0)));
     traj.col(i) << rel_yaw, yaw_vel, yaw_pitch(1), pitch_vel;
-
-    yaw_pitch_last = yaw_pitch;
-    yaw_pitch = yaw_pitch_next;
   }
   // 将整条解包裹曲线平移到 traj(0, HALF_HORIZON) == 0（精确锚定 yaw0）
   const double anchor_shift = traj(0, HALF_HORIZON);

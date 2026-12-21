@@ -340,6 +340,82 @@ void test_subpixel_atomic_rollback_on_single_side_failure(
   check(left_changed == right_changed, "亚像素精修必须双灯条全成原子提交，禁止单侧半精修");
 }
 
+void test_l_shaped_contour_rejected_by_fill_ratio(const app_config::ClassifierConfig & cls_cfg)
+{
+  // 构造 L 型异形反光轮廓：竖臂长 60 px 宽 6 px，底横臂长 28 px 宽 6 px。
+  // 其最小外接旋转矩形面积远大于实际轮廓面积（填充率 < 0.45），必须被轮廓填充率门控拦截。
+  cv::Mat img(480, 640, CV_8UC3, cv::Scalar(10, 10, 10));
+  const cv::Scalar bright(235, 240, 255);
+  // 左灯条：L 型异形轮廓
+  cv::rectangle(img, cv::Point(257, 200), cv::Point(263, 260), bright, cv::FILLED);
+  cv::rectangle(img, cv::Point(257, 254), cv::Point(285, 260), bright, cv::FILLED);
+  // 右灯条：同样 L 型异形轮廓（确保即使两轮廓对称也不允许配对通过）
+  cv::rectangle(img, cv::Point(377, 200), cv::Point(383, 260), bright, cv::FILLED);
+  cv::rectangle(img, cv::Point(377, 254), cv::Point(405, 260), bright, cv::FILLED);
+
+  const std::vector<cv::Point2f> orig_pts = {
+    {260.0f, 200.0f}, {380.0f, 200.0f}, {380.0f, 260.0f}, {260.0f, 260.0f}};
+  auto armor = make_yolo_armor(orig_pts[0], orig_pts[1], orig_pts[2], orig_pts[3]);
+
+  armor_auto_aim::Traditional_Detector det(make_trad_cfg(false), cls_cfg, false);
+  check(!det.detect(armor, img), "填充率 < 0.45 的 L 型异形轮廓必须被门控拦截");
+  check(!armor.corner_refined, "L 型轮廓拦截后 corner_refined 必须保持 false");
+  check(
+    armor.corner_source == armor_auto_aim::CornerSource::UnknownOrIdeal,
+    "未精修回退时 detector 不得篡改原 corner_source");
+  for (std::size_t i = 0; i < 4; ++i) {
+    check(cv::norm(armor.points[i] - orig_pts[i]) < 1e-6, "L 型轮廓拦截后不得篡改原角点");
+  }
+}
+
+void test_corner_source_state_transitions(const app_config::ClassifierConfig & cls_cfg)
+{
+  cv::Mat img(1080, 1440, CV_8UC3, cv::Scalar(10, 10, 10));
+  const cv::Point2f l_top(660.0f, 490.0f);
+  const cv::Point2f l_bot(670.0f, 570.0f);
+  const cv::Point2f r_top(790.0f, 492.0f);
+  const cv::Point2f r_bot(800.0f, 572.0f);
+  draw_lightbar(img, l_top, l_bot, 8.0f);
+  draw_lightbar(img, r_top, r_bot, 8.0f);
+  cv::GaussianBlur(img, img, cv::Size(3, 3), 0.8);
+
+  // 1) 默认构造状态应为 UnknownOrIdeal
+  auto a_rect = make_yolo_armor(l_top, r_top, r_bot, l_bot);
+  check(
+    a_rect.corner_source == armor_auto_aim::CornerSource::UnknownOrIdeal && !a_rect.corner_refined,
+    "新构造 Armor 默认 corner_source 必须为 UnknownOrIdeal");
+
+  // 2) enable_pca_subpixel=false -> TraditionalRect
+  armor_auto_aim::Traditional_Detector det_rect(make_trad_cfg(false), cls_cfg, false);
+  check(det_rect.detect(a_rect, img), "关闭亚像素时应精修成功");
+  check(
+    a_rect.corner_refined && a_rect.corner_source == armor_auto_aim::CornerSource::TraditionalRect,
+    "关闭亚像素精修成功时 corner_source 必须为 TraditionalRect");
+
+  // 3) enable_pca_subpixel=true 且双灯条原子提交成功 -> TraditionalSubpixel
+  auto a_sub = make_yolo_armor(l_top, r_top, r_bot, l_bot);
+  armor_auto_aim::Traditional_Detector det_sub(make_trad_cfg(true), cls_cfg, false);
+  check(det_sub.detect(a_sub, img), "开启亚像素时应精修成功");
+  check(
+    a_sub.corner_refined && a_sub.corner_source == armor_auto_aim::CornerSource::TraditionalSubpixel,
+    "双灯条亚像素原子提交成功时 corner_source 必须为 TraditionalSubpixel");
+
+  // 4) 亚像素回退时（右侧灯条贴底边导致单侧亚像素失败）应降级标记为 TraditionalRect
+  cv::Mat asym(82, 320, CV_8UC3, cv::Scalar(10, 10, 10));
+  draw_lightbar(asym, cv::Point2f(100.0f, 20.0f), cv::Point2f(100.0f, 68.0f), 6.0f);
+  draw_lightbar(asym, cv::Point2f(200.0f, 31.0f), cv::Point2f(200.0f, 80.0f), 6.0f);
+  cv::GaussianBlur(asym, asym, cv::Size(5, 5), 1.2);
+  auto a_fallback = make_yolo_armor(
+    cv::Point2f(100.0f, 20.0f), cv::Point2f(200.0f, 31.0f),
+    cv::Point2f(200.0f, 80.0f), cv::Point2f(100.0f, 68.0f));
+  check(det_sub.detect(a_fallback, asym), "单侧贴边场景应精修成功（亚像素回退或双成）");
+  check(
+    a_fallback.corner_refined &&
+      (a_fallback.corner_source == armor_auto_aim::CornerSource::TraditionalRect ||
+       a_fallback.corner_source == armor_auto_aim::CornerSource::TraditionalSubpixel),
+    "精修成功时 corner_source 必须为 TraditionalRect 或 TraditionalSubpixel");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -364,6 +440,8 @@ int main(int argc, char ** argv)
     test_adaptive_pair_failure_fallback_to_fixed_threshold(cls_cfg);
     test_pure_red_and_blue_channel_order_invariant(cls_cfg);
     test_subpixel_atomic_rollback_on_single_side_failure(cls_cfg);
+    test_l_shaped_contour_rejected_by_fill_ratio(cls_cfg);
+    test_corner_source_state_transitions(cls_cfg);
     std::cout << "test_corner_refine: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

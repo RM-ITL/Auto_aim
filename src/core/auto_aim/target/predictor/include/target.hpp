@@ -146,6 +146,13 @@ public:
   // §9-E 初始化 π 歧义消解：用可见板数最大化在 yaw 与 yaw+π 间选朝向（仅 uv 模式，构造后调用一次）。
   void disambiguate_pi();
 
+  // 首次建轨同帧正交双板解析初始化：刷新车心/朝向/半径初值并置 multi_plate_observed_=true（不提前置 nominal_valid_）。
+  bool try_init_from_dual_obs(const solver::Armor_pose & a, const solver::Armor_pose & b);
+
+  // 世界角点与纯解析角点状态雅可比（只读几何查询，亦供单测直接校验 ∂corner/∂θ 解析 vs 数值精度）
+  Eigen::Vector3d uv_armor_corner_world(const Eigen::VectorXd & x, int id, int k) const;
+  Eigen::Matrix<double, 3, 11> uv_corner_state_jacobian(int id, int k) const;
+
   // 兼容输出：返回当前权威模型（切换融合期间为融合结果）。单板模型激活时为合成 11D 状态。
   Eigen::VectorXd ekf_x() const;
   // 始终返回整车 EKF（诊断用；单板模型激活时它是非激活模型）。
@@ -252,19 +259,17 @@ private:
   Eigen::Vector4d armor_obs_xyza_ = Eigen::Vector4d::Zero();
   bool armor_obs_valid_ = false;
 
-  bool is_parameter_reliable(int param_idx, double threshold) const;  // 置信度检查，来进行l和h状态变量的可用性判断
-
-  void update_ypda(const solver::Armor_pose & armor_pose, int id);  // yaw pitch distance angle
+  bool update_ypda(
+    const solver::Armor_pose & armor_pose, int id, bool record_rejection = true);  // yaw pitch distance angle
   // 去畸变 8D 联合 UV 像素更新；单板观测（single_plate_obs=true）时附加 1D 左右灯条深度差约束（9D），
   // 返回本次实际生效的观测级 NIS 门限供恢复验收严格对齐。
-  double update_uv(const solver::Armor_pose & armor_pose, int id, bool single_plate_obs = false);
+  double update_uv(
+    const solver::Armor_pose & armor_pose, int id, bool single_plate_obs = false,
+    bool record_rejection = true);
   void clamp_state();                                               // 状态 clamp：防 r 穿负 / 速度爆炸(§9-F)
 
   // uv 观测辅助
   bool uv_slot_faces_camera(int id) const;                          // §9-B 可见性：槽位是否朝相机
-  Eigen::Vector3d uv_armor_corner_world(const Eigen::VectorXd & x, int id, int k) const;  // 世界角点
-  // §9-C 混合解析雅可比：单角点 ∂世界角点/∂状态 (3×11)，θ 数值中心差分、其余解析。
-  Eigen::Matrix<double, 3, 11> uv_corner_state_jacobian(int id, int k) const;
   // §9-D 索引递推关联：观测→槽位（锚点 + 像素横坐标排序 + ±1 mod armor_num_）。返回每个 pose 的 slot。
   // ref_slot >= 0 时用其作为滞回/优先参考槽位（候选恢复阶段传 recovery_primary_slot_），默认 -1 沿用 last_id。
   std::vector<int> uv_associate(

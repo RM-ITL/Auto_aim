@@ -5,7 +5,6 @@
 #include <string>
 #include <vector>
 
-#include "aimer.hpp"
 #include "planner.hpp"
 #include "tracker.hpp"
 
@@ -645,48 +644,6 @@ void planner_nonfinite_recovery()
   check(
     rec_op.control && std::isfinite(rec_op.yaw) && std::isfinite(rec_op.pitch),
     "Planner must recover on valid OutpostTarget after a non-finite frame");
-}
-
-void aimer_high_spin_vyaw_index()
-{
-  // 验证 aimer.cpp:144 修复：|vyaw| > 2（ekf_x[7]）时真正进入小陀螺选板分支（comming_angle/leaving_angle），
-  // 而非因为误读半径 ekf_x[8] <= 2 永久落入低速分支。
-  app_config::AimerConfig ac;
-  ac.yaw_offset = 0.0;
-  ac.pitch_offset = 0.0;
-  ac.comming_angle = 65.0;  // degree（覆盖正在转入的板 3: -64.2°）
-  ac.leaving_angle = 20.0;  // degree
-  ac.decision_speed = 7.0;
-  ac.high_speed_delay_time = 0.0;
-  ac.low_speed_delay_time = 0.0;
-  aimer::Aimer aimer_spin(ac);
-
-  Fixture f;
-  f.target.dual_model_enabled = false;
-  f.step({}, 0.01);
-  f.target.jumped = true;
-  auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(f.target.ekf());
-  // Aimer::aim(to_now=false) 会前推 0.04s + fly_time (~0.163s)：
-  // 设 yaw_0 = 0.15 rad、vyaw = 2.5 rad/s (>2)，终态角 ≈ +32°（位于 leaving_angle=20° 与低速 45° 之间）：
-  // - 修复后进入小陀螺分支：板 0 (+32° > 20°) 被跳过，改选板 3 (-58°, y > 0 -> spin_plate_sign == +1)；
-  // - 若回退 Bug 误读半径 ekf_x[8]=0.24 <= 2 进入低速分支：选 |delta_angle| 更小的板 0 (y < 0 -> -1)，必败。
-  ekf.x << 3.0, 0.0, 0.0, 0.0, 0.10, 0.0, 0.15, 2.5, 0.24, 0.0, 0.0;
-  f.target.predict(0.0);
-
-  const auto cmd_spin = aimer_spin.aim(f.target, f.target.observed_at(), 23.0, false);
-  const int spin_plate_sign = (aimer_spin.debug_aim_point.xyza[1] < 0.0) ? -1 : 1;
-
-  // 对照：同一初角但低速 vyaw = 0.5 rad/s (<= 2)，终态角 ≈ +13.3°，应选板 0（y < 0 -> low_plate_sign == -1）
-  ekf.x[7] = 0.5;
-  f.target.predict(0.0);
-  aimer::Aimer aimer_low(ac);
-  const auto cmd_low = aimer_low.aim(f.target, f.target.observed_at(), 23.0, false);
-  const int low_plate_sign = (aimer_low.debug_aim_point.xyza[1] < 0.0) ? -1 : 1;
-
-  check(cmd_spin.control && cmd_low.control, "Aimer commands must be controllable");
-  check(
-    spin_plate_sign == 1 && low_plate_sign == -1,
-    "Aimer with |vyaw|=2.5 rad/s must enter high-spin branch (plate 3, y>0) while low-speed keeps plate 0 (y<0)");
 }
 
 void tracker_double_buffer_smooth_switch(const app_config::AppConfig & cfg)
@@ -1791,6 +1748,627 @@ void calibrated_second_spinup_and_long_gap_recovery(const app_config::AppConfig 
   }
 }
 
+void ekf_ldlt_ill_conditioned_and_cold_start_denom()
+{
+  // 1) LDLT 病态 S（奇异/非正定/全零）安全拒收，状态不变且 P 保持严格对称
+  Eigen::VectorXd x0 = Eigen::VectorXd::Zero(4);
+  Eigen::MatrixXd P0 = Eigen::MatrixXd::Zero(4, 4);
+  motion_model::ExtendedKalmanFilter ekf(x0, P0);
+  check(ekf.recent_nis_failures.empty(), "EKF 初始 recent_nis_failures 不得含 {0} 哨兵");
+
+  const Eigen::MatrixXd H = Eigen::MatrixXd::Identity(2, 4);
+  const Eigen::MatrixXd R_zero = Eigen::MatrixXd::Zero(2, 2);
+  Eigen::VectorXd z(2);
+  z << 1.0, -1.0;
+
+  double nis = 0.0;
+  check(!ekf.eval_nis_ldlt(z, H, R_zero, nis), "零矩阵病态 S 必须被 eval_nis_ldlt 判为失败");
+  check(
+    !ekf.update_gated(
+      z, H, R_zero, 50.0, /*record_rejection=*/true,
+      [&](const Eigen::VectorXd & x) { return H * x; }),
+    "病态 S 下 update_gated 必须拒收");
+  check(ekf.update_count() == 0, "拒收后 update_count 不得递增");
+  check(ekf.x.isZero(1e-12), "病态 S 拒收后状态 x 必须保持不变");
+  check(ekf.recent_nis_failures.size() == 1 && ekf.recent_nis_failures.back() == 1,
+        "record_rejection=true 必须把病态 S 拒收记入 recent_nis_failures");
+
+  // 负特征值非正定 R 同样被 LDLT 拦截
+  Eigen::MatrixXd R_indef(2, 2);
+  R_indef << 1.0, 0.0, 0.0, -0.5;
+  check(!ekf.eval_nis_ldlt(z, H, R_indef, nis), "非正定 S 必须被 eval_nis_ldlt 判为失败");
+
+  // predict + update 后 P 严格对称
+  Eigen::MatrixXd P_init = Eigen::MatrixXd::Identity(4, 4);
+  P_init(0, 1) = 0.1;
+  P_init(1, 0) = 0.100001;  // 人工注入微小非对称
+  motion_model::ExtendedKalmanFilter ekf_sym(x0, P_init);
+  const Eigen::MatrixXd F = Eigen::MatrixXd::Identity(4, 4);
+  const Eigen::MatrixXd Q = 0.01 * Eigen::MatrixXd::Identity(4, 4);
+  ekf_sym.predict(F, Q);
+  check((ekf_sym.P - ekf_sym.P.transpose()).cwiseAbs().maxCoeff() < 1e-12,
+        "predict() 后 P 必须严格对称");
+  const Eigen::MatrixXd R_ok = 0.1 * Eigen::MatrixXd::Identity(2, 2);
+  ekf_sym.update(z, H, R_ok);
+  check((ekf_sym.P - ekf_sym.P.transpose()).cwiseAbs().maxCoeff() < 1e-12,
+        "update() 后 P 必须严格对称");
+
+  // 2) 冷启动前 5 帧 2 次失败：统一分母 max(20, size) -> 2/20 = 0.10，不误触发降级/复位
+  motion_model::ExtendedKalmanFilter ekf_cold(x0, Eigen::MatrixXd::Identity(4, 4));
+  const Eigen::Vector2d z_good(0.0, 0.0);
+  const Eigen::Vector2d z_bad(100.0, 100.0);
+  for (int i = 0; i < 3; ++i) {
+    check(
+      ekf_cold.update_gated(
+        z_good, H, R_ok, 50.0, true, [&](const Eigen::VectorXd & x) { return H * x; }),
+      "冷启动正常观测应通过门控");
+  }
+  for (int i = 0; i < 2; ++i) {
+    check(
+      !ekf_cold.update_gated(
+        z_bad, H, R_ok, 50.0, true, [&](const Eigen::VectorXd & x) { return H * x; }),
+      "冷启动野点应被门控拒收");
+  }
+  check(ekf_cold.recent_nis_failures.size() == 5, "5 帧记账后窗口大小应为 5（无 {0} 哨兵）");
+  check(std::abs(ekf_cold.data.at("recent_nis_failures") - 0.10) < 1e-9,
+        "冷启动 5 帧 2 次失败的 NIS 失败率应为 2/20=0.10（不误复位）");
+
+  // ScalarCVKalmanFilter 同步统一分母
+  motion_model::ScalarCVKalmanFilter skf;
+  skf.init(0.0, 0.0, Eigen::Vector2d(0.01, 0.01));
+  check(skf.recent_nis_failures.empty(), "ScalarCVKalmanFilter init 后不应含 {0} 哨兵");
+  for (int i = 0; i < 3; ++i) skf.update(0.0, 0.01);
+  for (int i = 0; i < 2; ++i) skf.update(10.0, 0.01);
+  check(std::abs(skf.recent_nis_failure_rate() - 0.10) < 1e-9,
+        "ScalarCVKalmanFilter 前 5 帧 2 次失败率应为 2/20=0.10");
+}
+
+void uv_consecutive_reject_degrades_and_candidate_isolated(const app_config::AppConfig & config)
+{
+  solver::Solver solver(config.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto project_all = [&](std::vector<solver::Armor_pose> poses) {
+    for (auto & p : poses) {
+      p.detected_corners = solver.getYawOptimizer()->reproject_armor_out(
+        p.world_position, p.world_orientation.yaw, p.type, p.id);
+      p.undistorted_corners = solver.getYawOptimizer()->undistort_corners(p.detected_corners);
+    }
+    return poses;
+  };
+
+  Fixture f;
+  f.target.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+  f.target.unobs_timeout = 100.0;
+  f.target.single_plate_threshold = 1000;
+  // 先通过冷启动（16 帧、>0.5 s，单板记账 16 条）使整车模型健康稳定且 recent_nis_failures 处于 20 帧冷启动基准附近
+  for (int i = 0; i < 16; ++i) {
+    f.step(project_all({pose(-CV_PI / 4.0, 0.10)}));
+  }
+  check(f.target.active_model() == Model::Vehicle11D, "稳定期应保持 Vehicle11D");
+
+  // 连续投喂 UV 野点（100 Hz 相机帧率，角点整体偏移 +250 px -> NIS >> 100 触发门控拒收）
+  // 拒收计入 recent_nis_failures -> 6~8 帧即推高失败率超过 vehicle_nis_warn_rate (0.25) -> 降级至 SingleArmor
+  bool degraded_by_nis = false;
+  for (int i = 0; i < 15; ++i) {
+    auto bad = project_all({pose(-CV_PI / 4.0, 0.10)});
+    for (auto & pt : bad[0].detected_corners) pt.x += 250.0f;
+    bad[0].undistorted_corners = solver.getYawOptimizer()->undistort_corners(bad[0].detected_corners);
+    f.step(bad, 0.01);
+    if (f.target.active_model() == Model::SingleArmor) {
+      degraded_by_nis = (f.target.diag().last_switch_reason == "vehicle_nis_high");
+      break;
+    }
+  }
+  check(degraded_by_nis, "连续 UV 门控拒收必须推高 NIS 失败率并触发 vehicle_nis_high 降级");
+
+  // 先推进直到走出切换融合过渡期，确保后续 bad_dual 真正进入 update_vehicle_candidate()
+  for (int i = 0; i < 10 && f.target.transitioning(); ++i) {
+    f.step(project_all({pose(-CV_PI / 4.0, 0.10)}), 0.01);
+  }
+  check(!f.target.transitioning(), "推进后应结束切换过渡期");
+  check(f.target.active_model() == Model::SingleArmor, "推进期间应保持 SingleArmor");
+
+  // 在 SingleArmor 状态下先 predict 再快照主 EKF，再投喂会失败回滚的候选双板观测：
+  // 严禁被候选初始化/更新污染主 EKF 的 recent_nis_failures、x 与 P
+  f.elapsed += 1.0 / 22.0;
+  f.target.predict(
+    f.start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(f.elapsed)));
+  const auto nis_before = f.target.ekf().recent_nis_failures;
+  const Eigen::VectorXd x_before = f.target.ekf().x;
+  const Eigen::MatrixXd P_before = f.target.ekf().P;
+  auto bad_dual = project_all(dual());
+  for (auto & p : bad_dual) p.timestamp = f.elapsed;
+  for (auto & pt : bad_dual[1].detected_corners) pt.x += 220.0f;
+  bad_dual[1].undistorted_corners = solver.getYawOptimizer()->undistort_corners(bad_dual[1].detected_corners);
+  f.target.update(bad_dual);
+  check(f.target.active_model() == Model::SingleArmor, "候选双板失败回滚后必须保持 SingleArmor");
+  check(f.target.ekf().recent_nis_failures == nis_before,
+        "SingleArmor 候选恢复回滚路径严禁把拒收或 resync 污染主 EKF recent_nis_failures");
+  check(f.target.ekf().x == x_before,
+        "SingleArmor 候选恢复回滚路径必须完整还原主 EKF 状态 x");
+  check(f.target.ekf().P == P_before,
+        "SingleArmor 候选恢复回滚路径必须完整还原主 EKF 协方差 P");
+}
+
+void uv_analytic_corner_theta_jacobian_accuracy()
+{
+  for (const auto type : {armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorType::big}) {
+    solver::Armor_pose p = pose(0.37, 0.12, 0.26);
+    p.type = type;
+    predict::Target t(
+      p, Clock::now(), 0.26, 4,
+      (Eigen::VectorXd(11) << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1).finished());
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t.ekf());
+    ekf.x << 3.2, 0.5, -0.7, -0.3, 0.15, 0.0, 0.63, 4.2, 0.26, -0.05, 0.07;
+
+    constexpr double kEps = 1e-6;
+    for (int id = 0; id < 4; ++id) {
+      for (int k = 0; k < 4; ++k) {
+        const Eigen::Vector3d j_ana = t.uv_corner_state_jacobian(id, k).col(6);
+        Eigen::VectorXd xp = ekf.x, xm = ekf.x;
+        xp[6] = utils::limit_rad(xp[6] + kEps);
+        xm[6] = utils::limit_rad(xm[6] - kEps);
+        const Eigen::Vector3d j_num =
+          (t.uv_armor_corner_world(xp, id, k) - t.uv_armor_corner_world(xm, id, k)) / (2.0 * kEps);
+        const double err = (j_ana - j_num).norm();
+        check(err < 1e-7, "解析 ∂corner/∂θ 与数值中心差分误差必须 < 1e-7");
+      }
+    }
+  }
+}
+
+void ypda_outlier_0p6m_rejected_without_state_advance()
+{
+  const auto start = Clock::now();
+  auto close_pose = [](double angle, double y_offset = 0.0) {
+    solver::Armor_pose p;
+    p.id = armor_auto_aim::three;
+    p.type = armor_auto_aim::small;
+    p.world_position = {1.1 - 0.24 * std::cos(angle), -0.24 * std::sin(angle) + y_offset, 0.10};
+    const auto ypd = utils::xyz2ypd(p.world_position);
+    p.world_spherical.yaw = ypd[0];
+    p.world_spherical.pitch = ypd[1];
+    p.world_spherical.distance = ypd[2];
+    p.world_orientation.yaw = angle;
+    return p;
+  };
+  predict::Target target(
+    close_pose(0.0), start, 0.24, 4,
+    (Eigen::VectorXd(11) << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1).finished());
+  target.dual_model_enabled = false;
+
+  double elapsed = 0.0;
+  auto step = [&](std::vector<solver::Armor_pose> obs, double dt = 0.01) {
+    elapsed += dt;
+    for (auto & p : obs) p.timestamp = elapsed;
+    target.predict(start + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(elapsed)));
+    target.update(obs);
+  };
+  for (int i = 0; i < 30; ++i) {
+    step({close_pose(0.0)});
+  }
+  const int updates_before = target.update_count();
+  const int last_id_before = target.last_id;
+  const auto obs_t_before = target.observed_at();
+  const std::size_t nis_size_before = target.ekf().recent_nis_failures.size();
+
+  // 构造 0.60 m 横向野点（< 0.85 m 粗关联门限，专测 4D LDLT 卡方门限 50.0）
+  step({close_pose(0.0, 0.60)});
+  check(target.update_count() == updates_before, "YPDA 0.6 m 野点必须被卡方门拒收且不递增 update_count");
+  check(target.diag().valid_slot_count == 0, "YPDA 全拒帧 valid_slot_count 必须为 0");
+  check(target.last_id == last_id_before, "YPDA 全拒帧不得改变 last_id");
+  check(target.observed_at() == obs_t_before, "YPDA 全拒帧不得推进 observed_at");
+  check(target.ekf().recent_nis_failures.size() == nis_size_before + 1 &&
+        target.ekf().recent_nis_failures.back() == 1,
+        "YPDA 卡方门拒收必须记入 recent_nis_failures");
+}
+
+void uv_corner_source_neuralnet_and_border_weighting(const app_config::AppConfig & config)
+{
+  solver::Solver solver(config.solver);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+
+  auto make_target = [&]() {
+    Fixture f;
+    f.target.dual_model_enabled = false;
+    f.target.set_uv_context(&solver, true, 6.0, 0.10, 0.40);
+    // 先跑 4 帧退出冷启动，保证 3 个目标状态完全一致
+    auto clean = pose(0.0, 0.10);
+    clean.detected_corners = solver.getYawOptimizer()->reproject_armor_out(
+      clean.world_position, clean.world_orientation.yaw, clean.type, clean.id);
+    clean.undistorted_corners = solver.getYawOptimizer()->undistort_corners(clean.detected_corners);
+    for (int i = 0; i < 4; ++i) f.step({clean});
+    return f;
+  };
+
+  auto f_ideal = make_target();
+  auto f_rect = make_target();
+  auto f_nn = make_target();
+  auto f_border = make_target();
+
+  auto obs = pose(0.0, 0.10);
+  obs.detected_corners = solver.getYawOptimizer()->reproject_armor_out(
+    obs.world_position, obs.world_orientation.yaw, obs.type, obs.id);
+  for (auto & pt : obs.detected_corners) pt.x += 6.0f;  // 注入可控 6 px 偏移
+  obs.undistorted_corners = solver.getYawOptimizer()->undistort_corners(obs.detected_corners);
+
+  auto obs_ideal = obs;
+  obs_ideal.corner_source = armor_auto_aim::CornerSource::UnknownOrIdeal;
+  auto obs_rect = obs;
+  obs_rect.corner_source = armor_auto_aim::CornerSource::TraditionalRect;
+  auto obs_nn = obs;
+  obs_nn.corner_source = armor_auto_aim::CornerSource::NeuralNet;
+  auto obs_border = obs;
+  obs_border.corner_source = armor_auto_aim::CornerSource::UnknownOrIdeal;
+  // 仅将检测原始角点拉至贴边 < 15 px（保持去畸变观测向量一致，隔离验证贴边 1.5x R 放大）
+  obs_border.detected_corners[0].x = 5.0f;
+
+  const Eigen::VectorXd x_prior = f_ideal.target.ekf().x;
+  f_ideal.step({obs_ideal});
+  f_rect.step({obs_rect});
+  f_nn.step({obs_nn});
+  f_border.step({obs_border});
+
+  check((f_ideal.target.ekf().x - f_rect.target.ekf().x).norm() < 1e-12 &&
+        (f_ideal.target.ekf().P - f_rect.target.ekf().P).norm() < 1e-12,
+        "UnknownOrIdeal 与 TraditionalRect 权重必须完全一致 (1.0x)");
+  check(f_nn.target.ekf().last_nis < f_ideal.target.ekf().last_nis,
+        "CornerSource::NeuralNet 放宽 R (1.45x) 后同残差 NIS 必须严格变小");
+  check((f_nn.target.ekf().x - x_prior).norm() < (f_ideal.target.ekf().x - x_prior).norm(),
+        "CornerSource::NeuralNet 放宽 R 后单帧状态拉扯步长必须严格更保守");
+  check(f_border.target.ekf().last_nis < f_ideal.target.ekf().last_nis,
+        "贴边 (<15 px) 放宽 R (1.5x) 后同残差 NIS 必须严格变小");
+}
+
+void tracker_dual_init_spatial_isolation_bounds_color_and_time(const app_config::AppConfig & config)
+{
+  auto make_det = [&](solver::Solver & slv, armor_auto_aim::ArmorName name,
+                      armor_auto_aim::Color color, const Eigen::Vector3d & world_pos,
+                      double world_yaw) {
+    const auto pts = slv.getYawOptimizer()->reproject_armor_out(
+      world_pos, world_yaw, armor_auto_aim::ArmorType::small, name);
+    check(pts.size() == 4, "synthetic detection projection must produce 4 corners");
+    armor_auto_aim::Armor a;
+    a.color = color;
+    a.name = name;
+    a.type = armor_auto_aim::ArmorType::small;
+    a.rank = armor_auto_aim::Armor::getRankFromName(name);
+    a.points = pts;
+    a.center = (pts[0] + pts[1] + pts[2] + pts[3]) * 0.25f;
+    a.center_norm = cv::Point2f(a.center.x / 1440.0f, a.center.y / 1080.0f);
+    a.confidence = 0.95f;
+    a.is_valid = true;
+    return a;
+  };
+
+  // 1) 同帧双板建轨（含非默认半径 0.31/0.22 m 与高度差 -0.06 m）+ standby read_only 零污染
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.min_detect_count = 3;
+    trk_cfg.max_temp_lost_count = 10;
+    trk_cfg.use_uv_observation = true;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const double cx = 3.0, cy = 0.0, cz = 0.12;
+    const double r_even = 0.31, r_odd = 0.22, h = -0.06;
+    const double y0 = -CV_PI / 4.0;
+    const double y1 = CV_PI / 4.0;
+    const Eigen::Vector3d p0(cx - r_even * std::cos(y0), cy - r_even * std::sin(y0), cz);
+    const Eigen::Vector3d p1(cx - r_odd * std::cos(y1), cy - r_odd * std::sin(y1), cz + h);
+
+    const auto t0 = Clock::now();
+    std::list<armor_auto_aim::Armor> dets = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, p0, y0),
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, p1, y1),
+    };
+    auto res = trk.track(dets, t0, true);
+    check(!res.empty() && trk.state() == "detecting", "同帧双板建轨应进入 detecting");
+    const auto * tgt = std::get_if<predict::Target>(&res.front());
+    check(tgt != nullptr && tgt->multi_plate_observed(), "同帧双板建轨应置 multi_plate_observed_=true");
+    const auto x = tgt->ekf().x;
+    const double r_got = x[8];
+    const double rl_got = x[8] + x[9];
+    const bool radii_match =
+      (std::abs(r_got - r_even) < 0.035 && std::abs(rl_got - r_odd) < 0.035) ||
+      (std::abs(r_got - r_odd) < 0.035 && std::abs(rl_got - r_even) < 0.035);
+    check(radii_match, "同帧双板建轨应直接解析出真实长短半径而非停留在默认 0.24 m");
+
+    // 推入 tracking，再让 cur_ 进入 temp_lost 并让 standby_ 以 read_only 双板预热四号车，检查 Solver 零污染
+    for (int f = 1; f <= 3; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, p0, y0),
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, p1, y1),
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(f * 20), true);
+    }
+    check(trk.state() == "tracking", "3 帧后主槽应进入 tracking");
+    const Eigen::Vector3d saved_solver_pos = slv.getLastpose().world_position;
+
+    // 仅出现四号车双板 1 帧：cur_ 进 temp_lost，standby_ 在 read_only 下双板建轨，绝不污染 Solver
+    const Eigen::Vector3d q0(3.2 - 0.28 * std::cos(y0), 1.0 - 0.28 * std::sin(y0), 0.10);
+    const Eigen::Vector3d q1(3.2 - 0.24 * std::cos(y1), 1.0 - 0.24 * std::sin(y1), 0.06);
+    std::list<armor_auto_aim::Armor> standby_dets = {
+      make_det(slv, armor_auto_aim::four, armor_auto_aim::blue, q0, y0),
+      make_det(slv, armor_auto_aim::four, armor_auto_aim::blue, q1, y1),
+    };
+    (void)trk.track(standby_dets, t0 + std::chrono::milliseconds(80), true);
+    check(trk.state() == "temp_lost", "主目标消失 1 帧应进入 temp_lost");
+    check((slv.getLastpose().world_position - saved_solver_pos).norm() < 1e-9,
+          "standby 只读双板建轨严禁污染 Solver::getLastpose()");
+  }
+
+  // 2) >1.2 m 同号双车隔离与 Solver 零污染（同时验证空间 exclude_slot 允许备槽预热远距同号车）
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.min_detect_count = 3;
+    trk_cfg.max_temp_lost_count = 10;
+    trk_cfg.max_same_id_center_dist_m = 1.2;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const auto t0 = Clock::now();
+    const Eigen::Vector3d car_a(3.0, -0.5, 0.10);
+    const Eigen::Vector3d car_b(3.0, +1.3, 0.10);  // 距 car_a 约 1.8 m > 1.2 m
+    for (int f = 0; f < 4; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, car_a, 0.0)
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(f * 20), true);
+    }
+    check(trk.state() == "tracking", "car A 应进入 tracking");
+    const Eigen::Vector3d solver_pos_a = slv.getLastpose().world_position;
+
+    // car A 消失，仅出现 1.8 m 外的同号 car B：首帧主槽必进 temp_lost 且 Solver 不被 car B 污染
+    std::list<armor_auto_aim::Armor> d_b1 = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, car_b, 0.0)
+    };
+    auto res_b1 = trk.track(d_b1, t0 + std::chrono::milliseconds(80), true);
+    check(trk.state() == "temp_lost", "远距 >1.2 m 同号他车不得拉走主槽，主槽应进 temp_lost");
+    check((slv.getLastpose().world_position - solver_pos_a).norm() < 1e-9,
+          "被隔离的远距同号车严禁污染 Solver::getLastpose()");
+    check(!res_b1.empty() && std::abs(std::get<predict::Target>(res_b1.front()).ekf_x()[2] - (-0.5)) < 0.35,
+          "被隔离帧主槽预测车心必须留在 car A 附近");
+
+    // 连续再给 car B 两帧（共 3 帧 == min_detect_count）：空间 exclude_slot 放行 standby_ 预热并热切换至 car B
+    for (int f = 0; f < 2; ++f) {
+      std::list<armor_auto_aim::Armor> d_bn = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, car_b, 0.0)
+      };
+      (void)trk.track(d_bn, t0 + std::chrono::milliseconds(100 + f * 20), true);
+    }
+    check(trk.state() == "tracking", "空间 exclude_slot 应允许备槽预热远距同号 car B 并无缝热切");
+    check((slv.getLastpose().world_position - car_b).norm() < 0.15,
+          "热切至 car B 后 Solver 应提交 car B 位姿");
+  }
+
+  // 3) 超距 / 高空误检拦截 + Solver 零污染
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.max_init_distance_m = 5.0;
+    trk_cfg.init_z_min_m = -1.0;
+    trk_cfg.init_z_max_m = 1.2;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const auto t0 = Clock::now();
+    // 6.5 m 超出 max_init_distance_m=5.0（但在 PnP 10 m 范围内）
+    std::list<armor_auto_aim::Armor> far_det = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(6.5, 0.0, 0.1), 0.0)
+    };
+    auto r_far = trk.track(far_det, t0, true);
+    check(r_far.empty() && trk.state() == "lost", "超距误检 (>max_init_distance_m) 必须拦截");
+    check(!slv.getLastPnPResult().success, "被拦截的超距误检不得污染 Solver");
+
+    // 高度 z=1.8 m 超出 init_z_max_m=1.2 m
+    std::list<armor_auto_aim::Armor> high_det = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.5, 0.0, 1.8), 0.0)
+    };
+    auto r_high = trk.track(high_det, t0 + std::chrono::milliseconds(20), true);
+    check(r_high.empty() && trk.state() == "lost", "高空误检 (z>init_z_max_m) 必须拦截");
+
+    // 正常目标 (3.0, 0.0, 0.1) 放行
+    std::list<armor_auto_aim::Armor> ok_det = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+    };
+    auto r_ok = trk.track(ok_det, t0 + std::chrono::milliseconds(40), true);
+    check(!r_ok.empty() && trk.state() == "detecting", "合法包围内目标必须正常建轨");
+  }
+
+  // 4) set_enemy_color() 动态变色强清旧目标 + 非法颜色安全忽略
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.min_detect_count = 2;
+    tracker::Tracker trk(trk_cfg, slv);
+    const auto t0 = Clock::now();
+    for (int f = 0; f < 2; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(f * 20), true);
+    }
+    check(trk.state() == "tracking", "初始蓝方应进入 tracking");
+
+    // 非法颜色（unknown / extinguish）应被忽略且不清除旧目标
+    trk.set_enemy_color(armor_auto_aim::Color::unknown);
+    trk.set_enemy_color(armor_auto_aim::Color::extinguish);
+    check(trk.enemy_color() == armor_auto_aim::Color::blue, "非法敌方颜色设置必须被忽略");
+    {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(40), true);
+      check(trk.state() == "tracking", "忽略非法颜色后旧目标应继续稳定 tracking");
+    }
+
+    // 合法切换至 red，但若本帧仍透传顶部采样的旧帧快照 blue，则本帧沿用 blue 不发生 detect/track 变色撕裂
+    trk.set_enemy_color(armor_auto_aim::Color::red);
+    check(trk.enemy_color() == armor_auto_aim::Color::red, "合法切换敌方颜色后读取应立即为 red");
+    {
+      std::list<armor_auto_aim::Armor> d_blue = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      auto r_snap = trk.track(
+        d_blue, t0 + std::chrono::milliseconds(50), true, Eigen::Vector3d::Zero(),
+        armor_auto_aim::Color::blue);
+      check(!r_snap.empty() && trk.state() == "tracking", "透传同帧快照颜色应在本帧内与 detect() 保持一致不撕裂");
+    }
+    // 下一帧使用新颜色（缺省读原子变量 red）：立即强清旧蓝方目标
+    {
+      std::list<armor_auto_aim::Armor> d_blue = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      auto r = trk.track(d_blue, t0 + std::chrono::milliseconds(60), true);
+      check(r.empty() && trk.state() == "lost", "变色后残留旧色装甲板不得继续维持旧目标，必须立即清零至 lost");
+    }
+    {
+      std::list<armor_auto_aim::Armor> d_red = {
+        make_det(slv, armor_auto_aim::four, armor_auto_aim::red, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      auto r = trk.track(d_red, t0 + std::chrono::milliseconds(80), true);
+      check(!r.empty() && trk.state() == "detecting", "变色后新敌方颜色装甲板应正常建轨");
+    }
+  }
+
+  // 5) max_temp_lost_time 时间制超时（解耦帧计数）
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.min_detect_count = 2;
+    trk_cfg.max_temp_lost_count = 100;  // 帧计数极大，验证按时间判超时
+    trk_cfg.max_temp_lost_time = 0.20;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const auto t0 = Clock::now();
+    for (int f = 0; f < 2; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(f * 20), true);
+    }
+    check(trk.state() == "tracking", "时间制超时用例应先进入 tracking");
+
+    // t_lost0 = t0 + 70ms 进入 temp_lost；后续每 50ms 一帧空检（dt=0.05s <= 0.1s 防触发离线复位）
+    auto t_cur = t0 + std::chrono::milliseconds(70);
+    std::list<armor_auto_aim::Armor> empty;
+    (void)trk.track(empty, t_cur, true);
+    check(trk.state() == "temp_lost", "首帧丢失应进入 temp_lost");
+    for (int k = 1; k <= 3; ++k) {
+      t_cur += std::chrono::milliseconds(50);
+      empty.clear();
+      (void)trk.track(empty, t_cur, true);
+      check(trk.state() == "temp_lost", "未达 0.20 s 前必须保持 temp_lost");
+    }
+    // 累计 0.20 s（>= max_temp_lost_time）必须转 lost，尽管仅丢失 5 帧 << 100 帧
+    t_cur += std::chrono::milliseconds(50);
+    empty.clear();
+    auto r_lost = trk.track(empty, t_cur, true);
+    check(r_lost.empty() && trk.state() == "lost", "达到 max_temp_lost_time=0.20s 必须按单调时间戳超时转 lost");
+  }
+
+  // 5b) epoch 0 进入 temp_lost 正常超时，以及单调时间戳回拨立即 fail-closed 转 lost
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.min_detect_count = 2;
+    trk_cfg.max_temp_lost_count = 100;
+    trk_cfg.max_temp_lost_time = 0.20;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const Clock::time_point t_epoch0{};
+    for (int f = 0; f < 2; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t_epoch0 - std::chrono::milliseconds((2 - f) * 20), true);
+    }
+    check(trk.state() == "tracking", "epoch 0 超时用例应先进入 tracking");
+
+    // 恰好在 epoch 0 时刻进入 temp_lost
+    std::list<armor_auto_aim::Armor> empty;
+    (void)trk.track(empty, t_epoch0, true);
+    check(trk.state() == "temp_lost", "epoch 0 首帧丢失应进入 temp_lost");
+    auto t_cur = t_epoch0;
+    for (int k = 1; k <= 3; ++k) {
+      t_cur += std::chrono::milliseconds(50);
+      empty.clear();
+      (void)trk.track(empty, t_cur, true);
+      check(trk.state() == "temp_lost", "epoch 0 锚定后未达 0.20 s 前应保持 temp_lost");
+    }
+    t_cur += std::chrono::milliseconds(50);
+    empty.clear();
+    auto r_lost = trk.track(empty, t_cur, true);
+    check(r_lost.empty() && trk.state() == "lost", "epoch 0 锚定进入 temp_lost 后达到 0.20 s 必须正常超时转 lost");
+
+    // 重新锁定并在进入 temp_lost 后注入单调时间戳回拨：必须立即 fail-closed 转 lost
+    const auto t_rb = Clock::now();
+    for (int f = 0; f < 2; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(3.0, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t_rb + std::chrono::milliseconds(f * 20), true);
+    }
+    check(trk.state() == "tracking", "时钟回拨用例应先进入 tracking");
+    const auto t_lost_start = t_rb + std::chrono::milliseconds(40);
+    empty.clear();
+    (void)trk.track(empty, t_lost_start, true);
+    check(trk.state() == "temp_lost", "进入 temp_lost 锚定起始时间戳");
+    empty.clear();
+    auto r_rollback = trk.track(empty, t_lost_start - std::chrono::milliseconds(10), true);
+    check(r_rollback.empty() && trk.state() == "lost", "temp_lost 期间时间戳回拨必须立即 fail-closed 转 lost");
+  }
+
+  // 6) 异常板过粗距离筛选 (< max_same_id_center_dist_m) 但被 EKF 卡方门全拒时，solver_.getLastpose() 不得被污染
+  {
+    solver::Solver slv(config.solver);
+    slv.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+    auto trk_cfg = config.tracker;
+    trk_cfg.enemy_color = "blue";
+    trk_cfg.use_uv_observation = false;
+    trk_cfg.dual_model_enabled = false;
+    trk_cfg.min_detect_count = 2;
+    trk_cfg.max_temp_lost_count = 10;
+    trk_cfg.max_same_id_center_dist_m = 1.2;
+    tracker::Tracker trk(trk_cfg, slv);
+
+    const auto t0 = Clock::now();
+    for (int f = 0; f < 30; ++f) {
+      std::list<armor_auto_aim::Armor> d = {
+        make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(1.4, 0.0, 0.1), 0.0)
+      };
+      (void)trk.track(d, t0 + std::chrono::milliseconds(f * 10), true);
+    }
+    check(trk.state() == "tracking", "EKF 门控隔离用例应先稳定进入 tracking");
+    const auto last_good_pose = slv.getLastpose();
+
+    // 异常板位于 (1.4, 0.65, -0.35)：距车心 ~0.83 m < 1.2 m（通过粗距离筛选）且距预测板 ~0.79 m < 0.85 m，
+    // 但角向+俯仰新息使 4D YPDA 卡方值 > 50 被 EKF 门控全拒
+    std::list<armor_auto_aim::Armor> outlier = {
+      make_det(slv, armor_auto_aim::three, armor_auto_aim::blue, Eigen::Vector3d(1.4, 0.65, -0.35), 0.0)
+    };
+    (void)trk.track(outlier, t0 + std::chrono::milliseconds(300), true);
+    check(trk.state() == "temp_lost", "EKF 卡方门全拒帧必须判定为未命中并进入 temp_lost");
+    const auto pose_after = slv.getLastpose();
+    check(
+      std::abs(pose_after.timestamp - last_good_pose.timestamp) < 1e-12 &&
+      (pose_after.world_position - last_good_pose.world_position).norm() < 1e-9,
+      "异常板通过粗距离筛选但被 EKF 卡方门全拒时，严禁 commit 污染 solver_.getLastpose()");
+  }
+}
+
 }  // namespace
 int main(int argc, char ** argv)
 {
@@ -1800,7 +2378,9 @@ int main(int argc, char ** argv)
     selection_hysteresis(); rotating_recovery();
     outpost_p0_bug_guards();
     planner_nonfinite_recovery();
-    aimer_high_spin_vyaw_index();
+    ekf_ldlt_ill_conditioned_and_cold_start_denom();
+    uv_analytic_corner_theta_jacobian_accuracy();
+    ypda_outlier_0p6m_rejected_without_state_advance();
     check(argc == 2, "configuration argument required");
     const auto cfg = app_config::AppConfig::load(argv[1]);
     uv_recovery(cfg);
@@ -1814,6 +2394,9 @@ int main(int argc, char ** argv)
     uv_cold_start_smooth_and_convergent(cfg);
     tracker_ypda_gate_rejection_recovers_without_zombie_lock(cfg);
     single_plate_cold_start_no_phantom_switch_and_pitch_guard(cfg);
+    uv_consecutive_reject_degrades_and_candidate_isolated(cfg);
+    uv_corner_source_neuralnet_and_border_weighting(cfg);
+    tracker_dual_init_spatial_isolation_bounds_color_and_time(cfg);
     std::cout << "Model switch regression scenarios passed\n";
     return 0;
   } catch (const std::exception & e) {

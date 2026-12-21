@@ -14,9 +14,11 @@ Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solv
 {
   // 字段从 SubConfig 注入，行为与原 yaml["Tracker"] 读取字节级一致。
   const std::string & enemy_color_str = config.enemy_color;
-  enemy_color_ = (enemy_color_str == "red") ?
-                 armor_auto_aim::Color::red :
-                 armor_auto_aim::Color::blue;
+  const auto init_color = (enemy_color_str == "red") ?
+                          armor_auto_aim::Color::red :
+                          armor_auto_aim::Color::blue;
+  enemy_color_.store(init_color, std::memory_order_relaxed);
+  last_applied_enemy_color_ = init_color;
 
   min_detect_count_ = config.min_detect_count;
   max_temp_lost_count_ = config.max_temp_lost_count;
@@ -65,6 +67,11 @@ Tracker::Tracker(const app_config::TrackerConfig & config, solver::Solver & solv
     config.single_observation_time, config.model_switch_debounce_time,
     config.model_switch_cooldown_time, config.switch_blend_time,
     config.switch_max_z_jump, config.switch_max_aim_jump);
+  utils::logger()->info(
+    "[Tracker] spatial/time guards         = max_same_id_dist={:.2f}m init_dist<={:.2f}m init_z=[{:.2f},{:.2f}]m max_temp_lost_time={:.3f}s auto_color={}",
+    config.max_same_id_center_dist_m, config.max_init_distance_m,
+    config.init_z_min_m, config.init_z_max_m, config.max_temp_lost_time,
+    config.auto_enemy_color_from_referee);
   RCLCPP_INFO(rclcpp::get_logger("Tracker"),
               "跟踪器初始化完成 - 敌方颜色: %s",
               enemy_color_str.c_str());
@@ -111,6 +118,24 @@ void Tracker::apply_target_config(predict::Target & target) const
 }
 
 std::string Tracker::state() const { return cur_.state; }
+
+void Tracker::set_enemy_color(armor_auto_aim::Color color)
+{
+  if (color != armor_auto_aim::Color::red && color != armor_auto_aim::Color::blue) {
+    RCLCPP_WARN(
+      rclcpp::get_logger("Tracker"),
+      "忽略非法敌方颜色设置请求 (color=%d)，仅接受 red/blue",
+      static_cast<int>(color));
+    return;
+  }
+  enemy_color_.store(color, std::memory_order_release);
+}
+
+void Tracker::reset()
+{
+  cur_.reset_to_lost();
+  standby_.reset_to_lost();
+}
 
 void Tracker::inject_uv_context(TrackSlot & slot)
 {
@@ -185,10 +210,31 @@ std::list<TargetVariant> Tracker::track(
   std::list<Armors> & armors,
   std::chrono::steady_clock::time_point t,
   bool use_enemy_color,
-  const Eigen::Vector3d & self_vel)
+  const Eigen::Vector3d & self_vel,
+  std::optional<armor_auto_aim::Color> active_color_override)
 {
   auto dt = utils::delta_time(t, last_timestamp_);
   last_timestamp_ = t;
+
+  // 入口单次采样动态敌方颜色：若调用方传入同帧合法 red/blue 快照则直接复用，消除 detect()/track() 跨线程变色撕裂；
+  // 否则读取原子状态。若相对上次生效颜色发生变化，立即强清主备双槽旧目标并打 WARN。
+  const bool has_valid_override =
+    active_color_override.has_value() &&
+    (*active_color_override == armor_auto_aim::Color::red ||
+     *active_color_override == armor_auto_aim::Color::blue);
+  const auto active_color =
+    has_valid_override ? *active_color_override
+                       : enemy_color_.load(std::memory_order_acquire);
+  if (active_color != last_applied_enemy_color_) {
+    RCLCPP_WARN(
+      rclcpp::get_logger("Tracker"),
+      "检测到敌方颜色切换 (%s -> %s)，立即清空主备双槽旧目标",
+      last_applied_enemy_color_ == armor_auto_aim::Color::red ? "red" : "blue",
+      active_color == armor_auto_aim::Color::red ? "red" : "blue");
+    cur_.reset_to_lost();
+    standby_.reset_to_lost();
+    last_applied_enemy_color_ = active_color;
+  }
 
   // 检测是否长时间无数据（可能相机离线）
   if ((cur_.state != "lost" || standby_.state != "lost") && dt > 0.1) {
@@ -200,8 +246,8 @@ std::list<TargetVariant> Tracker::track(
 
   // 根据配置过滤敌方装甲板
   if (use_enemy_color) {
-    armors.remove_if([this](Armors & a) {
-      return a.color != enemy_color_;
+    armors.remove_if([active_color](Armors & a) {
+      return a.color != active_color;
     });
   }
 
@@ -245,7 +291,7 @@ std::list<TargetVariant> Tracker::track(
     found = update_target(cur_, armors, t, self_vel, /*allow_mislabel_fallback=*/true, /*read_only=*/false);
   }
 
-  state_machine(cur_, found, "cur");
+  state_machine(cur_, found, "cur", t);
 
   if (!check_slot_health(cur_, "cur")) {
     cur_.reset_to_lost();
@@ -280,7 +326,7 @@ std::list<TargetVariant> Tracker::track(
           standby_, armors, t, self_vel, /*allow_mislabel_fallback=*/false,
           /*read_only=*/true, &standby_solved);
       }
-      state_machine(standby_, standby_found, "standby");
+      state_machine(standby_, standby_found, "standby", t);
       if (!check_slot_health(standby_, "standby")) {
         standby_.reset_to_lost();
       }
@@ -308,7 +354,7 @@ std::list<TargetVariant> Tracker::track(
     const bool standby_found = update_target(
       standby_, armors, t, self_vel, /*allow_mislabel_fallback=*/false,
       /*read_only=*/true, &standby_solved);
-    state_machine(standby_, standby_found, "standby");
+    state_machine(standby_, standby_found, "standby", t);
     if (!check_slot_health(standby_, "standby")) {
       standby_.reset_to_lost();
     }
@@ -350,7 +396,9 @@ std::list<TargetVariant> Tracker::track(
   return targets;
 }
 
-void Tracker::state_machine(TrackSlot & slot, bool found, const char * slot_tag)
+void Tracker::state_machine(
+  TrackSlot & slot, bool found, const char * slot_tag,
+  std::chrono::steady_clock::time_point t)
 {
   slot.pre_state = slot.state;  // 保存前一状态用于调试
 
@@ -402,40 +450,55 @@ void Tracker::state_machine(TrackSlot & slot, bool found, const char * slot_tag)
   else if (slot.state == "tracking") {
     if (!found) {
       slot.temp_lost_count = 1;
+      slot.temp_lost_start_time = t;
       slot.state = "temp_lost";
       RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "[%s] 状态转换: tracking -> temp_lost", slot_tag);
-    }
-  }
-  else if (slot.state == "switching") {
-    if (found) {
-      slot.state = "detecting";
-      slot.detect_count = 1;
-    } else {
-      slot.temp_lost_count++;
-      if (slot.temp_lost_count > 200) {
-        slot.state = "lost";
-        RCLCPP_INFO(rclcpp::get_logger("Tracker"), "[%s] 状态转换: switching -> lost", slot_tag);
-      }
     }
   }
   else if (slot.state == "temp_lost") {
     if (found) {
       slot.state = "tracking";
       slot.temp_lost_count = 0;
+      slot.temp_lost_start_time.reset();
       RCLCPP_DEBUG(rclcpp::get_logger("Tracker"), "[%s] 状态转换: temp_lost -> tracking", slot_tag);
     } else {
       slot.temp_lost_count++;
 
-      // 根据目标类型设置不同的丢失容忍度（使用局部变量避免双槽互相覆盖）
-      const int max_lost =
-        slot.is_tracking_outpost ? outpost_max_temp_lost_count_ : normal_temp_lost_count_;
+      // 非前哨站目标在 max_temp_lost_time > 0 时按图像单调时间戳判超时（解耦帧率波动）；
+      // max_temp_lost_time == 0 或前哨站保持原有帧计数语义。
+      if (!slot.is_tracking_outpost && config_.max_temp_lost_time > 0.0) {
+        if (!slot.temp_lost_start_time.has_value()) {
+          slot.temp_lost_start_time = t;
+        }
+        const double elapsed_lost = utils::delta_time(t, *slot.temp_lost_start_time);
+        if (!std::isfinite(elapsed_lost) || elapsed_lost < 0.0) {
+          slot.state = "lost";
+          slot.temp_lost_start_time.reset();
+          RCLCPP_WARN(
+            rclcpp::get_logger("Tracker"),
+            "[%s] 状态转换: temp_lost -> lost (检测到时钟回拨/非法耗时: %.3fs，按 fail-closed 清零)",
+            slot_tag, elapsed_lost);
+        } else if (elapsed_lost >= config_.max_temp_lost_time) {
+          slot.state = "lost";
+          slot.temp_lost_start_time.reset();
+          RCLCPP_INFO(
+            rclcpp::get_logger("Tracker"),
+            "[%s] 状态转换: temp_lost -> lost (丢失时长: %.3fs/%.3fs, 帧数=%d)",
+            slot_tag, elapsed_lost, config_.max_temp_lost_time, slot.temp_lost_count);
+        }
+      } else {
+        // 根据目标类型设置不同的丢失容忍度（使用局部变量避免双槽互相覆盖）
+        const int max_lost =
+          slot.is_tracking_outpost ? outpost_max_temp_lost_count_ : normal_temp_lost_count_;
 
-      if (slot.temp_lost_count > max_lost) {
-        slot.state = "lost";
-        RCLCPP_INFO(
-          rclcpp::get_logger("Tracker"),
-          "[%s] 状态转换: temp_lost -> lost (丢失计数: %d/%d)",
-          slot_tag, slot.temp_lost_count, max_lost);
+        if (slot.temp_lost_count > max_lost) {
+          slot.state = "lost";
+          slot.temp_lost_start_time.reset();
+          RCLCPP_INFO(
+            rclcpp::get_logger("Tracker"),
+            "[%s] 状态转换: temp_lost -> lost (丢失计数: %d/%d)",
+            slot_tag, slot.temp_lost_count, max_lost);
+        }
       }
     }
   }
@@ -463,43 +526,102 @@ bool Tracker::set_target(
     has_exclude
       ? std::visit([](const auto & target) { return target.armor_type; }, exclude_slot->target)
       : armor_auto_aim::ArmorType::small;
+  bool has_exclude_center = false;
+  Eigen::Vector3d exclude_center = Eigen::Vector3d::Zero();
+  if (has_exclude) {
+    const Eigen::VectorXd ex =
+      std::visit([](const auto & target) { return target.ekf_x(); }, exclude_slot->target);
+    if (ex.size() >= 6 && ex.allFinite()) {
+      exclude_center = Eigen::Vector3d(ex[0], ex[2], ex[4]);
+      has_exclude_center = true;
+    }
+  }
+
+  // 建轨候选排序中对贴近画幅边缘 < 15 px 的半残板降权（保持既有优先级与居中顺序，仅将贴边板后置）
+  const int img_w = solver_.getImageWidth();
+  const int img_h = solver_.getImageHeight();
+  auto is_near_border = [img_w, img_h](const Armors & armor) -> bool {
+    if (img_w <= 0 || img_h <= 0 || armor.points.size() < 4) return false;
+    constexpr float kBorderMarginPx = 15.0f;
+    const float max_x = static_cast<float>(img_w) - kBorderMarginPx;
+    const float max_y = static_cast<float>(img_h) - kBorderMarginPx;
+    for (int i = 0; i < 4; ++i) {
+      if (
+        armor.points[i].x < kBorderMarginPx || armor.points[i].x > max_x ||
+        armor.points[i].y < kBorderMarginPx || armor.points[i].y > max_y)
+      {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<Armors *> ordered_candidates;
+  ordered_candidates.reserve(armors.size());
+  for (auto & armor : armors) {
+    if (!is_near_border(armor)) ordered_candidates.push_back(&armor);
+  }
+  for (auto & armor : armors) {
+    if (is_near_border(armor)) ordered_candidates.push_back(&armor);
+  }
+
+  auto passes_init_bounds = [this](const solver::Armor_pose & p) -> bool {
+    if (!p.world_position.allFinite()) return false;
+    const double dist_m = p.world_position.norm();
+    const double z_m = p.world_position.z();
+    return std::isfinite(dist_m) && dist_m <= config_.max_init_distance_m &&
+           std::isfinite(z_m) && z_m >= config_.init_z_min_m && z_m <= config_.init_z_max_m;
+  };
 
   const double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
   solver::Armor_pose armor_pose{};
   solver::PnPResult pnp_res{};
+  const Armors * chosen_armor = nullptr;
   bool solved = false;
 
-  for (auto & armor : armors) {
-    if (disallow_outpost && armor.name == armor_auto_aim::ArmorName::outpost) {
+  for (auto * armor : ordered_candidates) {
+    if (disallow_outpost && armor->name == armor_auto_aim::ArmorName::outpost) {
       continue;
     }
-    if (has_exclude && armor.name == exclude_name && armor.type == exclude_type) {
+    solver::PnPResult cand_pnp{};
+    solver::Armor_pose cand_pose = solver_.solveArmorPoseReadOnly(*armor, timestamp, cand_pnp);
+    if (!cand_pnp.success) {
+      if (!read_only) {
+        RCLCPP_WARN(rclcpp::get_logger("Tracker"),
+                    "PnP解算失败，尝试下一候选装甲板");
+      }
       continue;
     }
-    if (read_only) {
-      armor_pose = solver_.solveArmorPoseReadOnly(armor, timestamp, pnp_res);
-    } else {
-      armor_pose = solver_.processArmor(armor, timestamp);
-      pnp_res = solver_.getLastPnPResult();
+    if (!passes_init_bounds(cand_pose)) {
+      continue;
     }
-    if (pnp_res.success) {
-      solved = true;
-      break;
+    // 空间排除：仅当候选同 name+type 且距 exclude_slot 预测车心 <= max_same_id_center_dist_m 时跳过
+    if (has_exclude && armor->name == exclude_name && armor->type == exclude_type) {
+      if (
+        !has_exclude_center ||
+        (cand_pose.world_position - exclude_center).norm() <= config_.max_same_id_center_dist_m)
+      {
+        continue;
+      }
     }
-    if (!read_only) {
-      RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                  "PnP解算失败，尝试下一候选装甲板");
-    }
+    armor_pose = std::move(cand_pose);
+    pnp_res = cand_pnp;
+    chosen_armor = armor;
+    solved = true;
+    break;
   }
 
   if (!solved) {
     if (!read_only) {
       RCLCPP_WARN(rclcpp::get_logger("Tracker"),
-                  "PnP解算失败，无法初始化目标");
+                  "PnP解算失败或候选未通过物理包围门控，无法初始化目标");
     }
     return false;
   }
 
+  if (!read_only) {
+    solver_.commitArmorPose(armor_pose, pnp_res);
+  }
   if (out_last_solved != nullptr) {
     *out_last_solved = SolvedRecord{armor_pose, pnp_res};
   }
@@ -575,6 +697,22 @@ bool Tracker::set_target(
   if (use_uv_observation_) {
     if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
       normal->disambiguate_pi();
+    }
+  }
+
+  // 首次建轨同帧双板解析初始化：对同 name+type 其余候选板走只读解算尝试正交双板建轨（零污染 Solver，失败无损退回单板初值）
+  if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
+    if (!slot.is_tracking_outpost && chosen_armor != nullptr) {
+      for (auto * other : ordered_candidates) {
+        if (other == chosen_armor) continue;
+        if (other->name != armor_pose.id || other->type != armor_pose.type) continue;
+        solver::PnPResult dual_pnp{};
+        const solver::Armor_pose dual_pose = solver_.solveArmorPoseReadOnly(*other, timestamp, dual_pnp);
+        if (!dual_pnp.success || !passes_init_bounds(dual_pose)) continue;
+        if (normal->try_init_from_dual_obs(armor_pose, dual_pose)) {
+          break;
+        }
+      }
     }
   }
 
@@ -671,15 +809,12 @@ bool Tracker::update_target(
       }
 
       std::vector<solver::Armor_pose> fallback_poses;
+      std::optional<SolvedRecord> last_fallback_candidate;
       for (int i = 0; i < n_plates; ++i) {
         if (!has_best_per_slot[i]) continue;
         solver::Armor_pose pose = best_pose_per_slot[i];
         pose.id = target_name;
-        if (!read_only) {
-          solver_.commitArmorPose(pose, best_pnp_per_slot[i]);
-        } else if (out_last_solved != nullptr) {
-          *out_last_solved = SolvedRecord{pose, best_pnp_per_slot[i]};
-        }
+        last_fallback_candidate = SolvedRecord{pose, best_pnp_per_slot[i]};
         fallback_poses.push_back(std::move(pose));
       }
       if (!fallback_poses.empty()) {
@@ -687,6 +822,15 @@ bool Tracker::update_target(
         normal->update(fallback_poses);
         const bool accepted = normal->diag().valid_slot_count > 0;
         if (accepted) {
+          if (last_fallback_candidate.has_value()) {
+            if (!read_only) {
+              solver_.commitArmorPose(
+                last_fallback_candidate->first, last_fallback_candidate->second);
+            }
+            if (out_last_solved != nullptr) {
+              *out_last_solved = *last_fallback_candidate;
+            }
+          }
           ++slot.mislabel_fallback_count;
         }
         return accepted;
@@ -700,36 +844,57 @@ bool Tracker::update_target(
 
   const double timestamp = std::chrono::duration<double>(t.time_since_epoch()).count();
 
-  // 普通 Target：每帧用上全部可见装甲板序贯更新（对每块 PnP，成功的收集后一次性喂进 EKF）。
+  // 普通 Target：先走只读解算过滤远距同号他车，再仅对通过 EKF 门控的本车板提交 Solver（零污染）。
   // OutpostTarget：保持单块（其自带马氏距离匹配路径）。
   if (auto * normal = std::get_if<predict::Target>(&slot.target)) {
+    const Eigen::VectorXd x_pred = normal->ekf_x();
+    const bool has_c_pred = (x_pred.size() >= 6 && x_pred.allFinite());
+    const Eigen::Vector3d c_pred =
+      has_c_pred ? Eigen::Vector3d(x_pred[0], x_pred[2], x_pred[4]) : Eigen::Vector3d::Zero();
+    double effective_max_dist = config_.max_same_id_center_dist_m;
+    if (slot.state == "temp_lost" && slot.temp_lost_start_time.has_value()) {
+      const double raw_dt = utils::delta_time(t, *slot.temp_lost_start_time);
+      const double temp_lost_dt = (std::isfinite(raw_dt) && raw_dt >= 0.0) ? raw_dt : 0.0;
+      effective_max_dist = std::min(
+        config_.max_same_id_center_dist_m + 2.5 * temp_lost_dt,
+        config_.max_same_id_center_dist_m + 1.5);
+    }
+
     std::vector<solver::Armor_pose> poses;
     poses.reserve(matched.size());
+    std::optional<SolvedRecord> last_candidate;
     for (auto * armor : matched) {
-      solver::Armor_pose pose{};
       solver::PnPResult pnp_res{};
-      if (read_only) {
-        pose = solver_.solveArmorPoseReadOnly(*armor, timestamp, pnp_res);
-      } else {
-        pose = solver_.processArmor(*armor, timestamp);
-        pnp_res = solver_.getLastPnPResult();
+      solver::Armor_pose pose = solver_.solveArmorPoseReadOnly(*armor, timestamp, pnp_res);
+      if (!pnp_res.success || !pose.world_position.allFinite()) {
+        continue;
       }
-      if (pnp_res.success) {
-        if (out_last_solved != nullptr) {
-          *out_last_solved = SolvedRecord{pose, pnp_res};
-        }
-        poses.push_back(std::move(pose));
+      if (has_c_pred && (pose.world_position - c_pred).norm() > effective_max_dist) {
+        continue;
       }
+      last_candidate = SolvedRecord{pose, pnp_res};
+      poses.push_back(std::move(pose));
     }
     if (poses.empty()) {
       normal->update(std::vector<solver::Armor_pose>{});
       return false;
     }
-    slot.mislabel_fallback_count = 0;
     inject_uv_context(slot);  // 每帧注入 uv 观测上下文（重投影能力 + 参数）
     normal->update(poses);
-    // 门控全拒帧不计作有效更新，防止 temp_lost 归队/跳变后无限卡死在僵尸 tracking 状态
-    return normal->diag().valid_slot_count > 0;
+    // 门控全拒帧不计作有效更新，防止 temp_lost 归队/跳变后无限卡死在僵尸 tracking 状态，且绝不污染 Solver 最近位姿
+    const bool accepted = normal->diag().valid_slot_count > 0;
+    if (accepted) {
+      if (last_candidate.has_value()) {
+        if (!read_only) {
+          solver_.commitArmorPose(last_candidate->first, last_candidate->second);
+        }
+        if (out_last_solved != nullptr) {
+          *out_last_solved = *last_candidate;
+        }
+      }
+      slot.mislabel_fallback_count = 0;
+    }
+    return accepted;
   }
 
   // OutpostTarget：沿用原「最左一块」单板路径。

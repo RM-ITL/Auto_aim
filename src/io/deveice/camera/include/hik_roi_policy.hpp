@@ -2,6 +2,7 @@
 #define HIK_ROI_POLICY_HPP
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 
 namespace camera
@@ -140,6 +141,30 @@ inline bool verify_roi_readback(
       " != expected=" +
       std::to_string(expected.width) + "x" + std::to_string(expected.height) +
       "+(" + std::to_string(expected.offset_x) + "," + std::to_string(expected.offset_y) + ")";
+    return false;
+  }
+  return true;
+}
+
+inline bool check_aspect_distortion_allowed(
+  bool hardware_roi, bool allow_aspect_distortion,
+  int sensor_w, int sensor_h, int target_w, int target_h,
+  std::string & error)
+{
+  if (hardware_roi || allow_aspect_distortion) {
+    return true;
+  }
+  if (sensor_w <= 0 || sensor_h <= 0 || target_w <= 0 || target_h <= 0) {
+    return true;
+  }
+  const double sx = static_cast<double>(target_w) / static_cast<double>(sensor_w);
+  const double sy = static_cast<double>(target_h) / static_cast<double>(sensor_h);
+  const double max_s = std::max(sx, sy);
+  if (max_s > 0.0 && std::abs(sx - sy) / max_s > 0.01) {
+    error = "hardware_roi=false 且 allow_aspect_distortion=false，检测到非等比拉伸 (>1%): sensor=" +
+      std::to_string(sensor_w) + "x" + std::to_string(sensor_h) +
+      " -> target=" + std::to_string(target_w) + "x" + std::to_string(target_h) +
+      "，拒绝启动（请改用原生尺寸、开启 hardware_roi: true 或显式设置 allow_aspect_distortion: true）";
     return false;
   }
   return true;

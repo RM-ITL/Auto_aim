@@ -100,6 +100,9 @@ struct Armor_pose {
     // uv 观测用：检测到的 4 个角点像素（PW_SMALL 序：左上/右上/右下/左下）。
     // 由 Solver::processArmor 从 extractCorners 透传（§10 角点透传）。
     std::vector<cv::Point2f> detected_corners;
+    // 一次性去畸变后的理想针孔像素角点，由 Solver::processArmor 缓存，避免下游重复 undistortPoints。
+    std::vector<cv::Point2f> undistorted_corners;
+    armor_auto_aim::CornerSource corner_source{armor_auto_aim::CornerSource::UnknownOrIdeal};
 
     Armor_pose();
     Armor_pose(armor_auto_aim::ArmorName id, 

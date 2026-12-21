@@ -2,6 +2,7 @@
 #define TRACKER_HPP
 
 #include <Eigen/Dense>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -104,13 +105,112 @@ inline std::optional<cv::Point2f> predict_roi_center_hint(
   return center;
 }
 
+/// 动态 ROI 状态辅助器：统一维护 EKF 重投影目标缓存、detecting 兜底中心与短暂 temp_lost 帧计数，
+/// 供 direct_app / sentry / replay_node / sim_node 复用，确保实车与离线回放/仿真 100% 同源。
+class DynamicRoiHelper
+{
+public:
+  static constexpr int kMaxTempLostRoiFrames = 3;
+
+  void reset()
+  {
+    latest_target_.reset();
+    latest_target_time_ = {};
+    last_matched_center_.reset();
+    temp_lost_frames_ = 0;
+  }
+
+  bool should_predict(const std::string & pre_track_state) const
+  {
+    return latest_target_.has_value() &&
+           (pre_track_state == "tracking" || pre_track_state == "detecting" ||
+            (pre_track_state == "temp_lost" && temp_lost_frames_ <= kMaxTempLostRoiFrames));
+  }
+
+  std::optional<cv::Point2f> predict_hint(
+    const std::string & pre_track_state,
+    std::chrono::steady_clock::time_point now,
+    solver::Solver & solver,
+    int img_cols,
+    int img_rows,
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero()) const
+  {
+    if (!should_predict(pre_track_state)) {
+      return std::nullopt;
+    }
+    const double roi_dt = utils::delta_time(now, latest_target_time_);
+    auto roi_hint = predict_roi_center_hint(
+      *latest_target_, roi_dt, solver, img_cols, img_rows, self_vel);
+    if (
+      !roi_hint.has_value() && pre_track_state == "detecting" &&
+      std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
+      roi_hint = last_matched_center_;
+    }
+    return roi_hint;
+  }
+
+  void update(
+    const std::string & post_track_state,
+    const std::optional<TargetVariant> & target,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::list<Armors> & armor_list)
+  {
+    if (
+      target.has_value() &&
+      (post_track_state == "tracking" || post_track_state == "detecting" ||
+       post_track_state == "temp_lost")) {
+      latest_target_ = *target;
+      latest_target_time_ = timestamp;
+      temp_lost_frames_ = (post_track_state == "temp_lost") ? (temp_lost_frames_ + 1) : 0;
+      const auto tracked_name = std::visit([](const auto & t) { return t.name; }, *target);
+      const auto tracked_type = std::visit([](const auto & t) { return t.armor_type; }, *target);
+      last_matched_center_.reset();
+      for (const auto & a : armor_list) {
+        if (a.name == tracked_name && a.type == tracked_type) {
+          last_matched_center_ = a.center;
+          break;
+        }
+      }
+    } else {
+      reset();
+    }
+  }
+
+  void update(
+    const std::string & post_track_state,
+    const std::list<TargetVariant> & targets,
+    std::chrono::steady_clock::time_point timestamp,
+    const std::list<Armors> & armor_list)
+  {
+    std::optional<TargetVariant> target;
+    if (!targets.empty()) {
+      target = targets.front();
+    }
+    update(post_track_state, target, timestamp, armor_list);
+  }
+
+  const std::optional<TargetVariant> & latest_target() const { return latest_target_; }
+  std::chrono::steady_clock::time_point latest_target_time() const { return latest_target_time_; }
+
+private:
+  std::optional<TargetVariant> latest_target_;
+  std::chrono::steady_clock::time_point latest_target_time_{};
+  std::optional<cv::Point2f> last_matched_center_;
+  int temp_lost_frames_{0};
+};
+
 class Tracker
 {
 public:
   Tracker(const app_config::TrackerConfig & config, solver::Solver & solver);
 
   std::string state() const;
-  armor_auto_aim::Color enemy_color() const { return enemy_color_; }
+  armor_auto_aim::Color enemy_color() const { return enemy_color_.load(std::memory_order_acquire); }
+  // 线程安全动态更新敌方颜色（仅接受 red / blue，非法值安全忽略）；下次 track() 入口自动强清旧目标
+  void set_enemy_color(armor_auto_aim::Color color);
+  // 显式清空主备双槽跟踪状态至 lost（用于操作手释放自瞄意图或外部显式重锁）。
+  // 注意：非线程安全，必须在调用 track() 的同一检测线程中调用。
+  void reset();
 
   // // 获取最近1秒的识别率 (0.0 ~ 1.0)
   // double detection_rate() const;
@@ -119,11 +219,13 @@ public:
     std::list<Armors> & armors,
     std::chrono::steady_clock::time_point t,
     bool use_enemy_color = true,
-    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero());
+    const Eigen::Vector3d & self_vel = Eigen::Vector3d::Zero(),
+    std::optional<armor_auto_aim::Color> active_color_override = std::nullopt);
 
 private:
   solver::Solver & solver_;
-  armor_auto_aim::Color enemy_color_;
+  std::atomic<armor_auto_aim::Color> enemy_color_{armor_auto_aim::Color::blue};
+  armor_auto_aim::Color last_applied_enemy_color_{armor_auto_aim::Color::blue};
 
   // 跟踪状态机参数
   int min_detect_count_;
@@ -159,6 +261,7 @@ private:
     bool is_tracking_outpost{false};
     int detect_count{0};
     int temp_lost_count{0};
+    std::optional<std::chrono::steady_clock::time_point> temp_lost_start_time;
     int detect_fail_count{0};
     int mislabel_fallback_count{0};  // 连续单帧数字误判容错计数器（防永久跨车劫持）
 
@@ -169,6 +272,7 @@ private:
       is_tracking_outpost = false;
       detect_count = 0;
       temp_lost_count = 0;
+      temp_lost_start_time.reset();
       detect_fail_count = 0;
       mislabel_fallback_count = 0;
     }
@@ -187,7 +291,9 @@ private:
   // 内部方法
   // 每帧把 uv 观测上下文注入指定槽位的普通 Target（重投影能力 + 开关/噪声/clamp 参数）。
   void inject_uv_context(TrackSlot & slot);
-  void state_machine(TrackSlot & slot, bool found, const char * slot_tag);
+  void state_machine(
+    TrackSlot & slot, bool found, const char * slot_tag,
+    std::chrono::steady_clock::time_point t);
   bool check_slot_health(TrackSlot & slot, const char * slot_tag) const;
   bool set_target(
     TrackSlot & slot,

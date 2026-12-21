@@ -1,5 +1,7 @@
+#include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -315,6 +317,249 @@ void test_distorted_fast_yaw_and_pnp_front_facing()
   }
 }
 
+void test_pnp_soft_tie_breaker_near_frontal_noise()
+{
+  // 4–6 m 近正面 + 噪声：构造对称上下/左右微扰诱导 IPPE 双正面解重投影误差接近，
+  // 验证世界系软 tie-breaker 稳定选出 pitch ≈ +15° 真解而非 pitch ≈ -15° 镜像假解。
+  auto cfg = make_solver_config();
+  cfg.camera_intri.focal_length = {1200.0, 1200.0};
+  cfg.camera_intri.principal_point = {720.0, 540.0};
+  cfg.camera_intri.disto_param = {-0.148, 0.787, 0.0012, -0.0008, -1.522};
+
+  solver::Solver solver(cfg);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto * yopt = solver.getYawOptimizer();
+  auto * cc = solver.getCoordConverter();
+  const auto rots = cc->getCameraToWorldRotation();
+  const Eigen::Matrix3d R_c2w = rots.first * rots.second;
+
+  solver::PnPSolver pnp_direct(cfg.camera_intri);
+
+  // 垂直拉长/压缩 0.35 px 等微扰易使近正面 4–6 m 假解重投影误差与真解极接近甚至略小
+  const std::vector<cv::Point2f> noise_cases[] = {
+    {{0.0f, -0.35f}, {0.0f, -0.35f}, {0.0f, 0.35f}, {0.0f, 0.35f}},
+    {{0.25f, 0.30f}, {-0.25f, 0.30f}, {-0.25f, -0.30f}, {0.25f, -0.30f}},
+    {{-0.30f, -0.25f}, {0.30f, -0.25f}, {0.30f, 0.25f}, {-0.30f, 0.25f}},
+  };
+
+  int disambiguated_count = 0;
+  for (double dist : {4.0, 5.0, 6.0}) {
+    const Eigen::Vector3d world_pos(dist, 0.0, 0.0);
+    const double true_yaw = 5.0 * kDeg2Rad;
+    const auto ideal = yopt->reproject_armor_out(
+      world_pos, true_yaw, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+
+    // 验证零堆分配 project_armor_pinhole 与 vector 重载逐点一致
+    std::array<cv::Point2f, 4> arr_pts{};
+    check(
+      yopt->project_armor_pinhole(
+        world_pos, true_yaw, armor_auto_aim::ArmorType::small,
+        armor_auto_aim::ArmorName::three, arr_pts),
+      "array overload project_armor_pinhole should succeed");
+    const auto vec_pts = yopt->project_armor_pinhole(
+      world_pos, true_yaw, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+    check(vec_pts.size() == 4, "vector overload project_armor_pinhole should return 4 pts");
+    for (size_t i = 0; i < 4; ++i) {
+      check(cv::norm(arr_pts[i] - vec_pts[i]) < 1e-6, "array & vector pinhole overloads must match");
+    }
+
+    for (const auto & noise : noise_cases) {
+      std::vector<cv::Point2f> noisy(4);
+      for (size_t i = 0; i < 4; ++i) noisy[i] = ideal[i] + noise[i];
+
+      const auto res_prior = pnp_direct.solvePnP(
+        noisy, armor_auto_aim::ArmorType::small, 0.0, &R_c2w, armor_auto_aim::ArmorName::three);
+      check(res_prior.success, "PnP with world prior must succeed on 4-6m near-frontal noise");
+      const Eigen::Matrix3d R_a2w = R_c2w * res_prior.R_armor_to_camera;
+      const double pitch_deg = utils::eulers_zyx(R_a2w)[1] * kRad2Deg;
+      // 真解 pitch 应在 +15° 附近（> 0°），绝不能翻到 -15° 镜像假解
+      check(
+        pitch_deg > 0.0 && pitch_deg < 35.0,
+        "world soft tie-breaker should pick positive +15deg pitch branch, got " +
+          std::to_string(pitch_deg) + " deg");
+      ++disambiguated_count;
+
+      // 同步验证 Solver::processArmor 缓存 undistorted_corners 与透传 corner_source
+      armor_auto_aim::Armor armor;
+      armor.name = armor_auto_aim::ArmorName::three;
+      armor.type = armor_auto_aim::ArmorType::small;
+      armor.points = noisy;
+      armor.corner_source = armor_auto_aim::CornerSource::TraditionalSubpixel;
+      const auto pose = solver.processArmor(armor, 0.0);
+      check(pose.undistorted_corners.size() == 4, "Armor_pose must cache 4 undistorted_corners");
+      check(
+        pose.corner_source == armor_auto_aim::CornerSource::TraditionalSubpixel,
+        "Armor_pose must forward corner_source");
+      const auto expected_undist = yopt->undistort_corners(noisy);
+      for (size_t i = 0; i < 4; ++i) {
+        check(
+          cv::norm(pose.undistorted_corners[i] - expected_undist[i]) < 1e-5,
+          "cached undistorted_corners must match YawOptimizer::undistort_corners");
+      }
+    }
+  }
+  check(disambiguated_count == 9, "expected 9 near-frontal cases checked");
+}
+
+void test_pnp_soft_tie_breaker_20deg_slope_no_false_reject()
+{
+  // 目标位于 20° 斜坡（上坡 pitch=+35°、横坡 roll=±20°、下坡 pitch=-5°），
+  // 验证软先验绝不做硬丢解（不误杀），上坡与横坡精确选中真解，下坡亦保持高位置精度与正面解。
+  auto cfg = make_solver_config();
+  solver::Solver solver(cfg);
+  solver.updateIMU(Eigen::Quaterniond::Identity(), 0.0);
+  auto * yopt = solver.getYawOptimizer();
+  auto * cc = solver.getCoordConverter();
+  const auto rots = cc->getCameraToWorldRotation();
+  const Eigen::Matrix3d R_c2w = rots.first * rots.second;
+  solver::PnPSolver pnp_direct(cfg.camera_intri);
+
+  const Eigen::Vector3d world_pos(3.5, 0.3, 0.2);
+
+  // 1) +20° 上坡（pitch = +35°, roll = 0°）与 ±20° 横坡（pitch = +15°, roll = ±20°）
+  struct SlopeCase {
+    double yaw_deg;
+    double pitch_deg;
+    double roll_deg;
+    const char * label;
+  };
+  const SlopeCase slope_cases[] = {
+    {18.0, 35.0, 0.0, "20deg_up_slope"},
+    {18.0, 15.0, 20.0, "20deg_roll_pos_slope"},
+    {-22.0, 15.0, -20.0, "20deg_roll_neg_slope"},
+  };
+
+  for (const auto & sc : slope_cases) {
+    const double true_yaw = sc.yaw_deg * kDeg2Rad;
+    const double true_pitch = sc.pitch_deg * kDeg2Rad;
+    const double true_roll = sc.roll_deg * kDeg2Rad;
+    const Eigen::Matrix3d R_true = utils::rotation_matrix_zyx(true_yaw, true_pitch, true_roll);
+
+    for (auto type : {armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorType::big}) {
+      const auto corners = yopt->reproject_armor(world_pos, R_true, type);
+      const auto res = pnp_direct.solvePnP(
+        corners, type, 0.0, &R_c2w, armor_auto_aim::ArmorName::three);
+      check(res.success, std::string(sc.label) + ": must not be falsely rejected");
+      check(res.R_armor_to_camera.col(0).dot(res.camera_position) > 0.0, "must remain front-facing");
+      const Eigen::Vector3d rec_pos = cc->transform(
+        res.camera_position / 1000.0, solver::CoordinateFrame::CAMERA, solver::CoordinateFrame::WORLD);
+      check((rec_pos - world_pos).norm() < 0.05, std::string(sc.label) + ": position error < 5 cm");
+      const Eigen::Vector3d ypr = utils::eulers_zyx(R_c2w * res.R_armor_to_camera);
+      check_angle_near(ypr[0], true_yaw, 3.0, std::string(sc.label) + "_yaw");
+      check_angle_near(ypr[1], true_pitch, 3.0, std::string(sc.label) + "_pitch");
+      check_angle_near(ypr[2], true_roll, 3.0, std::string(sc.label) + "_roll");
+    }
+  }
+
+  // 2) -20° 下坡（pitch = -5°）：虽偏离常规 +15° 达 20°，软先验绝不硬丢解，3D 位置与正面性完全保持
+  {
+    const Eigen::Matrix3d R_down = utils::rotation_matrix_zyx(18.0 * kDeg2Rad, -5.0 * kDeg2Rad, 0.0);
+    for (auto type : {armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorType::big}) {
+      const auto corners = yopt->reproject_armor(world_pos, R_down, type);
+      const auto res = pnp_direct.solvePnP(
+        corners, type, 0.0, &R_c2w, armor_auto_aim::ArmorName::three);
+      check(res.success, "20deg_down_slope: must not be falsely rejected");
+      check(res.R_armor_to_camera.col(0).dot(res.camera_position) > 0.0, "must remain front-facing");
+      const Eigen::Vector3d rec_pos = cc->transform(
+        res.camera_position / 1000.0, solver::CoordinateFrame::CAMERA, solver::CoordinateFrame::WORLD);
+      check((rec_pos - world_pos).norm() < 0.05, "20deg_down_slope: position error < 5 cm");
+    }
+  }
+}
+
+void test_pnp_soft_tie_breaker_high_low_40deg()
+{
+  // ±40° 高打低 / 低打高：云台大俯仰时，装甲板在世界系下仍保持标准 +15° 倾角、roll = 0°，
+  // 验证世界系软 tie-breaker 依赖 R_camera_to_world 正确还原真解而非受云台倾角干扰。
+  auto cfg = make_solver_config();
+  cfg.camera_intri.focal_length = {1200.0, 1200.0};
+  cfg.camera_intri.principal_point = {720.0, 540.0};
+
+  solver::PnPSolver pnp_direct(cfg.camera_intri);
+  const std::vector<cv::Point2f> noise = {
+    {0.25f, -0.30f}, {-0.25f, -0.30f}, {-0.25f, 0.30f}, {0.25f, 0.30f}};
+
+  for (double gimbal_pitch_deg : {-40.0, 40.0}) {
+    solver::Solver solver(cfg);
+    const double gp = gimbal_pitch_deg * kDeg2Rad;
+    solver.updateIMU(quat_from_ypr(0.0, gp, 0.0), 0.0);
+    auto * yopt = solver.getYawOptimizer();
+    auto * cc = solver.getCoordConverter();
+    const auto rots = cc->getCameraToWorldRotation();
+    const Eigen::Matrix3d R_c2w = rots.first * rots.second;
+
+    // 让目标沿当前云台光轴方向位于 4.5 m 处（云台 pitch>0 向下看 -> z<0；pitch<0 向上看 -> z>0）
+    const Eigen::Vector3d cam_axis_world = R_c2w * Eigen::Vector3d(0.0, 0.0, 1.0);
+    const Eigen::Vector3d world_pos = 4.5 * cam_axis_world;
+    const double true_yaw = 10.0 * kDeg2Rad;
+    const auto ideal = yopt->reproject_armor_out(
+      world_pos, true_yaw, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+    check(ideal.size() == 4, "high/low 40 deg target must project inside front of camera");
+
+    std::vector<cv::Point2f> noisy(4);
+    for (size_t i = 0; i < 4; ++i) noisy[i] = ideal[i] + noise[i];
+
+    const auto res = pnp_direct.solvePnP(
+      noisy, armor_auto_aim::ArmorType::small, 0.0, &R_c2w, armor_auto_aim::ArmorName::three);
+    check(res.success, "PnP must succeed at +/-40 deg gimbal pitch");
+    const Eigen::Matrix3d R_a2w = R_c2w * res.R_armor_to_camera;
+    const Eigen::Vector3d ypr = utils::eulers_zyx(R_a2w);
+    check_angle_near(ypr[1], 15.0 * kDeg2Rad, 15.0, "high_low_40deg_world_pitch");
+    check(std::abs(ypr[2]) * kRad2Deg < 15.0, "high_low_40deg world roll should stay near zero");
+  }
+}
+
+void test_pnp_no_imu_bypass_and_coord_converter_init()
+{
+  auto cfg = make_solver_config();
+  solver::Solver solver(cfg);
+  auto * cc = solver.getCoordConverter();
+  auto * yopt = solver.getYawOptimizer();
+
+  // 1) 未调用 updateIMU 前 isInitialized() 必须为 false
+  check(!cc->isInitialized(), "CoordConverter must not be initialized before updateIMU");
+  check(!solver.isInitialized(), "Solver must not be initialized before updateIMU");
+
+  // 2) 非法四元数（零范数、NaN）不得置 isInitialized_ = true
+  solver.updateIMU(Eigen::Quaterniond(0.0, 0.0, 0.0, 0.0), 0.0);
+  check(!cc->isInitialized(), "zero quaternion must not initialize CoordConverter");
+  solver.updateIMU(
+    Eigen::Quaterniond(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 0.0), 0.0);
+  check(!cc->isInitialized(), "NaN quaternion must not initialize CoordConverter");
+
+  // 3) 无 IMU 旁路兼容：未初始化 IMU 时 processArmor 与旧 3 参 solvePnP 均可正常解算
+  const Eigen::Vector3d world_pos(3.5, 0.0, 0.0);
+  const auto corners = yopt->reproject_armor_out(
+    world_pos, 20.0 * kDeg2Rad, armor_auto_aim::ArmorType::small, armor_auto_aim::ArmorName::three);
+  armor_auto_aim::Armor armor;
+  armor.name = armor_auto_aim::ArmorName::three;
+  armor.type = armor_auto_aim::ArmorType::small;
+  armor.points = corners;
+  const auto pose = solver.processArmor(armor, 0.0);
+  check(solver.getLastPnPResult().success, "no-IMU bypass processArmor must succeed");
+  check((pose.world_position - world_pos).norm() < 0.05, "no-IMU bypass position should match");
+
+  solver::PnPSolver pnp_legacy(cfg.camera_intri);
+  const auto legacy_res = pnp_legacy.solvePnP(corners, armor_auto_aim::ArmorType::small, 0.0);
+  check(legacy_res.success, "legacy 3-arg solvePnP signature must remain compatible");
+
+  // 4) updateIMU(yaw, pitch, t) 弧度语义：更新 R_gimbal_to_world 并置 isInitialized = true
+  const double yaw_rad = 0.45;
+  const double pitch_rad = -0.22;
+  solver.updateIMU(yaw_rad, pitch_rad, 1.0);
+  check(cc->isInitialized(), "updateIMU(yaw, pitch, t) must initialize CoordConverter");
+  const Eigen::Matrix3d R_from_euler = cc->getCameraToWorldRotation().first;
+
+  solver::Solver solver_quat(cfg);
+  solver_quat.updateIMU(quat_from_ypr(yaw_rad, pitch_rad, 0.0), 1.0);
+  check(solver_quat.isInitialized(), "updateIMU(quat, t) must initialize Solver");
+  const Eigen::Matrix3d R_from_quat =
+    solver_quat.getCoordConverter()->getCameraToWorldRotation().first;
+  check(
+    (R_from_euler - R_from_quat).norm() < 1e-9,
+    "updateIMU(yaw_rad, pitch_rad, t) must match updateIMU(quat, t) in radians");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -327,6 +572,10 @@ int main(int argc, char ** argv)
     test_oblique_75_deg_and_outpost();
     test_overhead_degenerate_fallback();
     test_distorted_fast_yaw_and_pnp_front_facing();
+    test_pnp_soft_tie_breaker_near_frontal_noise();
+    test_pnp_soft_tie_breaker_20deg_slope_no_false_reject();
+    test_pnp_soft_tie_breaker_high_low_40deg();
+    test_pnp_no_imu_bypass_and_coord_converter_init();
     check(argc == 2, "configuration argument required");
     test_end_to_end_process_armor_oblique_noise(app_config::AppConfig::load(argv[1]));
     std::cout << "YawOptimizer regression scenarios passed" << std::endl;

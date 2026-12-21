@@ -13,7 +13,7 @@ class ScalarCVKalmanFilter
 public:
   Eigen::Vector2d x = Eigen::Vector2d::Zero();  // value, velocity
   Eigen::Matrix2d P = Eigen::Matrix2d::Identity();
-  std::deque<int> recent_nis_failures{0};
+  std::deque<int> recent_nis_failures;
   std::size_t window_size = 100;
   double last_nis = 0.0;
   bool initialized = false;

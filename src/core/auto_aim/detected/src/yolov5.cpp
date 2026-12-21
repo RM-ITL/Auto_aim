@@ -14,7 +14,10 @@ namespace armor_auto_aim
 {
 
 YOLOV5Detector::YOLOV5Detector(const app_config::DetectorConfig & config, bool debug)
-: debug_(debug), use_roi_(false), detector_(config.traditional, config.classifier, false)
+: debug_(debug),
+  use_roi_(false),
+  last_stats_log_time_(std::chrono::steady_clock::now()),
+  detector_(config.traditional, config.classifier, false)
 {
   // YOLOV5 自身字段：来自 config.yolov5
   model_path_ = config.yolov5.yolov5_model_path;
@@ -34,7 +37,6 @@ YOLOV5Detector::YOLOV5Detector(const app_config::DetectorConfig & config, bool d
   utils::logger()->info("[YOLOV5Detector] use_traditional   = {}", use_traditional_);
 
   save_path_ = "save/deep";
-  std::filesystem::create_directories(save_path_);
 
   // 检查模型文件是否存在
   if (!std::filesystem::exists(model_path_)) {
@@ -69,9 +71,71 @@ YOLOV5Detector::YOLOV5Detector(const app_config::DetectorConfig & config, bool d
   }
 }
 
+YOLOV5Detector::~YOLOV5Detector()
+{
+  reap_slot1();
+}
+
+bool YOLOV5Detector::reap_slot1()
+{
+  if (!slot1_in_flight_) {
+    return true;
+  }
+  bool ok = true;
+  try {
+    infer_slots_[1].infer_request.wait();
+  } catch (const std::exception & e) {
+    ok = false;
+    utils::logger()->debug("[YOLOV5Detector] reap_slot1 wait exception: {}", e.what());
+  } catch (...) {
+    ok = false;
+  }
+  slot1_in_flight_ = false;
+  return ok;
+}
+
+void YOLOV5Detector::record_armors_and_maybe_log(const std::vector<Armor> & armors)
+{
+  ++stats_.total_frames;
+  for (const auto & a : armors) {
+    const auto idx = static_cast<std::size_t>(a.corner_source);
+    if (idx < stats_.corner_source_counts.size()) {
+      ++stats_.corner_source_counts[idx];
+    }
+  }
+  const auto now = std::chrono::steady_clock::now();
+  const double elapsed_s = std::chrono::duration<double>(now - last_stats_log_time_).count();
+  if (elapsed_s < 5.0 || stats_.total_frames == 0) {
+    return;
+  }
+  const double roi_hit_pct = (stats_.roi_attempts > 0)
+    ? (100.0 * static_cast<double>(stats_.roi_hits) / static_cast<double>(stats_.roi_attempts))
+    : 0.0;
+  const double roi_fb_pct = (stats_.roi_attempts > 0)
+    ? (100.0 * static_cast<double>(stats_.roi_fallbacks) / static_cast<double>(stats_.roi_attempts))
+    : 0.0;
+  const double center_hit_pct = (stats_.center_scans > 0)
+    ? (100.0 * static_cast<double>(stats_.center_hits) / static_cast<double>(stats_.center_scans))
+    : 0.0;
+
+  utils::logger()->info(
+    "[YOLOV5DetectorStats] frames={} roi_hit={}/{}({:.1f}%) roi_fallback={}/{}({:.1f}%) "
+    "center_scan_hit={}/{}({:.1f}%) corner_source(unk/nn/rect/subpx)={}/{}/{}/{}",
+    stats_.total_frames,
+    stats_.roi_hits, stats_.roi_attempts, roi_hit_pct,
+    stats_.roi_fallbacks, stats_.roi_attempts, roi_fb_pct,
+    stats_.center_hits, stats_.center_scans, center_hit_pct,
+    stats_.corner_source_counts[0], stats_.corner_source_counts[1],
+    stats_.corner_source_counts[2], stats_.corner_source_counts[3]);
+  stats_.reset();
+  last_stats_log_time_ = now;
+}
+
 std::vector<Armor> YOLOV5Detector::detect(const cv::Mat & raw_img, int frame_count)
 {
-  return detect_full(raw_img, frame_count);
+  auto armors = detect_full(raw_img, frame_count, std::nullopt);
+  record_armors_and_maybe_log(armors);
+  return armors;
 }
 
 std::vector<Armor> YOLOV5Detector::detect(
@@ -106,17 +170,24 @@ std::vector<Armor> YOLOV5Detector::detect(
     roi_center_hint.has_value() && raw_img.cols > 640 && raw_img.rows > 640 &&
     std::isfinite(roi_center_hint->x) && std::isfinite(roi_center_hint->y)) {
     last_center_fallback_hit_ = false;
-    auto armors = detect_in_roi(raw_img, *roi_center_hint, frame_count);
+    ++stats_.roi_attempts;
+    auto armors = detect_in_roi(raw_img, *roi_center_hint, frame_count, target_color);
     if (has_target(armors)) {
+      ++stats_.roi_hits;
+      record_armors_and_maybe_log(armors);
       return armors;
     }
     // ROI 未检出目标色装甲时自动无缝回退整图，避免敌车切出窗或友军占窗造成漏检
-    return detect_full(raw_img, frame_count);
+    ++stats_.roi_fallbacks;
+    auto full_armors = detect_full(raw_img, frame_count, target_color);
+    record_armors_and_maybe_log(full_armors);
+    return full_armors;
   }
 
-  // 搜索态（无 ROI 提示）：若画幅大于 640x640 且本帧需要中心 640x640 原分辨补扫，
-  // 使用双槽 InferRequest 异步重叠执行（槽 0 整图 + 槽 1 中心窗），把中心窗预处理与整图 parse()
-  // 完全隐藏在异步推理中，消除单帧双串行 infer() 延迟尖峰。
+  // 搜索态（无 ROI 提示）：若画幅大于 640x640 且本帧需要中心 640x640 原分辨补扫：
+  // - CPU + LATENCY 下双发异步会互相抢核劣化整图延迟，故仅启动槽 0 整图并由主线程预填槽 1，
+  //   仅在整图未命中目标色时才同步执行槽 1 中心补扫；
+  // - 非 CPU（如 GPU/NPU）保留双发异步，整图命中后立即 cancel + reap_slot1 安全收割。
   const bool large_frame = (raw_img.cols > 640 && raw_img.rows > 640);
   if (large_frame) {
     const bool should_scan_center =
@@ -129,6 +200,11 @@ std::vector<Armor> YOLOV5Detector::detect(
           raw_img.channels() == 4 ? cv::COLOR_BGRA2BGR : cv::COLOR_GRAY2BGR);
       }
 
+      const bool is_cpu_device = (device_ == "CPU");
+      if (!is_cpu_device) {
+        reap_slot1();
+      }
+
       const double full_scale = prepare_full_slot(infer_slots_[0], bgr_full);
       infer_slots_[0].infer_request.start_async();
       struct AsyncWaitGuard
@@ -138,50 +214,90 @@ std::vector<Armor> YOLOV5Detector::detect(
         void wait()
         {
           if (req && !waited) {
-            req->wait();
             waited = true;
+            req->wait();
           }
         }
-        ~AsyncWaitGuard() { wait(); }
+        ~AsyncWaitGuard()
+        {
+          try {
+            wait();
+          } catch (...) {
+          }
+        }
       };
       AsyncWaitGuard guard0{&infer_slots_[0].infer_request};
+
+      struct Slot1ReapGuard
+      {
+        YOLOV5Detector * self{nullptr};
+        ~Slot1ReapGuard()
+        {
+          if (self) {
+            self->reap_slot1();
+          }
+        }
+      };
+      Slot1ReapGuard slot1_guard{this};
 
       const cv::Point2f img_center(
         static_cast<float>(bgr_full.cols) * 0.5f,
         static_cast<float>(bgr_full.rows) * 0.5f);
       const cv::Point2f center_offset = prepare_roi_slot(infer_slots_[1], bgr_full, img_center);
-      infer_slots_[1].infer_request.start_async();
-      AsyncWaitGuard guard1{&infer_slots_[1].infer_request};
+      if (!is_cpu_device) {
+        infer_slots_[1].infer_request.start_async();
+        slot1_in_flight_ = true;
+      }
 
       guard0.wait();
       use_roi_ = false;
       offset_ = cv::Point2f(0.0f, 0.0f);
-      auto full_armors =
-        parse_slot_output(infer_slots_[0], full_scale, offset_, bgr_full, frame_count);
+      auto full_armors = parse_slot_output(
+        infer_slots_[0], full_scale, offset_, bgr_full, frame_count, target_color);
       if (has_target(full_armors)) {
-        guard1.wait();
+        if (!is_cpu_device && slot1_in_flight_) {
+          try {
+            infer_slots_[1].infer_request.cancel();
+          } catch (...) {
+          }
+          reap_slot1();
+        }
         last_center_fallback_hit_ = false;
+        record_armors_and_maybe_log(full_armors);
         return full_armors;
       }
 
-      guard1.wait();
+      ++stats_.center_scans;
+      if (is_cpu_device) {
+        infer_slots_[1].infer_request.infer();
+      } else if (!reap_slot1()) {
+        utils::logger()->warn(
+          "[YOLOV5Detector] 槽 1 异步中心补扫等待异常，跳过残余张量解析并回退整图结果");
+        last_center_fallback_hit_ = false;
+        record_armors_and_maybe_log(full_armors);
+        return full_armors;
+      }
       use_roi_ = true;
       offset_ = center_offset;
       roi_ = cv::Rect(
         static_cast<int>(center_offset.x), static_cast<int>(center_offset.y), 640, 640);
-      auto center_armors =
-        parse_slot_output(infer_slots_[1], 1.0, center_offset, bgr_full, frame_count);
+      auto center_armors = parse_slot_output(
+        infer_slots_[1], 1.0, center_offset, bgr_full, frame_count, target_color);
       const bool center_hit = has_target(center_armors);
       last_center_fallback_hit_ = center_hit;
       if (center_hit) {
+        ++stats_.center_hits;
+        record_armors_and_maybe_log(center_armors);
         return center_armors;
       }
+      record_armors_and_maybe_log(full_armors);
       return full_armors;
     }
   }
 
-  auto full_armors = detect_full(raw_img, frame_count);
+  auto full_armors = detect_full(raw_img, frame_count, target_color);
   last_center_fallback_hit_ = false;
+  record_armors_and_maybe_log(full_armors);
   return full_armors;
 }
 
@@ -231,7 +347,8 @@ cv::Point2f YOLOV5Detector::prepare_roi_slot(
 
 std::vector<Armor> YOLOV5Detector::parse_slot_output(
   InferSlot & slot, double scale, const cv::Point2f & offset,
-  const cv::Mat & bgr_src, int frame_count)
+  const cv::Mat & bgr_src, int frame_count,
+  std::optional<Color> target_color)
 {
   auto output_tensor = slot.infer_request.get_output_tensor();
   auto output_shape = output_tensor.get_shape();
@@ -244,11 +361,12 @@ std::vector<Armor> YOLOV5Detector::parse_slot_output(
   cv::Mat output(
     static_cast<int>(output_shape[1]), static_cast<int>(output_shape[2]),
     CV_32F, output_tensor.data());
-  return parse(scale, offset, output, bgr_src, frame_count);
+  return parse(scale, offset, output, bgr_src, frame_count, target_color);
 }
 
 std::vector<Armor> YOLOV5Detector::detect_in_roi(
-  const cv::Mat & raw_img, const cv::Point2f & center_hint, int frame_count)
+  const cv::Mat & raw_img, const cv::Point2f & center_hint, int frame_count,
+  std::optional<Color> target_color)
 {
   // 保证传给下游 parse()/Traditional_Detector 的原图为 CV_8UC3，防止 1/4 通道图在 cvtColor(BGR2GRAY) 崩溃
   cv::Mat bgr_full = raw_img;
@@ -263,10 +381,12 @@ std::vector<Armor> YOLOV5Detector::detect_in_roi(
   use_roi_ = true;
 
   infer_slots_[0].infer_request.infer();
-  return parse_slot_output(infer_slots_[0], 1.0, offset_, bgr_full, frame_count);
+  return parse_slot_output(infer_slots_[0], 1.0, offset_, bgr_full, frame_count, target_color);
 }
 
-std::vector<Armor> YOLOV5Detector::detect_full(const cv::Mat & raw_img, int frame_count)
+std::vector<Armor> YOLOV5Detector::detect_full(
+  const cv::Mat & raw_img, int frame_count,
+  std::optional<Color> target_color)
 {
   if (raw_img.empty()) {
     utils::logger()->warn("Empty img!, camera drop!");
@@ -291,18 +411,24 @@ std::vector<Armor> YOLOV5Detector::detect_full(const cv::Mat & raw_img, int fram
   const double scale = prepare_full_slot(infer_slots_[0], src);
 
   infer_slots_[0].infer_request.infer();
-  return parse_slot_output(infer_slots_[0], scale, offset_, src, frame_count);
+  return parse_slot_output(infer_slots_[0], scale, offset_, src, frame_count, target_color);
 }
 
 std::vector<Armor> YOLOV5Detector::parse(
   double scale, const cv::Point2f & offset, cv::Mat & output,
-  const cv::Mat & bgr_img, int frame_count)
+  const cv::Mat & bgr_img, int frame_count,
+  std::optional<Color> target_color)
 {
   // for each row: xywh + classes
-  std::vector<int> color_ids, num_ids;
-  std::vector<float> confidences;
-  std::vector<cv::Rect> boxes;
-  std::vector<std::vector<cv::Point2f>> armors_key_points;
+  struct RawCandidate
+  {
+    int color_id;
+    int num_id;
+    float confidence;
+    cv::Rect box;
+    std::vector<cv::Point2f> key_points;
+  };
+  std::vector<RawCandidate> candidates;
 
   const float inv_scale = static_cast<float>(1.0 / scale);
   for (int r = 0; r < output.rows; r++) {
@@ -354,11 +480,38 @@ std::vector<Armor> YOLOV5Detector::parse(
       static_cast<int>(min_x), static_cast<int>(min_y),
       static_cast<int>(max_x - min_x), static_cast<int>(max_y - min_y));
 
-    color_ids.emplace_back(_color_id);
-    num_ids.emplace_back(_class_id);
-    boxes.emplace_back(rect);
-    confidences.emplace_back(static_cast<float>(score));
-    armors_key_points.emplace_back(std::move(armor_key_points));
+    candidates.push_back(RawCandidate{
+      _color_id, _class_id, static_cast<float>(score), rect, std::move(armor_key_points)});
+  }
+
+  // 极端密集/强噪声帧限制 Top-128 候选，避免 NMS 与高 IoU 融合退化为 O(N²) 延迟毛刺
+  constexpr std::size_t kMaxPreNmsCandidates = 128;
+  if (candidates.size() > kMaxPreNmsCandidates) {
+    std::nth_element(
+      candidates.begin(),
+      candidates.begin() + static_cast<std::ptrdiff_t>(kMaxPreNmsCandidates),
+      candidates.end(),
+      [](const RawCandidate & a, const RawCandidate & b) {
+        return a.confidence > b.confidence;
+      });
+    candidates.resize(kMaxPreNmsCandidates);
+  }
+
+  std::vector<int> color_ids, num_ids;
+  std::vector<float> confidences;
+  std::vector<cv::Rect> boxes;
+  std::vector<std::vector<cv::Point2f>> armors_key_points;
+  color_ids.reserve(candidates.size());
+  num_ids.reserve(candidates.size());
+  confidences.reserve(candidates.size());
+  boxes.reserve(candidates.size());
+  armors_key_points.reserve(candidates.size());
+  for (auto & cand : candidates) {
+    color_ids.push_back(cand.color_id);
+    num_ids.push_back(cand.num_id);
+    confidences.push_back(cand.confidence);
+    boxes.push_back(cand.box);
+    armors_key_points.push_back(std::move(cand.key_points));
   }
 
   std::vector<int> indices;
@@ -419,9 +572,23 @@ std::vector<Armor> YOLOV5Detector::parse(
       continue;
     }
 
-    // 使用传统方法二次矫正角点并记录来源标签
+    // 使用传统方法二次矫正角点并记录来源标签：
+    // - 指定 target_color 时对非目标色装甲跳过传统精修以节省 CPU；
+    // - 启用传统精修但未成功，或关闭 use_traditional_ 时均显式标为 CornerSource::NeuralNet。
     if (use_traditional_) {
-      it->corner_refined = detector_.detect(*it, bgr_img);
+      if (target_color.has_value() && it->color != *target_color) {
+        it->corner_refined = false;
+        it->corner_source = CornerSource::NeuralNet;
+      } else {
+        const bool refined = detector_.detect(*it, bgr_img);
+        it->corner_refined = refined;
+        if (!refined) {
+          it->corner_source = CornerSource::NeuralNet;
+        }
+      }
+    } else {
+      it->corner_refined = false;
+      it->corner_source = CornerSource::NeuralNet;
     }
 
     it->center_norm = get_center_norm(bgr_img, it->center);
@@ -467,11 +634,20 @@ cv::Point2f YOLOV5Detector::get_center_norm(const cv::Mat & bgr_img, const cv::P
 void YOLOV5Detector::draw_detections(
   const cv::Mat & img, const std::vector<Armor> & armors, int frame_count) const
 {
+  if (!utils::has_usable_display()) {
+    static bool warned_headless = false;
+    if (!warned_headless) {
+      utils::logger()->warn("[YOLOV5Detector] 未检测到可用图形显示 (DISPLAY/WAYLAND_DISPLAY)，跳过调试窗口绘制");
+      warned_headless = true;
+    }
+    return;
+  }
+
   auto detection = img.clone();
   utils::draw_text(detection, fmt::format("[{}]", frame_count), {10, 30}, {255, 255, 255});
   for (const auto & armor : armors) {
     auto info = fmt::format(
-      "{:.2f} {} {} {}", armor.confidence, COLORS[armor.color], ARMOR_NAMES[armor.name],
+      "{:.2f} {} {} {}", armor.confidence, COLORS[armor.color], armor_name_to_string(armor.name),
       ARMOR_TYPES[armor.type]);
     utils::draw_points(detection, armor.points, {0, 255, 0});
     utils::draw_text(detection, info, armor.center, {0, 255, 0});
@@ -483,6 +659,12 @@ void YOLOV5Detector::draw_detections(
 
 void YOLOV5Detector::save(const Armor & armor) const
 {
+  std::error_code ec;
+  std::filesystem::create_directories(save_path_, ec);
+  if (ec) {
+    utils::logger()->warn("[YOLOV5Detector] 创建保存目录 {} 失败: {}", save_path_, ec.message());
+    return;
+  }
   auto file_name = fmt::format("{:%Y-%m-%d_%H-%M-%S}", std::chrono::system_clock::now());
   auto img_path = fmt::format("{}/{}_{}.jpg", save_path_, armor.name, file_name);
   cv::imwrite(img_path, tmp_img_);

@@ -20,7 +20,6 @@ void ScalarCVKalmanFilter::init(
   x << value, velocity;
   P = p0_diag.cwiseMax(Eigen::Vector2d::Constant(kMinVariance)).asDiagonal();
   recent_nis_failures.clear();
-  recent_nis_failures.push_back(0);
   last_nis = 0.0;
   initialized = true;
 }
@@ -50,6 +49,7 @@ void ScalarCVKalmanFilter::predict(double dt, double accel_variance)
 
   x = F * x;
   P = F * P * F.transpose() + Q;
+  P = 0.5 * (P + P.transpose()).eval();
 }
 
 void ScalarCVKalmanFilter::update(double measurement, double measurement_variance)
@@ -68,11 +68,12 @@ double ScalarCVKalmanFilter::recent_nis_failure_rate() const
     return 1.0;
   }
 
-  // 分母用 window_size（与 Target::ekf_nis_failure_rate 一致，见 62a45ad）：
-  // 初始化后前几帧偶发失败不会把失败率推到 0.5 以上而误判不健康。
+  // 统一失败率分母为 max(20, recent_nis_failures.size())：
+  // 既防冷启动前几帧偶发 1~2 次失败触发误复位，又能及时反映连续拒收恶化。
   const int failures =
     std::accumulate(recent_nis_failures.begin(), recent_nis_failures.end(), 0);
-  return static_cast<double>(failures) / static_cast<double>(window_size);
+  const std::size_t denom = std::max<std::size_t>(20, recent_nis_failures.size());
+  return static_cast<double>(failures) / static_cast<double>(denom);
 }
 
 void ScalarCVKalmanFilter::update_impl(
@@ -110,6 +111,7 @@ void ScalarCVKalmanFilter::update_impl(
   const Eigen::Matrix2d KH = K * H;
   P = (I - KH) * P * (I - KH).transpose() +
       K * safe_measurement_variance * K.transpose();
+  P = 0.5 * (P + P.transpose()).eval();
 
   last_nis = residual * residual / S;
   push_nis_result(last_nis > kNisThreshold95Dof1);

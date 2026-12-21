@@ -28,6 +28,14 @@ enum ArmorType
 };
 const std::vector<std::string> ARMOR_TYPES = {"big", "small"};
 
+enum class CornerSource : uint8_t
+{
+  UnknownOrIdeal = 0,
+  NeuralNet = 1,
+  TraditionalRect = 2,
+  TraditionalSubpixel = 3,
+};
+
 enum ArmorName
 {
   one = 1,
@@ -132,7 +140,8 @@ struct Armor
     
     bool is_valid;
     bool duplicated;
-    bool corner_refined{false};  // 是否经传统灯条精修（区分 TRADITIONAL vs 原始 NN 角点）
+    bool corner_refined{false};  // 是否经传统灯条精修（与 corner_source 同步维护，兼容既有代码）
+    CornerSource corner_source{CornerSource::UnknownOrIdeal};
     
     // 辅助函数：根据ArmorName获取对应的rank值
     static int32_t getRankFromName(ArmorName armor_name) {

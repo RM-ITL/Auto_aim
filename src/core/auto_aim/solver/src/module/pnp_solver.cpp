@@ -1,6 +1,7 @@
 #include "module/pnp_solver.hpp"
 #include <opencv2/core/eigen.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -81,9 +82,12 @@ void PnPSolver::setDistortionCoeffs(const cv::Mat& dist_coeffs) {
     }
 }
 
-solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
-                              ArmorType armor_type,
-                              double timestamp) {
+solver::PnPResult PnPSolver::solvePnP(
+    const std::vector<cv::Point2f>& corners,
+    ArmorType armor_type,
+    double timestamp,
+    const Eigen::Matrix3d* R_camera_to_world,
+    armor_auto_aim::ArmorName armor_name) {
     solver::PnPResult result;
     result.success = false;
     
@@ -97,17 +101,17 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
         
         // 选择世界坐标点
         const auto& world_points_float = (armor_type == ArmorType::big) ? PW_BIG : PW_SMALL;
-        const cv::Mat& camera_matrix_f = camera_matrix_f_.empty() ? camera_matrix_ : camera_matrix_f_;
 
-        // 使用 solvePnPGeneric(IPPE) 枚举多解并按“相机前方 + 装甲板正面朝向相机”消歧，
-        // 剔除相机背面/背向翻转解（PW_SMALL/PW_BIG 外法向为 -R.col(0)，
-        // 正面朝向相机等价于 (-R.col(0))·(-t) = R.col(0)·t > 0）；同侧镜像翻转由重投影误差与下游 YawOptimizer 消歧。
+        // 使用 solvePnPGeneric(IPPE) + CV_64F 内参枚举多解，并按“相机前方 + 装甲板正面朝向相机”消歧：
+        // PW_SMALL/PW_BIG 外法向为 -R.col(0)，正面朝向相机等价于 (-R.col(0))·(-t) = R.col(0)·t > 0。
+        // 当存在 2 个误差接近的同侧正面解且调用方提供了有效世界系旋转 R_camera_to_world 时，
+        // 引入世界系 pitch/roll 物理先验作软 tie-breaker（绝不做硬丢解，保留 best_any_idx 兜底）。
         std::vector<cv::Mat> rvecs;
         std::vector<cv::Mat> tvecs;
         const int num_solutions = cv::solvePnPGeneric(
             world_points_float,
             undistorted_corners,
-            camera_matrix_f,
+            camera_matrix_,
             cv::Mat(),
             rvecs,
             tvecs,
@@ -124,10 +128,10 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
             return result;
         }
 
-        int best_front_idx = -1;
-        double best_front_err = std::numeric_limits<double>::infinity();
         int best_any_idx = -1;
         double best_any_err = std::numeric_limits<double>::infinity();
+        std::vector<int> front_indices;
+        front_indices.reserve(static_cast<size_t>(count));
         std::vector<Eigen::Vector3d> cand_positions(static_cast<size_t>(count));
         std::vector<Eigen::Matrix3d> cand_rotations(static_cast<size_t>(count));
         std::vector<double> cand_errors(static_cast<size_t>(count), std::numeric_limits<double>::infinity());
@@ -150,7 +154,7 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
             }
 
             const double reproj_err = calculateReprojectionError(
-                world_points_float, undistorted_corners, rvecs[i], tvecs[i]);
+                world_points_float, undistorted_corners, R_a2c, t_cam);
             if (!std::isfinite(reproj_err)) {
                 continue;
             }
@@ -163,13 +167,59 @@ solver::PnPResult PnPSolver::solvePnP(const std::vector<cv::Point2f>& corners,
                 best_any_err = reproj_err;
                 best_any_idx = i;
             }
-            if (t_cam.z() > 0.0 && R_a2c.col(0).dot(t_cam) > 0.0 && reproj_err < best_front_err) {
-                best_front_err = reproj_err;
-                best_front_idx = i;
+            if (t_cam.z() > 0.0 && R_a2c.col(0).dot(t_cam) > 0.0) {
+                front_indices.push_back(i);
             }
         }
 
-        const int chosen_idx = (best_front_idx >= 0) ? best_front_idx : best_any_idx;
+        int chosen_idx = best_any_idx;
+        if (front_indices.size() == 1) {
+            chosen_idx = front_indices[0];
+        } else if (front_indices.size() >= 2) {
+            std::sort(front_indices.begin(), front_indices.end(), [&](int a, int b) {
+                return cand_errors[a] < cand_errors[b];
+            });
+            const int i0 = front_indices[0];
+            const int i1 = front_indices[1];
+            const double e0 = cand_errors[i0];
+            const double e1 = cand_errors[i1];
+            chosen_idx = i0;
+
+            if (
+                R_camera_to_world != nullptr && R_camera_to_world->allFinite() &&
+                e1 <= 1.8 * std::max(e0, 0.25) && (e1 - e0) <= 1.5) {
+                constexpr double kDeg2Rad = M_PI / 180.0;
+                const double expected_pitch =
+                    (armor_name == armor_auto_aim::ArmorName::outpost)
+                        ? (-15.0 * kDeg2Rad)
+                        : (15.0 * kDeg2Rad);
+                const bool is_large_infantry =
+                    (armor_type == ArmorType::big &&
+                     (armor_name == armor_auto_aim::ArmorName::three ||
+                      armor_name == armor_auto_aim::ArmorName::four ||
+                      armor_name == armor_auto_aim::ArmorName::five));
+                const double sigma_p = is_large_infantry ? (30.0 * kDeg2Rad) : (15.0 * kDeg2Rad);
+                const double sigma_r = 12.0 * kDeg2Rad;
+
+                auto eval_score = [&](int idx) -> double {
+                    const double e = cand_errors[idx];
+                    const Eigen::Matrix3d R_a2w = (*R_camera_to_world) * cand_rotations[idx];
+                    const Eigen::Vector3d ypr = utils::eulers_zyx(R_a2w);
+                    const double dp = std::abs(utils::limit_rad(ypr[1] - expected_pitch));
+                    const double dr = std::abs(utils::limit_rad(ypr[2]));
+                    const double prior = std::min(
+                        (dp / sigma_p) * (dp / sigma_p) + (dr / sigma_r) * (dr / sigma_r),
+                        9.0);
+                    return (e / 1.0) * (e / 1.0) + 0.25 * prior;
+                };
+
+                const double score0 = eval_score(i0);
+                const double score1 = eval_score(i1);
+                if (std::isfinite(score1) && (!std::isfinite(score0) || score1 < score0)) {
+                    chosen_idx = i1;
+                }
+            }
+        }
         if (chosen_idx < 0) {
             return result;
         }
@@ -219,25 +269,34 @@ std::vector<cv::Point2f> PnPSolver::undistortPoints(const std::vector<cv::Point2
     return undistorted_points;
 }
 
-double PnPSolver::calculateReprojectionError(const std::vector<cv::Point3f>& world_points,
-                                            const std::vector<cv::Point2f>& image_points,
-                                            const cv::Mat& rvec,
-                                            const cv::Mat& tvec) const {
-    std::vector<cv::Point2f> reprojected_points;
-    const cv::Mat& camera_matrix_f = camera_matrix_f_.empty() ? camera_matrix_ : camera_matrix_f_;
-    
-    cv::projectPoints(world_points, rvec, tvec, 
-                     camera_matrix_f, cv::Mat(), reprojected_points);
-    
-    double total_error = 0;
-    for (size_t i = 0; i < image_points.size(); i++) {
-        double dx = reprojected_points[i].x - image_points[i].x;
-        double dy = reprojected_points[i].y - image_points[i].y;
-        double error = std::sqrt(dx * dx + dy * dy);
-        total_error += error;
+double PnPSolver::calculateReprojectionError(
+    const std::vector<cv::Point3f>& world_points,
+    const std::vector<cv::Point2f>& image_points,
+    const Eigen::Matrix3d& R_a2c,
+    const Eigen::Vector3d& t_cam) const {
+    if (world_points.size() != image_points.size() || image_points.empty() || camera_matrix_.empty()) {
+        return std::numeric_limits<double>::infinity();
     }
-    
-    return total_error / image_points.size();
+    const double fx = camera_matrix_.at<double>(0, 0);
+    const double fy = camera_matrix_.at<double>(1, 1);
+    const double cx = camera_matrix_.at<double>(0, 2);
+    const double cy = camera_matrix_.at<double>(1, 2);
+
+    double total_error = 0.0;
+    for (size_t i = 0; i < image_points.size(); ++i) {
+        const Eigen::Vector3d obj(world_points[i].x, world_points[i].y, world_points[i].z);
+        const Eigen::Vector3d p = R_a2c * obj + t_cam;
+        if (!p.allFinite() || p.z() <= 1e-3) {
+            return std::numeric_limits<double>::infinity();
+        }
+        const double u = fx * (p.x() / p.z()) + cx;
+        const double v = fy * (p.y() / p.z()) + cy;
+        const double dx = u - static_cast<double>(image_points[i].x);
+        const double dy = v - static_cast<double>(image_points[i].y);
+        total_error += std::sqrt(dx * dx + dy * dy);
+    }
+
+    return total_error / static_cast<double>(image_points.size());
 }
 
 bool PnPSolver::validatePnPResult(const solver::PnPResult& result) const {

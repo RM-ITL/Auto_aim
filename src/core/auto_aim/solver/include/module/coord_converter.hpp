@@ -40,7 +40,7 @@ public:
     
     Orientation getCurrentAngles() const;
 
-    // bool isInitialized() const { return is_initialized_; }
+    bool isInitialized() const { return is_initialized_; }
 
     // std::vector<cv::Point2f> reproject_armor(const Eigen::Vector3d & xyz_in_world, 
     //                                     double yaw, ArmorType type, ArmorName name) const;

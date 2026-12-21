@@ -11,6 +11,8 @@ Solver::Solver(const app_config::SolverConfig & config) {
     pnp_solver_ = std::make_unique<PnPSolver>(config.camera_intri);
     coord_converter_ = std::make_unique<CoordConverter>(config.camera_intri, config.coord_converter);
     yaw_optimizer_ = std::make_unique<YawOptimizer>(config.camera_intri, coord_converter_.get());
+    img_width_ = config.camera_intri.img_width;
+    img_height_ = config.camera_intri.img_height;
 
     RCLCPP_INFO(rclcpp::get_logger("Solver"),
                 "Solver系统初始化完成");
@@ -46,11 +48,21 @@ Armor_pose Solver::processArmor(Armors armor,
     
     armor_pose.id = armor.name;
     armor_pose.type = armor.type;
+    armor_pose.corner_source = armor.corner_source;
     
     std::vector<cv::Point2f> corners = extractCorners(armor);
     armor_pose.detected_corners = corners;  // uv 观测：透传检测角点（PW_SMALL 序）
+    armor_pose.undistorted_corners = yaw_optimizer_->undistort_corners(corners);
 
-    last_pnp_result_ = pnp_solver_->solvePnP(corners, armor_pose.type, timestamp);
+    const auto rotations = coord_converter_->getCameraToWorldRotation();
+    const auto& R_gimbal_to_world = rotations.first;
+    const auto& R_camera_to_gimbal = rotations.second;
+    const Eigen::Matrix3d R_camera_to_world = R_gimbal_to_world * R_camera_to_gimbal;
+    const Eigen::Matrix3d* R_c2w_ptr =
+        coord_converter_->isInitialized() ? &R_camera_to_world : nullptr;
+
+    last_pnp_result_ = pnp_solver_->solvePnP(
+        corners, armor_pose.type, timestamp, R_c2w_ptr, armor_pose.id);
 
     
     if (!last_pnp_result_.success) {
@@ -70,10 +82,6 @@ Armor_pose Solver::processArmor(Armors armor,
          armor_pose.id == armor_auto_aim::ArmorName::five)) {
         need_optimization = false;
     }
-
-    const auto rotations = coord_converter_->getCameraToWorldRotation();
-    [[maybe_unused]] const auto& R_gimbal_to_world = rotations.first;
-    [[maybe_unused]] const auto& R_camera_to_gimbal = rotations.second;
     
 
     // Eigen::Matrix3d optimized_R_armor_to_camera = Eigen::Matrix3d::Identity();   // 假设此时是正对的相机的旋转矩阵,R_armor_to_world

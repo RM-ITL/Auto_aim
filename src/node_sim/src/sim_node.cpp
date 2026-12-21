@@ -167,10 +167,7 @@ int main(int argc, char ** argv)
       return start + std::chrono::duration_cast<Clock::duration>(
                        std::chrono::duration<double>(safe_s));
     };
-    std::optional<tracker::TargetVariant> latest_target;
-    Clock::time_point latest_target_time = start;
-    std::optional<cv::Point2f> last_matched_center;
-    int roi_temp_lost_frames = 0;
+    tracker::DynamicRoiHelper dynamic_roi_helper;
 
     auto sync_context_generation = [&]() -> bool {
       if (tracking_generation == client.context_generation()) {
@@ -180,9 +177,7 @@ int main(int argc, char ** argv)
       if (changed) {
         tracker = std::make_unique<tracker::Tracker>(app_config.tracker, *solver);
         last_state = "lost";
-        latest_target.reset();
-        last_matched_center.reset();
-        roi_temp_lost_frames = 0;
+        dynamic_roi_helper.reset();
         utils::logger()->info("[Sim] Context changed; discarded the old tracking target");
       }
       tracking_generation = client.context_generation();
@@ -241,25 +236,9 @@ int main(int argc, char ** argv)
       if (had_armor && !solver->getLastPnPResult().success) ++pnp_fail_window;
       std::optional<tracker::TargetVariant> target;
       if (!targets.empty()) target = targets.front();
-      latest_target = target;
-      latest_target_time = obs_tp;
 
       const std::string cur_st = tracker->state();
-      if (target.has_value() && (cur_st == "tracking" || cur_st == "detecting" || cur_st == "temp_lost")) {
-        roi_temp_lost_frames = (cur_st == "temp_lost") ? (roi_temp_lost_frames + 1) : 0;
-        const auto tracked_name = std::visit([](const auto & t) { return t.name; }, *target);
-        const auto tracked_type = std::visit([](const auto & t) { return t.armor_type; }, *target);
-        last_matched_center.reset();
-        for (const auto & a : armors) {
-          if (a.name == tracked_name && a.type == tracked_type) {
-            last_matched_center = a.center;
-            break;
-          }
-        }
-      } else {
-        last_matched_center.reset();
-        roi_temp_lost_frames = 0;
-      }
+      dynamic_roi_helper.update(cur_st, target, obs_tp, armors);
 
       auto [plan, gs, safe, live, fire] = dispatch_control(target, ctrl_tp);
 
@@ -334,21 +313,12 @@ int main(int argc, char ** argv)
           const auto q = sim::quaternion_from(s.metadata.at("gimbal"));
           const double obs_sec = utils::delta_time(obs_tp, start);
           // 用当前帧精确曝光云台姿态 + EKF 目标预测重投影生成动态 ROI（detecting / tracking / 短暂 temp_lost <= 3 帧）
-          constexpr int kMaxTempLostRoiFrames = 3;
           std::optional<cv::Point2f> roi_hint;
           const std::string pre_st = tracker->state();
-          if (
-            latest_target.has_value() &&
-            (pre_st == "tracking" || pre_st == "detecting" ||
-             (pre_st == "temp_lost" && roi_temp_lost_frames <= kMaxTempLostRoiFrames))) {
+          if (dynamic_roi_helper.should_predict(pre_st)) {
             solver->updateIMU(q, obs_sec);
-            const double roi_dt = utils::delta_time(obs_tp, latest_target_time);
-            roi_hint = tracker::predict_roi_center_hint(
-              *latest_target, roi_dt, *solver, s.bgr.cols, s.bgr.rows);
-            if (!roi_hint.has_value() && pre_st == "detecting" &&
-                std::isfinite(roi_dt) && roi_dt >= -0.05 && roi_dt <= 0.1) {
-              roi_hint = last_matched_center;
-            }
+            roi_hint = dynamic_roi_helper.predict_hint(
+              pre_st, obs_tp, *solver, s.bgr.cols, s.bgr.rows);
           }
           auto dets = detector->detect(s.bgr, roi_hint, nullptr, tracker->enemy_color());
           // 检测完成后刷新一次最新仿真状态；若推理期间仿真切换会话或暂停则立即丢弃旧帧
@@ -363,16 +333,14 @@ int main(int argc, char ** argv)
           const auto ctrl_tp = (raw_ctrl_tp < obs_tp) ? obs_tp : raw_ctrl_tp;
           std::list<Armor> armors(dets.begin(), dets.end());
           cycle(armors, q, obs_tp, ctrl_tp, true, s.metadata);
-        } else if (got && latest_target.has_value()) {
+        } else if (got && dynamic_roi_helper.latest_target().has_value()) {
           // 在两帧图像之间按仿真高频状态持续规划与发控（与实车 100 Hz planner_loop 同构）
           const auto ctrl_tp = sim_tp(client.state().value("sim_time", 0.0));
-          const double age = utils::delta_time(ctrl_tp, latest_target_time);
+          const double age = utils::delta_time(ctrl_tp, dynamic_roi_helper.latest_target_time());
           if (std::isfinite(age) && age >= -0.05 && age <= 0.25) {
-            dispatch_control(latest_target, ctrl_tp);
+            dispatch_control(dynamic_roi_helper.latest_target(), ctrl_tp);
           } else {
-            latest_target.reset();
-            last_matched_center.reset();
-            roi_temp_lost_frames = 0;
+            dynamic_roi_helper.reset();
             dispatch_control(std::nullopt, ctrl_tp);
           }
         }

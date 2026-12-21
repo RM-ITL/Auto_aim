@@ -87,11 +87,17 @@ private:
   uint32_t consecutive_capture_no_data_ = 0;
   uint32_t consecutive_capture_hard_failures_ = 0;
 
-  double exposure_us_ = 0.0;
+  double configured_exposure_us_ = 0.0;
+  double effective_exposure_us_ = 0.0;
   double gain_ = 0.0;
   double fps_ = 0.0;
   cv::Size target_size_;
   bool hardware_roi_ = false;
+  std::string balance_white_auto_ = "continuous";
+  int balance_ratio_red_ = 0;
+  int balance_ratio_green_ = 0;
+  int balance_ratio_blue_ = 0;
+  bool allow_aspect_distortion_ = true;
   std::string image_topic_;
 
   // 从 MV_CC_EnumDevices 动态捕获的真实设备元数据（0 表示尚未捕获）

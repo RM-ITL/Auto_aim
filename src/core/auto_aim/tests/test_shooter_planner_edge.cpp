@@ -1444,6 +1444,156 @@ void test_planner_velocity_feedforward_guard(const std::string & yaml_path)
   }
 }
 
+void test_planner_fly_time_under_relaxation_trapezoid_and_outer_horizon(const std::string & config_path)
+{
+  const auto app_cfg = app_config::AppConfig::load(config_path);
+  auto cfg = app_cfg.planner;
+  cfg.vel_ff_ramp_time = 0.0;
+  cfg.air_drag_k = 0.0;
+  cfg.shoot_delay = 0.0;
+  cfg.plate_switch_hold_time = 0.0;
+  cfg.high_speed_delay_time = 0.0;
+  cfg.low_speed_delay_time = 0.0;
+  cfg.max_track_spin_omega = 0.0;
+  cfg.bullet_speed_min = 8.0;
+  cfg.bullet_speed_max = 30.0;
+
+  // 1) 飞时 2-周期振荡欠松弛收敛：
+  //    构造高速反向径向运动场景（x0=14.0m, vx=-13.5m/s, vb=15.0m/s）：
+  //    |df/dt| ≈ |vx / vb| ≈ 0.90，无松弛不动点迭代 10 轮仍有剧烈 2-周期振荡残差 (>0.2 s)；
+  //    iter>=4 引入 0.5 欠松弛后收敛因子 |(1 + df/dt)/2| ≈ 0.05，10 轮内稳健收敛且可正常控制/开火。
+  {
+    auto ft_cfg = cfg;
+    ft_cfg.bullet_speed_default = 15.0;
+    plan::Planner pl(ft_cfg);
+    pl.set_compensate_compute_time(false);
+
+    const double x0 = 14.0;
+    const double vx = -13.5;
+    const double vb = 15.0;
+    double raw_t = 0.0;
+    double raw_res = 0.0;
+    for (int it = 0; it < 10; ++it) {
+      const double x_p = x0 + vx * raw_t;
+      const auto tr = utils::Trajectory(vb, x_p, 0.0, 0.0);
+      raw_res = std::abs(tr.fly_time - raw_t);
+      raw_t = tr.fly_time;
+    }
+    check(raw_res > 0.20, "构造的飞时振荡用例在无松弛下 10 轮应仍存在显著 2-周期残差 (>200 ms)");
+
+    predict::Target t_osc = make_static_target(x0);
+    t_osc.dual_model_enabled = false;
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t_osc.ekf());
+    ekf.x << x0, vx, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+    t_osc.predict(0.0);
+
+    const auto res = pl.plan(t_osc, vb);
+    check(res.control && std::isfinite(res.yaw) && std::isfinite(res.pitch),
+          "0.5 欠松弛下飞时振荡工况必须收敛并输出有限控制量");
+    check(res.fire, "0.5 欠松弛将残差压至 <10 ms 后应正常允许开火（不因振荡被误禁火）");
+  }
+
+  // 2) max_yaw_vel C^1 连续梯形饱和支与边界连续性
+  {
+    const double d = 2.0;
+    const double r = 0.30;
+    const double max_acc = 20.0;
+    const double phi_half = M_PI / 4.0;
+    const double L = std::sqrt(d * d + r * r - 2.0 * d * r * std::cos(phi_half));
+    const double stroke = 2.0 * std::asin(r * std::sin(phi_half) / L);
+    const double v_boundary = std::sqrt(stroke * max_acc);  // 三角支与梯形支 C^1 衔接点
+    const double omega_tri = phi_half * std::sqrt(max_acc / stroke);
+    const double v_low = 0.55 * v_boundary;
+    const double omega_trap = (2.0 * phi_half) / (stroke / v_low + v_low / max_acc);
+    check(omega_trap < omega_tri * 0.90, "梯形饱和临界角速度必须显著低于三角支临界角速度");
+
+    // 选一测试转速落在 (1.68 * omega_trap, 1.68 * omega_tri) 之间：
+    // - 默认 max_yaw_vel=8.0 (>> v_boundary) 保持三角支，不进 CenterDegraded（静止中心追板有显著 yaw_vel）；
+    // - 低速 max_yaw_vel=v_low (< v_boundary) 触发梯形支，切入 CenterDegraded（静止中心 yaw_vel ≈ 0）。
+    const double test_omega = 0.5 * (1.68 * omega_trap + 1.68 * omega_tri);
+    auto make_spin_target = [&](double w) {
+      predict::Target tg = make_static_target(d);
+      tg.dual_model_enabled = false;
+      auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(tg.ekf());
+      // 预偏置初始相位，使弹丸到达时刻 t_arrival 时 0 号板恰好正对相机（落入动态追踪窗正中）
+      const double approx_fly_t = (d - r) / 22.0;
+      const double theta0 = utils::limit_rad(-w * approx_fly_t);
+      ekf.x << d, 0.0, 0.0, 0.0, 0.0, 0.0, theta0, w, r, 0.0, 0.0;
+      tg.predict(0.0);
+      return tg;
+    };
+
+    auto cfg_default_v = cfg;
+    cfg_default_v.max_yaw_acc = max_acc;
+    cfg_default_v.max_yaw_vel = 8.0;
+    plan::Planner pl_tri(cfg_default_v);
+    pl_tri.set_compensate_compute_time(false);
+    const auto p_tri = pl_tri.plan(make_spin_target(test_omega), 22.0);
+    check(p_tri.control && std::abs(p_tri.yaw_vel) > 0.25f,
+          "默认 max_yaw_vel=8.0 (三角支) 在中高速段应维持追板且零回归");
+
+    auto cfg_low_v = cfg;
+    cfg_low_v.max_yaw_acc = max_acc;
+    cfg_low_v.max_yaw_vel = v_low;
+    plan::Planner pl_trap(cfg_low_v);
+    pl_trap.set_compensate_compute_time(false);
+    const auto p_trap = pl_trap.plan(make_spin_target(test_omega), 22.0);
+    check(p_trap.control && std::abs(p_trap.yaw_vel) < 0.05f,
+          "低 max_yaw_vel 触发梯形饱和支后应提前进入 CenterDegraded（静止中心 yaw_vel≈0）");
+
+    // 边界连续性：v = v_boundary - 1e-4 与 v = v_boundary + 1e-4 规划输出连续无阶跃
+    auto cfg_minus = cfg;
+    cfg_minus.max_yaw_acc = max_acc;
+    cfg_minus.max_yaw_vel = v_boundary - 1e-4;
+    auto cfg_plus = cfg;
+    cfg_plus.max_yaw_acc = max_acc;
+    cfg_plus.max_yaw_vel = v_boundary + 1e-4;
+    plan::Planner pl_m(cfg_minus);
+    plan::Planner pl_p(cfg_plus);
+    pl_m.set_compensate_compute_time(false);
+    pl_p.set_compensate_compute_time(false);
+    const double mid_omega = 1.2 * omega_tri;
+    const auto pm = pl_m.plan(make_spin_target(mid_omega), 22.0);
+    const auto pp = pl_p.plan(make_spin_target(mid_omega), 22.0);
+    check(pm.control && pp.control &&
+          std::abs(pm.yaw - pp.yaw) < 1e-4f && std::abs(pm.yaw_vel - pp.yaw_vel) < 1e-3f,
+          "三角支与梯形支在 sqrt(stroke*a)==max_yaw_vel 处必须保持 C^1 连续无跳变");
+  }
+
+  // 3) get_trajectory() 外围采样点无解安全 hold，不误杀当前可打帧；核心窗无解仍严格 fail-closed
+  {
+    const double vb = 11.0;  // 真空最大水平射程 ≈ v^2 / g ≈ 12.37 m
+    auto out_cfg = cfg;
+    out_cfg.shoot_delay = 0.0;
+    plan::Planner pl_ok(out_cfg);
+    pl_ok.set_compensate_compute_time(false);
+
+    // 切向掠过目标 (x=11.5, y0=-5.0, vy=+6.0):
+    // 飞时快速收敛 (t_arrival ≈ 1.28 s, residual < 1e-3 s, d_arr ≈ 11.57 m < 12.37 m，核心窗完全可解)，
+    // 但远视界 t_arrival + 0.45 s 时 y ≈ +5.38 m -> d ≈ 12.48 m > 12.37 m 弹道无解！
+    predict::Target t_edge = make_static_target(11.5);
+    t_edge.dual_model_enabled = false;
+    auto & ekf = const_cast<motion_model::ExtendedKalmanFilter &>(t_edge.ekf());
+    ekf.x << 11.5, 0.0, -5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.24, 0.0, 0.0;
+    t_edge.predict(0.0);
+
+    const auto p_edge = pl_ok.plan(t_edge, vb);
+    check(p_edge.control && std::isfinite(p_edge.yaw) && std::isfinite(p_edge.pitch),
+          "get_trajectory() 远视界外围无解时必须安全 hold 前一有效角，不得误杀当前可打帧");
+    check(p_edge.fire, "外围无解 hold 后当前核心窗完全可解且飞时收敛，应正常允许击发");
+
+    // 若增大 shoot_delay=0.45 s，把无解时刻拉进核心窗 [HALF_HORIZON-2, HALF_HORIZON+delay_offset] 内，
+    // 必须严格 fail-closed 返回 control=false！
+    auto core_cfg = cfg;
+    core_cfg.shoot_delay = 0.45;
+    plan::Planner pl_fail(core_cfg);
+    pl_fail.set_compensate_compute_time(false);
+    const auto p_fail = pl_fail.plan(t_edge, vb);
+    check(!p_fail.control && !p_fail.fire,
+          "核心窗 [HALF_HORIZON-2, HALF_HORIZON+delay_offset] 内出现无解点时必须严格 fail-closed");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -1470,6 +1620,7 @@ int main(int argc, char ** argv)
     test_resolve_bridge_sample_time();
     test_tinympc_projected_solution_and_pre_aim_boundary(argv[1]);
     test_planner_velocity_feedforward_guard(argv[1]);
+    test_planner_fly_time_under_relaxation_trapezoid_and_outer_horizon(argv[1]);
     std::cout << "test_shooter_planner_edge: ALL PASSED\n";
     return 0;
   } catch (const std::exception & e) {

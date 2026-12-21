@@ -73,10 +73,7 @@ private:
   double replay_bullet_speed_{23.0};
 
   // EKF 重投影动态 ROI 缓存（与实车 sentry_node / DirectAutoAimApp 同源）
-  std::optional<tracker::TargetVariant> latest_roi_target_;
-  std::chrono::steady_clock::time_point latest_roi_target_time_{};
-  std::optional<cv::Point2f> last_matched_center_;
-  int roi_temp_lost_frames_{0};
+  tracker::DynamicRoiHelper dynamic_roi_helper_;
 
   // 缓存最新一帧（image 回调写，imu 回调读；单线程 spin，回调串行，无需锁）。
   cv::Mat last_bgr_;
