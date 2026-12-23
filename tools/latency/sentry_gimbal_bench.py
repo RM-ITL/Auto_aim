@@ -1193,8 +1193,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--slew-speed-deg-s", type=float, default=20.0, action=_TrackExplicitAction, cfg_field="slew_speed_deg_s", help="wrap 过渡最大角速度 deg/s")
 
     # 安全边界与护栏参数
-    p.add_argument("--pitch-min-deg", type=float, default=DEFAULT_PITCH_MIN_DEG, help="抬头(负)软限位 deg（默认 -22）")
-    p.add_argument("--pitch-max-deg", type=float, default=DEFAULT_PITCH_MAX_DEG, help="低头(正)软限位 deg（默认 +15）")
+    p.add_argument("--pitch-min-deg", type=float, default=DEFAULT_PITCH_MIN_DEG, help="抬头(负)软限位 deg（默认 -28）")
+    p.add_argument("--pitch-max-deg", type=float, default=DEFAULT_PITCH_MAX_DEG, help="低头(正)软限位 deg（默认 +25）")
     p.add_argument("--max-yaw-vel", type=float, default=DEFAULT_MAX_YAW_VEL, help="Yaw 峰值速度上限 rad/s（默认 6.0）")
     p.add_argument("--max-pitch-vel", type=float, default=DEFAULT_MAX_PITCH_VEL, help="Pitch 峰值速度上限 rad/s（默认 3.0）")
     p.add_argument("--rx-timeout", type=float, default=DEFAULT_RX_TIMEOUT_S, help="/gimbal/state 断流看门狗 s（默认 0.25）")

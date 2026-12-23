@@ -130,16 +130,16 @@ class TestBenchTrajectories(unittest.TestCase):
 
     def test_pitch_asymmetric_safety_limits_enforced(self):
         with self.assertRaises(ConfigArgError):
-            TrajectoryGenerator(BenchConfig(mode="sine", pitch_max_deg=25.0), 0.0, 0.0)
+            TrajectoryGenerator(BenchConfig(mode="sine", pitch_max_deg=35.0), 0.0, 0.0)
         with self.assertRaises(ConfigArgError):
-            TrajectoryGenerator(BenchConfig(mode="sine", pitch_min_deg=-35.0), 0.0, 0.0)
+            TrajectoryGenerator(BenchConfig(mode="sine", pitch_min_deg=-40.0), 0.0, 0.0)
 
-        # 低头初角 +12° 做 ±6° Pitch 正弦越过 +15° 限位 -> SafetyPrecheckError
+        # 低头初角 +22° 做 ±6° Pitch 正弦越过 +25° 限位 -> SafetyPrecheckError
         with self.assertRaises(SafetyPrecheckError):
             TrajectoryGenerator(
                 BenchConfig(mode="sine", axis="pitch", amp_deg=6.0, freq_hz=0.5),
                 fb_yaw0=0.0,
-                fb_pitch0=math.radians(12.0),
+                fb_pitch0=math.radians(22.0),
             )
 
         with self.assertRaises(ConfigArgError):
@@ -153,10 +153,10 @@ class TestBenchTrajectories(unittest.TestCase):
         gen = TrajectoryGenerator(
             BenchConfig(mode="step", axis="pitch", amp_deg=6.0, hold_sec=2.0, duration_s=8.0),
             fb_yaw0=0.0,
-            fb_pitch0=math.radians(-20.0),
+            fb_pitch0=math.radians(-25.0),
         )
-        self.assertAlmostEqual(math.degrees(gen.sample(0.5).pitch), -20.0, places=3)
-        self.assertAlmostEqual(math.degrees(gen.sample(1.5).pitch), -14.0, places=3)
+        self.assertAlmostEqual(math.degrees(gen.sample(0.5).pitch), -25.0, places=3)
+        self.assertAlmostEqual(math.degrees(gen.sample(1.5).pitch), -19.0, places=3)
         self.assertEqual(gen.sample(1.5).pitch_vel, 0.0)
 
     def test_peak_velocity_safety_guard(self):
@@ -326,12 +326,12 @@ class TestBenchTrajectories(unittest.TestCase):
             self.assertEqual(pt.yaw_vel, 0.0)
             self.assertEqual(pt.pitch_vel, 0.0)
 
-        # Pitch 靠近 +15° 软限位做 ±2.0° 微阶跃应被安全预检拦截
+        # Pitch 靠近 +25° 软限位做 ±2.0° 微阶跃应被安全预检拦截
         with self.assertRaises(SafetyPrecheckError):
             TrajectoryGenerator(
                 BenchConfig(mode="micro_step", axis="pitch", duration_s=15.0),
                 0.0,
-                math.radians(14.0),
+                math.radians(24.0),
             )
 
     def test_cross_mode_disallowed_args_rejected_rc2(self):

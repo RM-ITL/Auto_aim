@@ -6,7 +6,7 @@
 1. 纯函数采样：`TrajectoryGenerator.sample(t)` 不读写任何随调用顺序变化的实例状态，
    乱序采样与顺序采样逐位一致；`spin` 原地解析计算、`move_spin` 预建只读换板时刻表。
 2. 硬件符号约定（对齐 SERIAL_PROTOCOL_V4.md）：Pitch 抬头为负、低头为正，
-   绝对硬红线 [-28°, +20°]，默认软限位 [-22°, +15°]。
+   绝对硬红线 [-35°, +30°]，默认软限位 [-28°, +25°]。
 3. 严格异常分层：
    - `ConfigArgError(ValueError)`：静态 CLI / 参数白名单错误（CLI 退出码 2，套包中止）；
    - `SafetyPrecheckError(ValueError)`：运行期依赖当前锚点的物理安全预检失败（CLI 退出码 10，套包跳过继续）。
@@ -24,10 +24,10 @@ from typing import Any, Optional, Sequence
 import numpy as np
 
 # 硬件安全常量（单位：deg / rad/s / s）
-HARD_PITCH_MIN_DEG = -28.0       # 抬头（负）绝对红线
-HARD_PITCH_MAX_DEG = 20.0        # 低头（正）绝对红线
-DEFAULT_PITCH_MIN_DEG = -22.0    # 默认抬头软限位
-DEFAULT_PITCH_MAX_DEG = 15.0     # 默认低头软限位
+HARD_PITCH_MIN_DEG = -35.0       # 抬头（负）绝对红线
+HARD_PITCH_MAX_DEG = 30.0        # 低头（正）绝对红线
+DEFAULT_PITCH_MIN_DEG = -28.0    # 默认抬头软限位
+DEFAULT_PITCH_MAX_DEG = 25.0     # 默认低头软限位
 HARD_MAX_YAW_VEL = 8.0           # rad/s
 DEFAULT_MAX_YAW_VEL = 6.0        # rad/s（哨兵契约 §4.1 建议）
 HARD_MAX_PITCH_VEL = 5.0         # rad/s
