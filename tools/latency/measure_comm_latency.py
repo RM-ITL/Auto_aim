@@ -76,8 +76,23 @@ STATIC_OMEGA_RAD_S = 0.5  # 静止段最大 |omega| (rad/s), 剔除自转目标
 
 
 def _wrap(x):
-    """把角度差包裹到 [-pi, pi], 避免 ±pi 处跳变污染 RMS。"""
-    return (np.asarray(x, dtype=float) + np.pi) % (2 * np.pi) - np.pi
+    """把角度差包裹到 [-pi, pi], 避免 ±pi 处跳变污染 RMS（NaN 安全，无 RuntimeWarning）。"""
+    if np.isscalar(x):
+        xf = float(x)
+        if not math.isfinite(xf):
+            return np.float64(np.nan)
+        return np.float64((xf + np.pi) % (2.0 * np.pi) - np.pi)
+    arr = np.asarray(x, dtype=float)
+    if arr.ndim == 0:
+        xf = float(arr)
+        if not math.isfinite(xf):
+            return np.float64(np.nan)
+        return np.float64((xf + np.pi) % (2.0 * np.pi) - np.pi)
+    out = np.full(arr.shape, np.nan, dtype=float)
+    mask = np.isfinite(arr)
+    if np.any(mask):
+        out[mask] = (arr[mask] + np.pi) % (2.0 * np.pi) - np.pi
+    return out
 
 
 def _unwrap(x):
@@ -1529,6 +1544,82 @@ def _report(name, r):
     )
 
 
+def compute_metrics(
+    buf: SampleBuffer,
+    decision_speed: float = 7.0,
+    yaw_offset_deg: Optional[float] = None,
+    fly_time_ms: Optional[float] = None,
+    distance_m: Optional[float] = None,
+) -> dict:
+    """只读计算全套通信延迟、净滞后与健康诊断指标（供 analyze() 与 analyze_sentry_bag.py 复用）。"""
+    buf.sort_by_time()
+    n = len(buf.t)
+    if n < 50:
+        return {
+            "ok": False,
+            "reason": f"样本太少 ({n} 条), 无法估计。请延长采集时间。",
+            "n_samples": n,
+            "duration_s": 0.0,
+            "dt_s": 0.0,
+            "yaw_lag": None,
+            "pitch_lag": None,
+            "offset_res": None,
+            "offset_low": None,
+            "offset_high": None,
+            "ballistic_net_lag": None,
+            "health": {},
+        }
+    t = np.asarray(buf.t, dtype=float)
+    dts = np.diff(t)
+    pos_dts = dts[dts > 0]
+    if len(pos_dts) == 0:
+        return {
+            "ok": False,
+            "reason": "时间戳无递增样本，无法估计。",
+            "n_samples": n,
+            "duration_s": 0.0,
+            "dt_s": 0.0,
+            "yaw_lag": None,
+            "pitch_lag": None,
+            "offset_res": None,
+            "offset_low": None,
+            "offset_high": None,
+            "ballistic_net_lag": None,
+            "health": {},
+        }
+    dt = max(float(np.median(pos_dts)), 0.002)
+    health = _health_diagnostics(buf, t, dt)
+    yaw_lag = _best_lag(t, buf.cmd_yaw, buf.fb_yaw, buf.enable_control, dt)
+    pitch_lag = _best_lag(t, buf.cmd_pitch, buf.fb_pitch, buf.enable_control, dt)
+    ballistic = _ballistic_net_lag(
+        buf,
+        dt,
+        yaw_offset_deg=yaw_offset_deg,
+        fly_time_ms=fly_time_ms,
+        distance_m=distance_m,
+    )
+    offset_res = _offset_rms(t, buf.tgt_yaw, buf.fb_yaw, buf.omega, buf.target_valid, dt, decision_speed)
+    return {
+        "ok": True,
+        "reason": None,
+        "n_samples": n,
+        "n_ctrl": int(sum(buf.enable_control)),
+        "n_target_valid": int(sum(buf.target_valid)),
+        "n_raw_valid": int(sum(buf.raw_armor_valid)),
+        "n_target": int(len(buf.target_t)),
+        "duration_s": float(t[-1] - t[0]),
+        "dt_s": float(dt),
+        "fire_rate_pct": float(np.mean(buf.fire) * 100.0) if len(buf.fire) > 0 else 0.0,
+        "yaw_lag": yaw_lag,
+        "pitch_lag": pitch_lag,
+        "offset_res": offset_res,
+        "offset_low": offset_res["low"] if offset_res is not None else None,
+        "offset_high": offset_res["high"] if offset_res is not None else None,
+        "ballistic_net_lag": ballistic,
+        "health": health,
+    }
+
+
 def analyze(
     buf: SampleBuffer,
     decision_speed: float,
@@ -1536,62 +1627,79 @@ def analyze(
     fly_time_ms: Optional[float] = None,
     distance_m: Optional[float] = None,
 ):
-    buf.sort_by_time()
-    n = len(buf.t)
-    if n < 50:
-        print(f"\n样本太少 ({n} 条), 无法估计。请延长采集时间。")
+    m = compute_metrics(
+        buf,
+        decision_speed=decision_speed,
+        yaw_offset_deg=yaw_offset_deg,
+        fly_time_ms=fly_time_ms,
+        distance_m=distance_m,
+    )
+    if not m["ok"]:
+        print(f"\n{m['reason']}")
         return
-    t = np.asarray(buf.t, dtype=float)
-    dts = np.diff(t)
-    pos_dts = dts[dts > 0]
-    if len(pos_dts) == 0:
-        print("\n时间戳无递增样本，无法估计。")
-        return
-    dt = max(float(np.median(pos_dts)), 0.002)
+    n = m["n_samples"]
+    dt = m["dt_s"]
     sep = "=" * 92
     sub_sep = "-" * 92
     print(f"\n{sep}")
-    print("  ITL_AutoAim 云台通信延迟、净滞后与电控健康综合体检报告")
+    print("  ITL_AutoAim 视觉闭环延迟与健康诊断")
     print(sep)
     print("【1. 数据概览】")
     print(
-        f"  总样本 {n} 条 | 使能 ctrl={sum(buf.enable_control)} | 有效 target={sum(buf.target_valid)} | "
-        f"原始检测 raw={sum(buf.raw_armor_valid)} | /target={len(buf.target_t)}"
+        f"  样本 {n} 条 (ctrl={m['n_ctrl']}, valid={m['n_target_valid']}, raw={m['n_raw_valid']}, /target={m['n_target']}) "
+        f"| 时长 {m['duration_s']:.1f} s | /debug ≈ {1.0 / dt:.0f} Hz (dt={dt * 1e3:.1f} ms)"
     )
-    print(f"  录包时长 {t[-1] - t[0]:.1f} s | /debug 发布率 ≈ {1.0 / dt:.0f} Hz (中位步长 dt ≈ {dt * 1e3:.1f} ms)")
     print(sub_sep)
-    _report_health(_health_diagnostics(buf, t, dt))
+    _report_health(m["health"])
     print(sub_sep)
-    print("【3. 伺服通信与执行延迟 [COMM_LATENCY]】（指令 -> 云台实际响应滞后）")
-    _report("YAW  ", _best_lag(t, buf.cmd_yaw, buf.fb_yaw, buf.enable_control, dt))
-    _report("PITCH", _best_lag(t, buf.cmd_pitch, buf.fb_pitch, buf.enable_control, dt))
+    print("【3. 伺服通信与执行延迟 [COMM_LATENCY]】")
+    _report("YAW  ", m["yaw_lag"])
+    _report("PITCH", m["pitch_lag"])
     print(sub_sep)
-    _report_ballistic(
-        _ballistic_net_lag(
-            buf,
-            dt,
-            yaw_offset_deg=yaw_offset_deg,
-            fly_time_ms=fly_time_ms,
-            distance_m=distance_m,
-        )
-    )
+    _report_ballistic(m["ballistic_net_lag"])
     print(sub_sep)
     _report_offset(
-        _offset_rms(t, buf.tgt_yaw, buf.fb_yaw, buf.omega, buf.target_valid, dt, decision_speed),
+        m["offset_res"],
         decision_speed,
-        float(np.mean(buf.fire) * 100.0),
+        m["fire_rate_pct"],
     )
     print(sub_sep)
-    print("【附：核心指标速查与现场调参顺序】")
-    print("  1) 排障优先级  : 先确保【2. HEALTH】零告警（Yaw 锁死/超调、Pitch 掉驱/震荡/静差必须由电控先修），")
-    print("                   否则后续调 delay_time 或 yaw_offset 都会被下位机异常掩盖。")
-    print("  2) 初设延迟    : Planner.{low,high}_speed_delay_time 初值 ≈ [YAW] comm_latency + 2 ms（串口发送开销）；")
-    print("                   健康无前馈云台通常 35~65 ms，接入速度前馈后常降至 10~25 ms。")
-    print("  3) 精调净滞后  : 看【4. NET_LAG】STEADY 行的「净余量」与「vel比 (cmd_vel/v_raw)」：")
-    print("                   · vel比 >= 0.85 时才可信（需 >=0.8 s 单向匀速横移或匀速小陀螺）；")
-    print("                   · 净余量在 ±8 ms 内为精准；< 0 表示枪口落后（调大 delay_time），> 0 表示过超前（调小）。")
-    print("  4) 延迟贡献占比: > 50% 说明误差主要由时间滞后主导；< 35% 且对齐后 RMS 仍大，说明存在欠阻尼/过冲/卡顿。")
-    print("  5) τ_vis 视觉延迟: 正常 8~20 ms；若 > 30 ms 检查曝光时间、推理帧率与相机取流队列。")
+    print("【6. 参数参考】")
+    h = m["health"]
+    yl = m["yaw_lag"]
+    bl = m["ballistic_net_lag"]
+    has_hw_warn = bool(
+        (h.get("vel_dup_ratio") is not None and h["vel_dup_ratio"] >= 0.95)
+        or h.get("pitch_runaway")
+        or h.get("pitch_dead")
+        or h.get("pitch_drive_loss")
+        or h.get("pitch_osc")
+        or (h.get("pitch_static_err_deg") is not None and abs(h["pitch_static_err_deg"]) > 0.8)
+        or (h.get("yaw_step") and h["yaw_step"].get("n_over", 0) > 0)
+        or h.get("yaw_wrong_way")
+    )
+    if has_hw_warn:
+        print("  [前置] 检测到电控/硬件异常（见【2】），以下数值仅供基线参考，整改后再写回 YAML。")
+    if yl is not None:
+        init_dt = (yl["lag_ms"] + 2.0) * 1e-3
+        dt_note = f"comm_latency {yl['lag_ms']:.1f} ms + 2 ms"
+        st = (bl or {}).get("steady") if bl else None
+        if st and "net_lead_ms" in st:
+            vr = st.get("vel_ratio")
+            net_ms = st["net_lead_ms"]
+            if vr is not None and np.isfinite(vr) and vr >= 0.85:
+                act = "已精准" if abs(net_ms) < 8.0 else ("调大" if net_ms < 0 else "调小")
+                dt_note += f"; STEADY 净余量 {net_ms:+.1f} ms (vel比 {vr:.2f}, 建议{act})"
+            elif vr is not None and np.isfinite(vr):
+                dt_note += f"; STEADY vel比 {vr:.2f}<0.85 (勿按净余量微调)"
+        print(f"  Planner.{{low,high}}_speed_delay_time : ≈ {init_dt:.3f} s  （{dt_note}）")
+    if h.get("fb_yaw_acc_p95") is not None:
+        rec_acc = max(10, int(round(float(h["fb_yaw_acc_p95"]) * 1.15)))
+        print(f"  Planner.max_yaw_acc               : <= {rec_acc} rad/s²  （实测 |a_yaw| P95 = {h['fb_yaw_acc_p95']:.1f} rad/s²）")
+    if h.get("tau_vis_ms") is not None:
+        tv = float(h["tau_vis_ms"])
+        tv_st = "正常" if tv <= 20.0 else ("偏高" if tv <= 30.0 else "超标，查曝光与推理帧率")
+        print(f"  视觉延迟 τ_vis                    : {tv:.1f} ms  （{tv_st}，目标 8~20 ms）")
     print(sep)
 
 

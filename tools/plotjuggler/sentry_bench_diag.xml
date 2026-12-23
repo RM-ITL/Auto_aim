@@ -1,0 +1,160 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<root>
+ <tabbed_widget parent="main_window" name="Main Window">
+  <Tab containers="1" tab_name="1-Yaw 250Hz 响应与双峰排查">
+   <Container>
+    <DockSplitter count="4" orientation="-" sizes="0.26;0.26;0.22;0.26">
+     <DockArea name="Yaw 角度跟踪 (rad): /gimbal/cmd/yaw vs /gimbal/state/yaw">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-1.5" top="1.5" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/gimbal/cmd/yaw"/>
+       <curve color="#d62728" name="/gimbal/state/yaw"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw 250Hz 角速度 (rad/s): /gimbal/cmd/yaw_vel vs /gimbal/state/yaw_vel">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-5.0" top="5.0" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/gimbal/cmd/yaw_vel"/>
+       <curve color="#d62728" name="/gimbal/state/yaw_vel"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw 实时跟踪误差 (rad): /debug/yaw_offest (独立小量纲)">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-0.05" top="0.05" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#ff7f0e" name="/debug/yaw_offest"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Yaw 250Hz 真实角加速度 (rad/s²): yaw_acc_250hz (独立大尺度)">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-300.0" top="300.0" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#9467bd" name="yaw_acc_250hz"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab containers="1" tab_name="2-Pitch 250Hz 滞后静差与耦合">
+   <Container>
+    <DockSplitter count="3" orientation="-" sizes="0.38;0.31;0.31">
+     <DockArea name="Pitch 角度跟踪 (rad): /gimbal/cmd/pitch vs /gimbal/state/pitch">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-0.4" top="0.4" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/gimbal/cmd/pitch"/>
+       <curve color="#d62728" name="/gimbal/state/pitch"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch 250Hz 角速度 (rad/s): /gimbal/cmd/pitch_vel vs /gimbal/state/pitch_vel">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-2.0" top="2.0" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/gimbal/cmd/pitch_vel"/>
+       <curve color="#d62728" name="/gimbal/state/pitch_vel"/>
+      </plot>
+     </DockArea>
+     <DockArea name="Pitch 实时跟踪误差 (rad): /debug/pitch_offset">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-0.08" top="0.08" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#ff7f0e" name="/debug/pitch_offset"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <Tab containers="1" tab_name="3-链路健康与四元数观测">
+   <Container>
+    <DockSplitter count="3" orientation="-" sizes="0.28;0.34;0.38">
+     <DockArea name="串口桥接状态: /sentry_bridge/status/{online, degraded, mode}">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-0.2" top="2.5" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#2ca02c" name="/sentry_bridge/status/online"/>
+       <curve color="#d62728" name="/sentry_bridge/status/degraded"/>
+       <curve color="#1f77b4" name="/sentry_bridge/status/mode"/>
+      </plot>
+     </DockArea>
+     <DockArea name="四元数 ZYX 分解虚假 Roll (deg): quat_zyx_roll_deg (独立度数轴，一眼识别 Ry·Rz 反序)">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-15.0" top="15.0" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#e377c2" name="quat_zyx_roll_deg"/>
+      </plot>
+     </DockArea>
+     <DockArea name="四元数分量与标量姿态 (rad/无量纲): orientation.{w,x,y,z} / yaw / pitch">
+      <plot style="Lines" flip_x="false" flip_y="false" mode="TimeSeries">
+       <range bottom="-2.0" top="2.0" left="0.0" right="15.0"/>
+       <limitY/>
+       <curve color="#1f77b4" name="/gimbal/state/orientation/w"/>
+       <curve color="#ff7f0e" name="/gimbal/state/orientation/x"/>
+       <curve color="#2ca02c" name="/gimbal/state/orientation/y"/>
+       <curve color="#d62728" name="/gimbal/state/orientation/z"/>
+       <curve color="#9467bd" name="/gimbal/state/yaw"/>
+       <curve color="#8c564b" name="/gimbal/state/pitch"/>
+      </plot>
+     </DockArea>
+    </DockSplitter>
+   </Container>
+  </Tab>
+  <currentTabIndex index="0"/>
+ </tabbed_widget>
+ <use_relative_time_offset enabled="1"/>
+ <Plugins>
+  <plugin ID="DataLoad ROS2 bags">
+   <use_header_stamp value="false"/>
+   <discard_large_arrays value="true"/>
+   <max_array_size value="100"/>
+   <boolean_strings_to_number value="true"/>
+   <remove_suffix_from_strings value="true"/>
+   <selected_topics value="/gimbal/cmd;/gimbal/state;/sentry_bridge/status;/debug;/target"/>
+  </plugin>
+ </Plugins>
+ <previouslyLoaded_Datafiles/>
+ <customMathEquations>
+  <snippet name="yaw_acc_250hz">
+   <global>prev_t = nil
+prev_v = nil</global>
+   <function>if prev_t == nil then
+  prev_t = time
+  prev_v = value
+  return 0.0
+end
+local dt = time - prev_t
+local acc = 0.0
+if dt &gt; 0.001 and dt &lt; 0.05 then
+  acc = (value - prev_v) / dt
+end
+prev_t = time
+prev_v = value
+return acc</function>
+   <linked_source>/gimbal/state/yaw_vel</linked_source>
+  </snippet>
+  <snippet name="quat_zyx_roll_deg">
+   <global></global>
+   <function>local w = value
+local x = v1
+local y = v2
+local z = v3
+local n = math.sqrt(w*w + x*x + y*y + z*z)
+if n &lt; 0.5 then
+  return 0.0
+end
+w, x, y, z = w/n, x/n, y/n, z/n
+local r21 = 2.0 * (y*z + x*w)
+local r22 = 1.0 - 2.0 * (x*x + y*y)
+local atan2 = math.atan2 or math.atan
+return atan2(r21, r22) * 180.0 / math.pi</function>
+   <linked_source>/gimbal/state/orientation/w</linked_source>
+   <additional_sources>
+    <v1>/gimbal/state/orientation/x</v1>
+    <v2>/gimbal/state/orientation/y</v2>
+    <v3>/gimbal/state/orientation/z</v3>
+   </additional_sources>
+  </snippet>
+ </customMathEquations>
+ <snippets/>
+</root>
