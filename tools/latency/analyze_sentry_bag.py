@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """哨兵五阶段台架与真视觉闭环统一离线红绿灯分锅诊断工具。
 
-统一入口（兼容单包 / 单工况目录 / 整批套包目录 / latest）：
-  python3 -s tools/latency/analyze_sentry_bag.py [target] [--check-5pose] [--report <path>] [--decision-speed 7.0] [--no-color]
+统一入口（兼容单包 / 单工况目录 / 整批套包目录 / latest / 跨版本 diff）：
+  python3 -s tools/latency/analyze_sentry_bag.py [target] [--check-5pose] [--brief] [--report <path>] [--decision-speed 7.0] [--no-color]
+  python3 -s tools/latency/analyze_sentry_bag.py diff <base_path> [curr_path|latest] [--report <path>] [--no-color]
 
 核心分层诊断卡片（按包内实际话题自动路由）
 -------------------------------------------
-  [LINK]    : 250 Hz 实际频率、断流、BridgeStatus 错包/丢包/降级、运动轴速度符号、静止速度零偏
-  [IMU-Q]   : 严格双轴门禁 (sep>=5° & |yaw|>=25° & |pitch|>=7°, n>=20) 检验 0xB1 ZYX vs Ry·Rz 反序与静态底座倾角
-  [PITCH]   : 分连续恒定段最坏静差、阶跃 t90/起动死区/超调/黏滑卡停、多谐波正弦滞后/增益/THD、Yaw→Pitch 耦合与底座倾角分离
-  [YAW]     : 250 Hz 方向投影中途反刹 M 形双峰、匀速突冲、稳态滞回半宽/二次外推/固定边界回踢、跨 ±π 最短弧
-  [FF-AB]   : 批量目录自动配对 sine_*_ff0/sine_*_ff1（直接用 250 Hz .db3 复用 analyze_sine_ab + 250 Hz THD / 过超前检查）
-  [5-POSE]  : 严格 AND 双轴跨度防作弊门禁 (Yaw>=15° & Pitch>=6°) + 准静止世界系 3D 点云直径 (<5cm PASS / <10cm WARN / >=10cm FAIL)
+  [LINK]    : 250 Hz 频率/断流、BridgeStatus 单调计数器包内增量 vs 瞬时超时位分账与中途重启检测、速度符号/零偏
+  [IMU-Q]   : 严格双轴门禁检验 0xB1 ZYX vs Ry·Rz，失配时输出 2×3 轴耦合斜率表 + 分层 SO(3)/体轴右乘/欧拉乱序/Δψ₀ 数学反演
+  [PITCH]   : 分段最坏静差、阶跃 t90/起动死区/黏滑卡停 + 最差事件明细、微阶跃死区、多谐波正弦、Yaw→Pitch 耦合
+  [YAW]     : 大阶跃一阶控制(t90/限速/单边过冲卡滞)、微阶跃死区、正弦一阶跟踪、高频换板追踪(spin_track)、反刹双峰、匀速滞后/突冲、滞回与跨 ±π
+  [FF-AB]   : 批量目录自动配对 sine_*_ff0/sine_*_ff1（250 Hz .db3 复用 analyze_sine_ab + 250 Hz THD / 过超前检查）
+  [5-POSE]  : 严格 AND 双轴跨度防作弊门禁 + 准静止 3D 点云直径 + 目标视线局部系无量纲角灵敏度归因 (极性/Roll偏角/焦距杆臂/深度PnP)
   [AUTOAIM] : 惰性复用 measure_comm_latency.compute_metrics()（零算法复制），电控 FAIL 时喊停算法调参
 """
 
@@ -398,31 +399,84 @@ def analyze_link(state: dict[str, np.ndarray], bridge: Optional[list[dict[str, A
         statuses.append("WARN")
         details.append(f"存在轻度抖动: max_gap={max_gap_ms:.1f} ms (>20 ms, 次数={n_gap_20})")
 
-    # BridgeStatus 体检
+    # BridgeStatus 体检（严格区分「单调累计计数器增量」与「瞬时状态位」，并识别录包中途重启）
     bridge_metrics: dict[str, Any] = {}
     if bridge:
+        first = bridge[0]
         last = bridge[-1]
+        n_br = len(bridge)
         any_degraded = any(b.get("degraded", False) for b in bridge)
         any_offline = any(not b.get("online", True) for b in bridge)
-        sessions_vals = {b["sessions"] for b in bridge if "sessions" in b}
-        sessions_bad = any(s != 1 for s in sessions_vals)
+        sessions_seq = [b["sessions"] for b in bridge if "sessions" in b]
+        sessions_vals = set(sessions_seq)
+        # 包内发生重连 (sessions 变化) 或未建链 (sessions == 0) 判 FAIL；
+        # 单帧夹具兼容：仅 1 帧时若 sessions != 1 维持原有严格语义；多帧时恒定 sessions>1 视为历史重连仅记 INFO
+        if n_br == 1:
+            sessions_bad = any(s != 1 for s in sessions_vals)
+            sessions_history = False
+        else:
+            sessions_bad = (len(sessions_vals) > 1) or any(s == 0 for s in sessions_vals)
+            sessions_history = (not sessions_bad) and bool(sessions_vals) and any(s > 1 for s in sessions_vals)
+
+        def _counter_stats(key: str) -> tuple[int, int, bool]:
+            """返回 (包内新增量, 起始历史基线, 是否发生包内回零重启)。"""
+            seq = [int(b[key]) for b in bridge if key in b]
+            if not seq:
+                return 0, 0, False
+            if len(seq) == 1:
+                # 单帧包/单测夹具：保留绝对值作为有效计数
+                return seq[0], 0, False
+            delta = 0
+            restarted = False
+            for i in range(1, len(seq)):
+                if seq[i] >= seq[i - 1]:
+                    delta += seq[i] - seq[i - 1]
+                else:
+                    restarted = True
+                    delta += seq[i]
+            return delta, seq[0], restarted
+
         bad_counters: dict[str, int] = {}
-        for key in ("crc_fail", "tx_drop", "tx_stall", "overflow"):
-            mx = max((b.get(key, 0) for b in bridge), default=0)
-            bridge_metrics[key] = mx
-            if mx > 0:
-                bad_counters[key] = mx
         warn_counters: dict[str, int] = {}
-        for key in ("slides", "invalid_payload", "len_mismatch", "peer_lost", "peer_reset", "current_timeout_flags"):
-            mx = max((b.get(key, 0) for b in bridge), default=0)
-            bridge_metrics[key] = mx
-            if mx > 0:
-                warn_counters[key] = mx
+        history_notes: list[str] = []
+        counter_restarted = False
+
+        for key in ("crc_fail", "tx_drop", "tx_stall", "overflow"):
+            delta, base_v, rst = _counter_stats(key)
+            counter_restarted = counter_restarted or rst
+            bridge_metrics[key] = delta
+            bridge_metrics[f"{key}_baseline"] = base_v
+            if delta > 0:
+                bad_counters[key] = delta
+            elif base_v > 0:
+                history_notes.append(f"{key}={base_v}(+0)")
+
+        for key in ("slides", "invalid_payload", "len_mismatch", "peer_lost", "peer_reset"):
+            delta, base_v, rst = _counter_stats(key)
+            counter_restarted = counter_restarted or rst
+            bridge_metrics[key] = delta
+            bridge_metrics[f"{key}_baseline"] = base_v
+            if delta > 0:
+                warn_counters[key] = delta
+            elif base_v > 0:
+                history_notes.append(f"{key}={base_v}(+0)")
+
+        # current_timeout_flags 为瞬时位图，必须全包瞬时判定（不可做 last - first）
+        tf_max = max((int(b.get("current_timeout_flags", 0)) for b in bridge), default=0)
+        bridge_metrics["current_timeout_flags"] = tf_max
+        if tf_max > 0:
+            warn_counters["current_timeout_flags"] = tf_max
+
         bridge_metrics["sessions"] = last.get("sessions")
+        bridge_metrics["sessions_first"] = first.get("sessions")
         bridge_metrics["degraded"] = any_degraded
         bridge_metrics["online"] = not any_offline
+        bridge_metrics["counter_restarted"] = counter_restarted
+        if sessions_history:
+            history_notes.append(f"sessions={last.get('sessions')}(稳定)")
+        bridge_metrics["history_notes"] = history_notes
 
-        if any_degraded or any_offline or sessions_bad or bad_counters:
+        if any_degraded or any_offline or sessions_bad or counter_restarted or bad_counters:
             statuses.append("FAIL")
             reasons = []
             if any_offline:
@@ -431,19 +485,29 @@ def analyze_link(state: dict[str, np.ndarray], bridge: Optional[list[dict[str, A
                 reasons.append("degraded=True")
             if sessions_bad:
                 reasons.append(f"sessions={sorted(sessions_vals)}")
+            if counter_restarted:
+                reasons.append("包内计数回零(bridge中途重启)")
             for k, v in bad_counters.items():
-                reasons.append(f"{k}={v}")
+                reasons.append(f"Δ{k}=+{v}" if n_br > 1 else f"{k}={v}")
             details.append("BridgeStatus 异常: " + ", ".join(reasons))
         else:
             sess_str = str(last.get("sessions", "?"))
+            delta_tag = "包内增量全为0" if n_br > 1 else "crc_fail=0, tx_drop=0, tx_stall=0, overflow=0"
             details.append(
-                f"BridgeStatus (n={len(bridge)}): online=True, degraded=False, sessions={sess_str}, "
-                f"crc_fail=0, tx_drop=0, tx_stall=0, overflow=0"
+                f"BridgeStatus (n={n_br}): online=True, degraded=False, sessions={sess_str}, {delta_tag}"
             )
         if warn_counters:
             statuses.append("WARN")
+            w_parts = []
+            for k, v in warn_counters.items():
+                if k == "current_timeout_flags":
+                    w_parts.append(f"{k}=0x{v:02x}")
+                else:
+                    w_parts.append(f"Δ{k}=+{v}" if n_br > 1 else f"{k}={v}")
+            details.append("BridgeStatus 辅助异常: " + ", ".join(w_parts))
+        if history_notes:
             details.append(
-                "BridgeStatus 辅助计数非零: " + ", ".join(f"{k}={v}" for k, v in warn_counters.items())
+                "[INFO] BridgeStatus 历史累计非零（本包增量=0，不判 FAIL）: " + ", ".join(history_notes)
             )
     else:
         details.append("BridgeStatus: 未录 /sentry_bridge/status（跳过串口计数核验）")
@@ -538,6 +602,183 @@ def _eval_deroll_candidate(R_cand: np.ndarray, ym: np.ndarray, pm: np.ndarray) -
     return float(np.mean(err)), float(np.max(err)), math.degrees(r0_rad)
 
 
+def _axis_rotmat(axis: str, angle: np.ndarray) -> np.ndarray:
+    """绕单轴 x/y/z 旋转矩阵批量构造 (N, 3, 3)。"""
+    a = np.asarray(angle, dtype=float)
+    c, s = np.cos(a), np.sin(a)
+    n = len(a)
+    R = np.zeros((n, 3, 3), dtype=float)
+    if axis == "x":
+        R[:, 0, 0] = 1.0
+        R[:, 1, 1], R[:, 1, 2] = c, -s
+        R[:, 2, 1], R[:, 2, 2] = s, c
+    elif axis == "y":
+        R[:, 1, 1] = 1.0
+        R[:, 0, 0], R[:, 0, 2] = c, s
+        R[:, 2, 0], R[:, 2, 2] = -s, c
+    elif axis == "z":
+        R[:, 2, 2] = 1.0
+        R[:, 0, 0], R[:, 0, 1] = c, -s
+        R[:, 1, 0], R[:, 1, 1] = s, c
+    else:
+        raise ValueError(f"未知旋转轴: {axis}")
+    return R
+
+
+_SO3_AXIS_PERMS_CACHE: Optional[list[dict[str, Any]]] = None
+
+
+def _describe_so3_perm(P: np.ndarray) -> tuple[str, int]:
+    """返回 SO(3) 轴置换矩阵的物理旋转描述与简洁度优先级（越小越简洁）。"""
+    if np.array_equal(P, np.eye(3, dtype=float)):
+        return "I", 0
+    tr = int(round(float(np.trace(P))))
+    # 单轴 180° (tr == -1 且对角有一个 +1)
+    if tr == -1:
+        for idx, ax in enumerate(("X", "Y", "Z")):
+            if P[idx, idx] > 0.5 and P[(idx + 1) % 3, (idx + 1) % 3] < -0.5:
+                return f"R{ax.lower()}(180°)", 1
+    # 单轴 ±90° (tr == 1 且对角有一个 +1)
+    if tr == 1:
+        for idx, ax in enumerate(("X", "Y", "Z")):
+            if P[idx, idx] > 0.5:
+                # 右手系 +90°: (j, k) 满足 P[k, j] = +1
+                j = (idx + 1) % 3
+                k = (idx + 2) % 3
+                sgn = "+" if P[k, j] > 0.5 else "-"
+                return f"R{ax.lower()}({sgn}90°)", 1
+    # 其余 90°/120° 复合旋转：按轴映射描述
+    ax_names = ("X", "Y", "Z")
+    mapped = []
+    for r in range(3):
+        c = int(np.argmax(np.abs(P[r])))
+        s = "+" if P[r, c] > 0 else "-"
+        mapped.append(f"{s}{ax_names[c]}")
+    return f"({','.join(mapped)})", 2
+
+
+def _format_quat_perm_expr(P: np.ndarray, *, conjugate: bool = False) -> str:
+    """将 R' = P R P^T（或叠加共轭）转成四元数分量改写表达式 (+w, ...)。"""
+    vec_names = ("x", "y", "z")
+    parts = ["+w"]
+    M = -P if conjugate else P
+    for r in range(3):
+        c = int(np.argmax(np.abs(M[r])))
+        s = "+" if M[r, c] > 0 else "-"
+        parts.append(f"{s}{vec_names[c]}")
+    return f"({', '.join(parts)})"
+
+
+def _get_so3_axis_permutations() -> list[dict[str, Any]]:
+    """生成并缓存全部 24 组右手系正交轴置换矩阵 P ∈ SO(3) (det=+1)。"""
+    global _SO3_AXIS_PERMS_CACHE
+    if _SO3_AXIS_PERMS_CACHE is not None:
+        return _SO3_AXIS_PERMS_CACHE
+    import itertools
+
+    perms: list[dict[str, Any]] = []
+    for cols in itertools.permutations((0, 1, 2)):
+        for signs in itertools.product((-1.0, 1.0), repeat=3):
+            P = np.zeros((3, 3), dtype=float)
+            for r in range(3):
+                P[r, cols[r]] = signs[r]
+            if round(float(np.linalg.det(P))) == 1:
+                label, priority = _describe_so3_perm(P)
+                perms.append({
+                    "P": P,
+                    "label": label,
+                    "priority": priority,
+                    "q_expr": _format_quat_perm_expr(P, conjugate=False),
+                    "q_expr_conj": _format_quat_perm_expr(P, conjugate=True),
+                    "is_identity": np.array_equal(P, np.eye(3, dtype=float)),
+                })
+    _SO3_AXIS_PERMS_CACHE = perms
+    return perms
+
+
+def _compute_quat_axis_coupling(R_meas: np.ndarray, ym: np.ndarray, pm: np.ndarray) -> dict[str, Any]:
+    """计算实测四元数 ZYX 欧拉角 (yaw_q, pitch_q, roll_q) 对标量 (yaw, pitch) 的局部线性斜率。"""
+    yq, pq, rq = rotmat_to_zyx_eulers(R_meas)
+    yq_u = np.unwrap(yq)
+    ym_u = np.unwrap(ym)
+    span_y_deg = float(np.degrees(np.ptp(ym_u)))
+    span_p_deg = float(np.degrees(np.ptp(pm)))
+    Y_mat = np.column_stack([yq_u, pq, rq])
+
+    out: dict[str, Any] = {"span_yaw_deg": span_y_deg, "span_pitch_deg": span_p_deg}
+    has_y = span_y_deg >= 5.0
+    has_p = span_p_deg >= 3.0
+    if has_y and has_p:
+        X = np.column_stack([np.ones_like(ym_u), ym_u - float(np.mean(ym_u)), pm - float(np.mean(pm))])
+        if float(np.linalg.cond(X)) < 1e2:
+            coef, _, _, _ = np.linalg.lstsq(X, Y_mat, rcond=None)
+            out["d_dyaw"] = [float(coef[1, 0]), float(coef[1, 1]), float(coef[1, 2])]
+            out["d_dpitch"] = [float(coef[2, 0]), float(coef[2, 1]), float(coef[2, 2])]
+            return out
+    if has_y:
+        X = np.column_stack([np.ones_like(ym_u), ym_u - float(np.mean(ym_u))])
+        coef, _, _, _ = np.linalg.lstsq(X, Y_mat, rcond=None)
+        out["d_dyaw"] = [float(coef[1, 0]), float(coef[1, 1]), float(coef[1, 2])]
+    if has_p:
+        X = np.column_stack([np.ones_like(pm), pm - float(np.mean(pm))])
+        coef, _, _, _ = np.linalg.lstsq(X, Y_mat, rcond=None)
+        out["d_dpitch"] = [float(coef[1, 0]), float(coef[1, 1]), float(coef[1, 2])]
+    return out
+
+
+def _format_axis_coupling(coupling: dict[str, Any]) -> Optional[str]:
+    parts: list[str] = []
+    if "d_dyaw" in coupling:
+        dy = coupling["d_dyaw"]
+        parts.append(f"∂(q_y,q_p,q_r)/∂yaw=({dy[0]:+.2f}, {dy[1]:+.2f}, {dy[2]:+.2f})")
+    if "d_dpitch" in coupling:
+        dp = coupling["d_dpitch"]
+        parts.append(f"∂(q_y,q_p,q_r)/∂pitch=({dp[0]:+.2f}, {dp[1]:+.2f}, {dp[2]:+.2f})")
+    if not parts:
+        return None
+    return "轴耦合斜率(标准应为 y=(+1,0,0), p=(0,+1,0)): " + " | ".join(parts)
+
+
+def _select_unique_equiv_class(
+    scored: list[dict[str, Any]],
+    *,
+    mean_thr: float = 1.5,
+    max_thr: float = 3.5,
+    r0_thr: float = 5.0,
+    equiv_deg: float = 1.0,
+) -> Optional[dict[str, Any]]:
+    """按旋转等价类聚类归并：防平地 roll≈0 时等价变换互相抵消，仅在存在唯一低残差等价类时返回最优解释。"""
+    if not scored:
+        return None
+    scored_sorted = sorted(scored, key=lambda item: (item["mean_deg"], item.get("priority", 5)))
+    best = scored_sorted[0]
+    if not (best["mean_deg"] < mean_thr and best["max_deg"] < max_thr and abs(best["r0_deg"]) <= r0_thr):
+        return None
+
+    R_best = best["R_cmp"]
+    in_class: list[dict[str, Any]] = [best]
+    out_best_mean = float("inf")
+    for cand in scored_sorted[1:]:
+        diff_deg = float(np.mean(rotmat_angle_diff_deg(cand["R_cmp"], R_best)))
+        if diff_deg < equiv_deg:
+            in_class.append(cand)
+        else:
+            if cand["mean_deg"] < out_best_mean:
+                out_best_mean = cand["mean_deg"]
+
+    if out_best_mean <= max(2.0, 2.0 * best["mean_deg"]):
+        return None
+
+    # 等价类内优先选择物理上最简洁的合法旋转解释（priority 最小，其次 mean_deg 最小）
+    chosen = min(in_class, key=lambda item: (item.get("priority", 5), item["mean_deg"]))
+    if len(in_class) > 1:
+        alt_notes = [c["alt_label"] for c in in_class if c is not chosen and c.get("alt_label")]
+        if alt_notes:
+            chosen = dict(chosen)
+            chosen["equiv_notes"] = alt_notes[:3]
+    return chosen
+
+
 def _diagnose_quat_mismatch(
     ym: np.ndarray,
     pm: np.ndarray,
@@ -547,14 +788,31 @@ def _diagnose_quat_mismatch(
     qzm: np.ndarray,
     R_meas: np.ndarray,
 ) -> Optional[dict[str, Any]]:
-    """当 0xB1 四元数与标量姿态严重失配（且非 Ry·Rz 反序）时，运行物理假设指纹排查。
+    """当 0xB1 四元数与标量姿态严重失配（且非 Ry·Rz 反序）时，分层执行数学反演诊断：
 
-    先检 5 个零自由度结构性假设（xyzw 字段错序 / 共轭 q* / 单轴或双轴反号），
-    再检 2 自由度的固定常值零偏（如标量取编码器、四元数取 IMU）；仅在唯一清晰命中时返回确诊结论。
+    Stage A  : 5 个经典零自由度结构指纹（兼容单测枚举码: xyzw / conjugate / 单双轴反号，并附等效 180° SO(3) 改法）；
+    Stage B1 : 24 组纯 SO(3) 右手系轴置换相似变换 P R P^T（等价类归并，直接给出 SO(3) 四元数改法）；
+    Stage B1b: 24 组原生重力对齐 AHRS 体轴右乘偏置 Rs @ P^T（|r0|<=15° 消绕 X 4 重简并，芯片竖装/倒装）；
+    Stage C  : 48 组广义双轴欧拉顺序/轴向传参错配（等价类归并，抓 Rx/Ry/Rz 乱序，附垫轮 Roll 复核警示）；
+    Stage B2 : 24 组轴置换 + 共轭 P R^T P^T（涵盖真共轭+安装角差及单分量镜像翻转，附垫轮 Roll 复核警示）；
+    Stage D  : 2 自由度常值零点偏移 const_euler_offset（异源未归零）；
+    Stage E  : 24 组右手系轴置换 P ∈ SO(3) × 1 自由度任意上电航向零偏 Δψ₀。
     """
-    # 1) 零自由度结构性假设
-    R_xyzw = quat_to_rotmat(qzm, qwm, qxm, qym)  # 实测 (w,x,y,z) 实为 (x,y,z,w)
-    R_conj = quat_to_rotmat(qwm, -qxm, -qym, -qzm)  # 共轭/逆四元数 q*
+    # 大样本包抽样上限 240 帧加速矩阵群搜索，保留均匀覆盖
+    n_all = len(ym)
+    if n_all > 240:
+        idx_s = np.linspace(0, n_all - 1, 240, dtype=int)
+        ys, ps = ym[idx_s], pm[idx_s]
+        qws, qxs, qys, qzs = qwm[idx_s], qxm[idx_s], qym[idx_s], qzm[idx_s]
+        Rs = R_meas[idx_s]
+    else:
+        ys, ps = ym, pm
+        qws, qxs, qys, qzs = qwm, qxm, qym, qzm
+        Rs = R_meas
+
+    # -------- Stage A: 经典 5 类零自由度结构性假设 --------
+    R_xyzw = quat_to_rotmat(qzs, qws, qxs, qys)  # 实测 (w,x,y,z) 实为 (x,y,z,w)
+    R_conj = quat_to_rotmat(qws, -qxs, -qys, -qzs)  # 共轭/逆四元数 q*
 
     struct_specs: list[tuple[str, str, str, str, np.ndarray, np.ndarray, np.ndarray]] = [
         (
@@ -563,8 +821,8 @@ def _diagnose_quat_mismatch(
             "0xB1.q[4] 字段顺序装错：误将 [x,y,z,w] 当 [w,x,y,z] 发送",
             "按 wire v4 协议严格以 [w, x, y, z] 顺序打包 0xB1.q[4]",
             R_xyzw,
-            ym,
-            pm,
+            ys,
+            ps,
         ),
         (
             "conjugate",
@@ -572,42 +830,42 @@ def _diagnose_quat_mismatch(
             "0xB1.q[4] 为共轭/逆四元数 q*（world↔gimbal 方向写反）",
             "发送前对四元数取共轭 (w, -x, -y, -z)（输出 gimbal_to_world）",
             R_conj,
-            ym,
-            pm,
+            ys,
+            ps,
         ),
         (
             "pitch_sign_flipped",
             "IMU-Pitch反号",
-            "四元数 Pitch 与标量 pitch 正负号相反（抬头正/低头正未统一）",
-            "统一 0xB1 四元数与标量 pitch 符号约定（低头为正）",
-            R_meas,
-            ym,
-            -pm,
+            "四元数 Pitch 与标量 pitch 正负号相反（或 IMU 绕 Z 轴差 Rz(180°)）",
+            "统一 0xB1 四元数与标量 pitch 符号约定（低头为正）；若源于 IMU 绕 Z 轴转 180°，等价 SO(3) 改法为 q_target = (+w, -x, -y, +z)",
+            Rs,
+            ys,
+            -ps,
         ),
         (
             "yaw_sign_flipped",
             "IMU-Yaw反号",
-            "四元数 Yaw 与标量 yaw 正负号相反（左转为正未统一）",
-            "统一 0xB1 四元数与标量 yaw 符号约定（左转为正）",
-            R_meas,
-            -ym,
-            pm,
+            "四元数 Yaw 与标量 yaw 正负号相反（或 IMU 绕 Y 轴差 Ry(180°)）",
+            "统一 0xB1 四元数与标量 yaw 符号约定（左转为正）；若源于 IMU 绕 Y 轴转 180°，等价 SO(3) 改法为 q_target = (+w, -x, +y, -z)",
+            Rs,
+            -ys,
+            ps,
         ),
         (
             "both_axes_sign_flipped",
             "IMU双轴反号",
-            "四元数 Yaw 与 Pitch 均与标量反号（非共轭）",
-            "统一 0xB1 四元数与标量双轴右手系符号（左转 yaw 增、低头 pitch 增）",
-            R_meas,
-            -ym,
-            -pm,
+            "四元数 Yaw 与 Pitch 均与标量反号（或 IMU 绕 X 轴差 Rx(180°)）",
+            "统一 0xB1 四元数与标量双轴右手系符号（左转 yaw 增、低头 pitch 增）；若源于 IMU 倒装 Rx(180°)，等价 SO(3) 改法为 q_target = (+w, +x, -y, -z)",
+            Rs,
+            -ys,
+            -ps,
         ),
     ]
 
-    scored: list[dict[str, Any]] = []
+    scored_a: list[dict[str, Any]] = []
     for code, tag, desc, fix_hint, Rc, yc, pc in struct_specs:
         mean_d, max_d, r0_d = _eval_deroll_candidate(Rc, yc, pc)
-        scored.append({
+        scored_a.append({
             "code": code,
             "tag": tag,
             "desc": desc,
@@ -616,39 +874,189 @@ def _diagnose_quat_mismatch(
             "max_deg": max_d,
             "r0_deg": r0_d,
         })
-    scored.sort(key=lambda item: item["mean_deg"])
-    best = scored[0]
-    second_mean = scored[1]["mean_deg"] if len(scored) > 1 else float("inf")
+    scored_a.sort(key=lambda item: item["mean_deg"])
+    best_a = scored_a[0]
+    second_a = scored_a[1]["mean_deg"] if len(scored_a) > 1 else float("inf")
     if (
-        best["mean_deg"] < 1.5
-        and best["max_deg"] < 3.5
-        and abs(best["r0_deg"]) <= 5.0
-        and second_mean > max(2.0, 2.0 * best["mean_deg"])
+        best_a["mean_deg"] < 1.5
+        and best_a["max_deg"] < 3.5
+        and abs(best_a["r0_deg"]) <= 5.0
+        and second_a > max(2.0, 2.0 * best_a["mean_deg"])
     ):
-        return best
+        return best_a
 
-    # 2) 仅在结构性假设均未命中时，检验 2 自由度固定常值零偏（不同源/零点未对齐）
-    yq, pq, _ = rotmat_to_zyx_eulers(R_meas)
-    dy = ((yq - ym + math.pi) % (2.0 * math.pi)) - math.pi
-    dp = ((pq - pm + math.pi) % (2.0 * math.pi)) - math.pi
+    # -------- Stage B1: 24 组右手系正交轴置换相似变换 P R P^T（纯 SO(3) 物理安装角，不含共轭）--------
+    so3_perms = _get_so3_axis_permutations()
+    scored_b1: list[dict[str, Any]] = []
+    for item in so3_perms:
+        if item["is_identity"]:
+            continue
+        P = item["P"]
+        R_fix = np.einsum("ij,njk,lk->nil", P, Rs, P)
+        mean_d, max_d, r0_d = _eval_deroll_candidate(R_fix, ys, ps)
+        q_expr = item["q_expr"]
+        scored_b1.append({
+            "code": "so3_frame_rotation",
+            "tag": f"IMU轴系{item['label']}",
+            "desc": (
+                f"IMU 坐标系与云台系存在合法 SO(3) 轴系旋转差 {item['label']}，"
+                "相似变换后匹配标准 ZYX"
+            ),
+            "fix_hint": f"按 SO(3) 相似变换 {item['label']} 将 0xB1.q[4] 改写为 q_target = {q_expr}",
+            "mean_deg": mean_d,
+            "max_deg": max_d,
+            "r0_deg": r0_d,
+            "priority": item["priority"],
+            "R_cmp": R_fix,
+            "alt_label": f"{item['label']}->{q_expr}",
+            "q_fix_expr": q_expr,
+        })
+    hit_b1 = _select_unique_equiv_class(scored_b1)
+    if hit_b1 is not None:
+        hit_b1.pop("R_cmp", None)
+        return hit_b1
+
+    # -------- Stage B1b: 原生重力对齐 AHRS 体轴系右乘偏置 Rs @ P^T（芯片竖装/倒装但世界 Z 仍沿重力）--------
+    scored_b1b: list[dict[str, Any]] = []
+    for item in so3_perms:
+        if item["is_identity"]:
+            continue
+        P = item["P"]
+        # R_meas = R_zyx * P => R_fix = R_meas @ P^T
+        R_fix = np.einsum("nij,kj->nik", Rs, P)
+        mean_d, max_d, r0_d = _eval_deroll_candidate(R_fix, ys, ps)
+        # 体轴正交安装偏置已含 90°/180° 绕 X 旋转，要求剥离后残余静倾 |r0| <= 15° 消除绕 X 4 重简并
+        if abs(r0_d) > 15.0:
+            continue
+        scored_b1b.append({
+            "code": "so3_body_right_rotation",
+            "tag": f"IMU体轴右乘{item['label']}",
+            "desc": (
+                f"原生重力对齐 AHRS 存在体轴系右乘刚体偏置 {item['label']}（R_meas ≈ R_zyx·P），"
+                "右乘 P^T 后匹配标准 ZYX"
+            ),
+            "fix_hint": (
+                f"对 0xB1.q[4] 右乘体轴校正四元数 q_target = q_meas ⊗ q({item['label']})^*"
+                "（或在解算前把陀螺/加计三轴旋转至云台前左上 FLU）"
+            ),
+            "mean_deg": mean_d,
+            "max_deg": max_d,
+            "r0_deg": r0_d,
+            "priority": item["priority"],
+            "R_cmp": R_fix,
+            "alt_label": f"right:{item['label']}",
+        })
+    hit_b1b = _select_unique_equiv_class(scored_b1b)
+    if hit_b1b is not None:
+        hit_b1b.pop("R_cmp", None)
+        return hit_b1b
+
+    # -------- Stage C: 48 组广义双轴欧拉顺序/轴向传参错配 R_{a1}(s1*α1)·R_{a2}(s2*α2) --------
+    _roll_polarity_warn = "；警告：切勿仅靠单翻四元数分量凑平地 PASS，修复后须垫轮 5°~10° 复核 Roll 极性"
+    scored_c: list[dict[str, Any]] = []
+    axis_pairs = (("x", "y"), ("x", "z"), ("y", "x"), ("y", "z"), ("z", "x"), ("z", "y"))
+    for a1, a2 in axis_pairs:
+        for arg_order in (("yaw", "pitch"), ("pitch", "yaw")):
+            v1 = ys if arg_order[0] == "yaw" else ps
+            v2 = ys if arg_order[1] == "yaw" else ps
+            for s1 in (1.0, -1.0):
+                for s2 in (1.0, -1.0):
+                    # 跳过标准 ZYX 与已独立判定的反序 Ry·Rz
+                    if (a1, a2, arg_order, s1, s2) in (
+                        ("z", "y", ("yaw", "pitch"), 1.0, 1.0),
+                        ("y", "z", ("pitch", "yaw"), 1.0, 1.0),
+                    ):
+                        continue
+                    R_mod = np.einsum("nij,njk->nik", _axis_rotmat(a1, s1 * v1), _axis_rotmat(a2, s2 * v2))
+                    # 在实测四元数侧剥离静态 roll 后对比模型
+                    M = np.einsum("nji,njk->nik", R_mod, Rs)
+                    r0_rad = float(np.median(np.arctan2(M[:, 2, 1], M[:, 2, 2])))
+                    R_mod_r = np.einsum("nij,njk->nik", R_mod, _axis_rotmat("x", np.full(len(ys), r0_rad)))
+                    err = rotmat_angle_diff_deg(Rs, R_mod_r)
+                    mean_d = float(np.mean(err))
+                    max_d = float(np.max(err))
+                    r0_d = math.degrees(r0_rad)
+                    s1_t = "+" if s1 > 0 else "-"
+                    s2_t = "+" if s2 > 0 else "-"
+                    expr = f"R{a1}({s1_t}{arg_order[0]})·R{a2}({s2_t}{arg_order[1]})"
+                    prio = 1 if (s1 > 0 and s2 > 0) else 2
+                    scored_c.append({
+                        "code": "euler_order_or_axis_mismatch",
+                        "tag": f"IMU欧拉{expr[:12]}",
+                        "desc": f"实测四元数符合 {expr}（欧拉角轴向或传参顺序与标准 Rz(+yaw)·Ry(+pitch) 不一致）",
+                        "fix_hint": (
+                            f"核对电控欧拉转四元数/IMU轴映射：当前实测为 {expr}，"
+                            f"需改为标准 ZYX Rz(+yaw)·Ry(+pitch){_roll_polarity_warn}"
+                        ),
+                        "mean_deg": mean_d,
+                        "max_deg": max_d,
+                        "r0_deg": r0_d,
+                        "priority": prio,
+                        "R_cmp": R_mod_r,
+                        "alt_label": expr,
+                        "matched_model": expr,
+                        "non_so3_warning": True,
+                    })
+    hit_c = _select_unique_equiv_class(scored_c)
+    if hit_c is not None:
+        hit_c.pop("R_cmp", None)
+        return hit_c
+
+    # -------- Stage B2: 24 组右手系轴置换 + 共轭 q*（P R^T P^T，涵盖真共轭+安装角差及单分量镜像翻转）--------
+    scored_b2: list[dict[str, Any]] = []
+    Rs_t = np.swapaxes(Rs, 1, 2)
+    for item in so3_perms:
+        if item["is_identity"]:
+            continue
+        P = item["P"]
+        R_fix = np.einsum("ij,njk,lk->nil", P, Rs_t, P)
+        mean_d, max_d, r0_d = _eval_deroll_candidate(R_fix, ys, ps)
+        q_expr = item["q_expr_conj"]
+        scored_b2.append({
+            "code": "so3_frame_rotation_conj",
+            "tag": f"IMU共轭{item['label']}",
+            "desc": (
+                f"实测四元数与标准 ZYX 差共轭 q* + 轴置换 {item['label']}（含单分量镜像翻转或左手系/方向反转）"
+            ),
+            "fix_hint": (
+                f"核对四元数方向(world←body vs body←world)与底层轴符号（数学等价式 {q_expr}）"
+                f"{_roll_polarity_warn}"
+            ),
+            "mean_deg": mean_d,
+            "max_deg": max_d,
+            "r0_deg": r0_d,
+            "priority": item["priority"] + 2,
+            "R_cmp": R_fix,
+            "alt_label": f"{item['label']}+q*->{q_expr}",
+            "q_fix_expr": q_expr,
+            "non_so3_warning": True,
+        })
+    hit_b2 = _select_unique_equiv_class(scored_b2)
+    if hit_b2 is not None:
+        hit_b2.pop("R_cmp", None)
+        return hit_b2
+
+    # -------- Stage D: 2 自由度固定常值零偏（不同源/零点未对齐）--------
+    yq, pq, _ = rotmat_to_zyx_eulers(Rs)
+    dy = ((yq - ys + math.pi) % (2.0 * math.pi)) - math.pi
+    dp = ((pq - ps + math.pi) % (2.0 * math.pi)) - math.pi
     dy0 = float(np.median(dy))
     dp0 = float(np.median(dp))
     dy0_deg = math.degrees(dy0)
     dp0_deg = math.degrees(dp0)
+    span_y_deg = float(np.degrees(np.ptp(ys)))
+    span_p_deg = float(np.degrees(np.ptp(ps)))
     if abs(dy0_deg) >= 2.0 or abs(dp0_deg) >= 2.0:
-        # 对有足够激励跨度的轴校验正相关，防止把反相/非线性错误强拟合成零偏
-        span_y_deg = float(np.degrees(np.ptp(ym)))
-        span_p_deg = float(np.degrees(np.ptp(pm)))
         corr_ok = True
         if span_y_deg >= 4.0:
-            dy_unw = np.unwrap(yq) - np.unwrap(ym)
+            dy_unw = np.unwrap(yq) - np.unwrap(ys)
             if float(np.std(dy_unw)) > 0.35 * math.radians(span_y_deg):
                 corr_ok = False
         if span_p_deg >= 4.0:
-            if float(np.std(pq - pm)) > 0.35 * math.radians(span_p_deg):
+            if float(np.std(pq - ps)) > 0.35 * math.radians(span_p_deg):
                 corr_ok = False
         if corr_ok:
-            mean_d, max_d, r0_d = _eval_deroll_candidate(R_meas, ym + dy0, pm + dp0)
+            mean_d, max_d, r0_d = _eval_deroll_candidate(Rs, ys + dy0, ps + dp0)
             if mean_d < 1.5 and max_d < 3.5 and abs(r0_d) <= 5.0:
                 return {
                     "code": "const_euler_offset",
@@ -664,6 +1072,53 @@ def _diagnose_quat_mismatch(
                     "dy0_deg": dy0_deg,
                     "dp0_deg": dp0_deg,
                 }
+
+    # -------- Stage E: 24 组右手系轴置换 P ∈ SO(3) × 1 自由度任意上电航向零偏 Δψ₀ --------
+    scored_e: list[dict[str, Any]] = []
+    for item in so3_perms:
+        if item["is_identity"]:
+            continue
+        P = item["P"]
+        R_rot = np.einsum("ij,njk,lk->nil", P, Rs, P)
+        yq_r, pq_r, _ = rotmat_to_zyx_eulers(R_rot)
+        dy_r = ((yq_r - ys + math.pi) % (2.0 * math.pi)) - math.pi
+        dy0_r = float(np.median(dy_r))
+        dy0_r_deg = math.degrees(dy0_r)
+        if abs(dy0_r_deg) < 2.0:
+            continue
+        # 正相关防强拟合护栏
+        if span_y_deg >= 4.0 and float(np.std(np.unwrap(yq_r) - np.unwrap(ys))) > 0.35 * math.radians(span_y_deg):
+            continue
+        if span_p_deg >= 4.0 and float(np.std(pq_r - ps)) > 0.35 * math.radians(span_p_deg):
+            continue
+        mean_d, max_d, r0_d = _eval_deroll_candidate(R_rot, ys + dy0_r, ps)
+        # 归并比较用 R_z(-dy0_r) * R_rot（对齐到同一航向基准）
+        R_aligned = np.einsum("nij,njk->nik", _axis_rotmat("z", np.full(len(ys), -dy0_r)), R_rot)
+        scored_e.append({
+            "code": "so3_rot_plus_yaw_offset",
+            "tag": f"IMU轴系+零偏",
+            "desc": (
+                f"IMU 存在 SO(3) 安装轴系旋转 {item['label']} 且叠加常值航向零偏 Δyaw={dy0_r_deg:+.1f}°"
+                "（常见于异源编码器标量 + 独立上电 AHRS 四元数）"
+            ),
+            "fix_hint": (
+                f"先对 0xB1.q[4] 应用 SO(3) 相似变换 {item['label']} -> {item['q_expr']}，"
+                f"并统一标量 yaw 与四元数的上电航向零点（当前差 {dy0_r_deg:+.1f}°）"
+            ),
+            "mean_deg": mean_d,
+            "max_deg": max_d,
+            "r0_deg": r0_d,
+            "priority": item["priority"],
+            "R_cmp": R_aligned,
+            "alt_label": f"{item['label']}+Δyaw={dy0_r_deg:+.1f}°",
+            "dy0_deg": dy0_r_deg,
+            "q_fix_expr": item["q_expr"],
+        })
+    hit_e = _select_unique_equiv_class(scored_e)
+    if hit_e is not None:
+        hit_e.pop("R_cmp", None)
+        return hit_e
+
     return None
 
 
@@ -806,6 +1261,8 @@ def analyze_imu_quat(state: dict[str, np.ndarray]) -> dict[str, Any]:
     diagnosis = "ok"
     diagnosis_tag = ""
     fix_hint = ""
+    axis_coupling = _compute_quat_axis_coupling(R_meas, ym, pm)
+    coupling_line = _format_axis_coupling(axis_coupling)
     if reversed_order:
         status = "FAIL"
         diagnosis = "reversed_order"
@@ -815,10 +1272,14 @@ def analyze_imu_quat(state: dict[str, np.ndarray]) -> dict[str, Any]:
             f"确认 0xB1 四元数乘法反序 (Ry·Rz): ZYX 均值 {e_zyx_mean:.2f}° (最大 {e_zyx_max:.2f}°) "
             f"vs Ry·Rz 均值 {e_rev_mean:.2f}° (扣静roll {e_rev_deroll_mean:.2f}°)"
         )
+        if coupling_line:
+            details.append(coupling_line)
         details.append("结论: 电控 0xB1.q[4] 四元数乘法顺序反序 (Ry·Rz)，严禁进入手眼标定！")
         details.append(f"改法建议: {fix_hint}")
     elif e_deroll_max >= 3.5 or e_deroll_mean >= 2.0 or abs(r0_deg) > 5.0:
         status = "FAIL"
+        if coupling_line:
+            details.append(coupling_line)
         if abs(r0_deg) > 5.0 and not (e_deroll_max >= 3.5 or e_deroll_mean >= 2.0):
             diagnosis = "large_static_roll"
             diagnosis_tag = f"IMU静倾过大({r0_deg:+.1f}°)"
@@ -834,12 +1295,14 @@ def analyze_imu_quat(state: dict[str, np.ndarray]) -> dict[str, Any]:
                 summary = (
                     f"{fp['desc']}（按该假设还原后均值 {fp['mean_deg']:.2f}°/最大 {fp['max_deg']:.2f}° vs 原始 ZYX {e_zyx_mean:.2f}°）"
                 )
-                details.append(f"自动指纹确诊 [{fp['code']}]: {fp['desc']}")
+                details.append(f"自动数学反演确诊 [{fp['code']}]: {fp['desc']}")
+                if fp.get("equiv_notes"):
+                    details.append(f"平地 roll≈0 同等价类候选: {', '.join(fp['equiv_notes'])}")
                 details.append(f"改法建议: {fix_hint}")
             else:
                 diagnosis = "unknown_mismatch"
                 diagnosis_tag = f"IMU失配(max {e_deroll_max:.1f}°)"
-                fix_hint = "打开 sentry_bench_diag.xml Tab 3 对比 quat_zyx_yaw/pitch 与标量曲线，排查采样不同步或异源打包"
+                fix_hint = "结合上方轴耦合斜率表与 sentry_bench_diag.xml Tab 3 对比 quat_zyx_yaw/pitch 与标量曲线，排查采样不同步或非线性映射"
                 summary = f"四元数与标量姿态严重失配 (扣静 roll {r0_deg:+.2f}° 后 ZYX 均值 {e_deroll_mean:.2f}°, 最大 {e_deroll_max:.2f}°)"
                 details.append(f"排查建议: {fix_hint}")
     elif qnorm_dev > 0.20:
@@ -887,6 +1350,7 @@ def analyze_imu_quat(state: dict[str, np.ndarray]) -> dict[str, Any]:
             "diagnosis": diagnosis,
             "diagnosis_tag": diagnosis_tag,
             "fix_hint": fix_hint,
+            "axis_coupling": axis_coupling,
         },
     }
 
@@ -954,6 +1418,160 @@ def _multi_harmonic_sine_fit(t: np.ndarray, y: np.ndarray, omega: float, n_harm:
         "r2_fund": r2_fund,
         "thd_pct": thd_pct,
         "h3_pct": h3_pct,
+    }
+
+
+def _analyze_micro_steps(
+    st_t: np.ndarray,
+    ct: np.ndarray,
+    c_ctrl: np.ndarray,
+    cmd_ang: np.ndarray,
+    fb_ang: np.ndarray,
+    ctrl_st: np.ndarray,
+    *,
+    wrap: bool = False,
+) -> Optional[dict[str, Any]]:
+    """公共微阶跃响应与死区评估（同时服务 Yaw / Pitch 的 micro_step 工况）。
+
+    识别条件（与大阶跃 step / 换板 spin 严格正交）：
+      - 存在 >= 4 次前后驻留 >= 0.35s（指令波动 <= 0.15°）且跳变 |Δcmd| >= 0.18° 的阶梯事件；
+      - 其中至少 3 次属于小步跳变 (0.18° <= |Δcmd| <= 2.2°)，且最大单次跳变 <= 5.0°、全包指令跨度 <= 6.5°。
+    """
+    if len(st_t) < 40 or len(ct) < 40 or int(np.sum(ctrl_st)) < 40:
+        return None
+    c_ang = np.asarray(cmd_ang, dtype=float)
+    f_ang = np.asarray(fb_ang, dtype=float)
+    fin_c = c_ctrl & np.isfinite(ct) & np.isfinite(c_ang)
+    if int(np.sum(fin_c)) < 30:
+        return None
+    c_unw = np.unwrap(c_ang[fin_c]) if wrap else c_ang[fin_c]
+    total_cmd_span_deg = float(np.degrees(np.ptp(c_unw)))
+    if total_cmd_span_deg < 0.5 or total_cmd_span_deg > 6.5:
+        return None
+
+    # 扫描所有合法平顶阶梯跳变
+    raw_events: list[dict[str, Any]] = []
+    i = 1
+    while i < len(ct):
+        if c_ctrl[i] and c_ctrl[i - 1] and np.isfinite(c_ang[i]) and np.isfinite(c_ang[i - 1]):
+            d_rad = wrap_pi(float(c_ang[i] - c_ang[i - 1])) if wrap else float(c_ang[i] - c_ang[i - 1])
+            d_deg = math.degrees(d_rad)
+            if abs(d_deg) >= 0.18:
+                t_e = float(ct[i])
+                val_pre = float(c_ang[i - 1])
+                val_post = float(c_ang[i])
+                # 校验前驻留 >= 0.35s 稳定
+                pre_m = (ct >= t_e - 0.38) & (ct < t_e) & c_ctrl & np.isfinite(c_ang)
+                if int(np.sum(pre_m)) >= 5:
+                    pre_diff = _wrap_arr(c_ang[pre_m] - val_pre) if wrap else (c_ang[pre_m] - val_pre)
+                    pre_ok = float(np.max(np.abs(np.degrees(pre_diff)))) <= 0.15
+                else:
+                    pre_ok = False
+                # 找到后驻留结束点
+                j = i
+                while j < len(ct) and c_ctrl[j] and np.isfinite(c_ang[j]):
+                    cur_d = wrap_pi(float(c_ang[j] - val_post)) if wrap else float(c_ang[j] - val_post)
+                    if abs(math.degrees(cur_d)) > 0.15:
+                        break
+                    j += 1
+                t_post_end = float(ct[j - 1]) if j > i else t_e
+                if pre_ok and (t_post_end - t_e) >= 0.35:
+                    raw_events.append({
+                        "t_edge": t_e,
+                        "t_pre_start": max(float(ct[0]), t_e - 0.35),
+                        "t_post_end": t_post_end,
+                        "cmd_pre": val_pre,
+                        "cmd_post": val_post,
+                        "cmd_delta_deg": d_deg,
+                    })
+                    i = max(i + 1, j)
+                    continue
+        i += 1
+
+    if len(raw_events) < 4:
+        return None
+    max_step_deg = max(abs(ev["cmd_delta_deg"]) for ev in raw_events)
+    n_small = sum(1 for ev in raw_events if 0.18 <= abs(ev["cmd_delta_deg"]) <= 2.2)
+    if max_step_deg > 5.0 or n_small < 3:
+        return None
+
+    # 逐档计算驻留平台中位响应：仅对有限值子切片 unwrap，防单帧 NaN 经 cumsum 毒化整段或抛 RuntimeWarning
+    def _unwrap_finite(arr: np.ndarray) -> np.ndarray:
+        if not wrap:
+            return arr
+        out = np.full_like(arr, np.nan, dtype=float)
+        fin = np.isfinite(arr)
+        if np.any(fin):
+            out[fin] = np.unwrap(arr[fin])
+        return out
+
+    steps_out: list[dict[str, float]] = []
+    cmd_plateaus: list[float] = []
+    fb_plateaus: list[float] = []
+    c_unw_all = _unwrap_finite(c_ang)
+    f_unw_all = _unwrap_finite(f_ang)
+    t0_st = float(st_t[0])
+
+    for ev in raw_events:
+        t_e = ev["t_edge"]
+        t_pe = ev["t_post_end"]
+        pre_st = (st_t >= t_e - 0.35) & (st_t < t_e - 0.02) & ctrl_st & np.isfinite(f_unw_all)
+        post_start = t_e + min(0.40, 0.45 * (t_pe - t_e))
+        post_st = (st_t >= post_start) & (st_t <= t_pe - 0.02) & ctrl_st & np.isfinite(f_unw_all)
+        pre_cm = (ct >= t_e - 0.35) & (ct < t_e) & c_ctrl & np.isfinite(c_unw_all)
+        post_cm = (ct >= t_e) & (ct <= t_pe) & c_ctrl & np.isfinite(c_unw_all)
+        if int(np.sum(pre_st)) < 8 or int(np.sum(post_st)) < 8 or int(np.sum(pre_cm)) < 2 or int(np.sum(post_cm)) < 2:
+            continue
+        cmd_pre_u = float(np.median(c_unw_all[pre_cm]))
+        cmd_post_u = float(np.median(c_unw_all[post_cm]))
+        fb_pre = float(np.median(f_unw_all[pre_st]))
+        fb_post = float(np.median(f_unw_all[post_st]))
+        fb_delta_deg = math.degrees(fb_post - fb_pre)
+        cmd_delta_deg = math.degrees(cmd_post_u - cmd_pre_u)
+        ratio = fb_delta_deg / cmd_delta_deg if abs(cmd_delta_deg) > 1e-6 else 0.0
+        tail_err_rad = wrap_pi(fb_post - ev["cmd_post"]) if wrap else (fb_post - ev["cmd_post"])
+        steps_out.append({
+            "t_rel": t_e - t0_st,
+            "cmd_delta_deg": cmd_delta_deg,
+            "fb_delta_deg": fb_delta_deg,
+            "ratio": ratio,
+            "tail_err_deg": math.degrees(tail_err_rad),
+        })
+        cmd_plateaus.extend([cmd_pre_u, cmd_post_u])
+        fb_plateaus.extend([fb_pre, fb_post])
+
+    if len(steps_out) < 3:
+        return None
+
+    cmd_span_deg = float(np.degrees(np.ptp(cmd_plateaus)))
+    fb_span_deg = float(np.degrees(np.ptp(fb_plateaus)))
+    span_ratio = fb_span_deg / max(cmd_span_deg, 1e-6)
+    ge05 = [s for s in steps_out if abs(s["cmd_delta_deg"]) >= 0.5]
+    med_ratio = float(np.median([s["ratio"] for s in ge05])) if ge05 else float(np.median([s["ratio"] for s in steps_out]))
+    pass_rate = (
+        sum(1 for s in ge05 if s["ratio"] >= 0.65) / len(ge05)
+        if ge05 else sum(1 for s in steps_out if s["ratio"] >= 0.65) / len(steps_out)
+    )
+    dead_steps = [abs(s["cmd_delta_deg"]) for s in steps_out if s["ratio"] < 0.40]
+    max_dead_step_deg = max(dead_steps) if dead_steps else 0.0
+
+    if span_ratio < 0.60 or med_ratio < 0.55:
+        status = "FAIL"
+    elif span_ratio < 0.80 or med_ratio < 0.75:
+        status = "WARN"
+    else:
+        status = "PASS"
+
+    return {
+        "status": status,
+        "n_steps": len(steps_out),
+        "cmd_span_deg": cmd_span_deg,
+        "fb_span_deg": fb_span_deg,
+        "span_ratio": span_ratio,
+        "med_ratio": med_ratio,
+        "pass_rate": pass_rate,
+        "max_dead_step_deg": max_dead_step_deg,
+        "steps": steps_out,
     }
 
 
@@ -1122,9 +1740,38 @@ def analyze_pitch(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> d
             f"阶跃响应 ({st_step}, n={len(step_events)}): 最差 t90={t90_str}, 起动死区={dead_str}, "
             f"超调={worst_os:.1f}%, 中途最长黏滑卡停={worst_stall:.0f} ms"
         )
+        if st_step in ("FAIL", "WARN"):
+            ev_rows = sorted(
+                step_events,
+                key=lambda e: (999.0 if not math.isfinite(e["t90_s"]) else e["t90_s"]) + e["max_stall_ms"] * 0.01,
+                reverse=True,
+            )[:4]
+            row_parts = []
+            for e in ev_rows:
+                t90_e = "inf" if not math.isfinite(e["t90_s"]) else f"{e['t90_s']:.2f}s"
+                row_parts.append(f"t={e['t_edge']:.1f}s Δ{e['step_deg']:+.1f}°(t90={t90_e},卡停{e['max_stall_ms']:.0f}ms)")
+            details.append("  阶跃明细(最差): " + " ; ".join(row_parts))
         metrics["step_events"] = step_events
         metrics["worst_t90_s"] = worst_t90
         metrics["worst_stall_ms"] = worst_stall
+
+    # ②-b 微阶跃响应与死区评估（与大阶跃正交）
+    p_micro = _analyze_micro_steps(st_t, ct, c_ctrl, np.asarray(cmd["pitch"], dtype=float), fb_p, ctrl, wrap=False)
+    if p_micro is not None:
+        st_pm = p_micro["status"]
+        statuses.append(st_pm)
+        dead_note = f", <= {p_micro['max_dead_step_deg']:.1f}° 档位不响应" if p_micro["max_dead_step_deg"] > 0.0 else ""
+        details.append(
+            f"微阶跃响应 ({st_pm}, n={p_micro['n_steps']}): 总跨度 {p_micro['fb_span_deg']:.2f}°/{p_micro['cmd_span_deg']:.2f}° "
+            f"({p_micro['span_ratio']:.2f}x), 中位档位响应比 {p_micro['med_ratio']:.2f}x, 达标率 {p_micro['pass_rate']*100:.0f}%{dead_note}"
+        )
+        if st_pm in ("FAIL", "WARN"):
+            ev_s = " | ".join(
+                f"Δ{s['cmd_delta_deg']:+.1f}°→{s['fb_delta_deg']:+.2f}°({s['ratio']*100:.0f}%)"
+                for s in p_micro["steps"][:6]
+            )
+            details.append(f"  微阶跃逐档: {ev_s}")
+        metrics["micro_step"] = p_micro
 
     # ③ 正弦质量（连续 control==True 线性插值消 ZOH 偏置 + 多谐波 k=1..5 最小二乘）
     lin = _align_cmd_linear(st_t, cmd)
@@ -1148,8 +1795,8 @@ def analyze_pitch(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> d
                     try:
                         t0 = ts - ts[0]
                         omega = _estimate_cmd_omega(t0, cps)
-                        fit_c = _multi_harmonic_sine_fit(t0, cps, omega, n_harm=1)
-                        if fit_c["r2_fund"] >= 0.990 and math.degrees(fit_c["amp1"]) >= 1.0:
+                        fit_c = _multi_harmonic_sine_fit(t0, cps, omega, n_harm=5)
+                        if fit_c["r2_fund"] >= 0.995 and fit_c["thd_pct"] < 1.5 and math.degrees(fit_c["amp1"]) >= 1.0:
                             fit_f = _multi_harmonic_sine_fit(t0, fps, omega, n_harm=5)
                             phase_lag = wrap_pi(fit_c["phase1"] - fit_f["phase1"])
                             lag_ms = (phase_lag / omega) * 1e3
@@ -1248,6 +1895,9 @@ def analyze_pitch(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> d
     if "worst_t90_s" in metrics:
         t90s = f"{metrics['worst_t90_s']:.2f}s" if math.isfinite(metrics["worst_t90_s"]) else "未达90%"
         summary_parts.append(f"t90={t90s}, 卡停={metrics['worst_stall_ms']:.0f}ms")
+    if "micro_step" in metrics:
+        ms = metrics["micro_step"]
+        summary_parts.append(f"微步 {ms['fb_span_deg']:.2f}°/{ms['cmd_span_deg']:.2f}°({ms['span_ratio']:.2f}x)")
     if "sine" in metrics:
         sn = metrics["sine"]
         summary_parts.append(f"正弦滞后 {sn['lag_ms']:.0f}ms, 增益 {sn['gain']:.2f}x, THD {sn['thd_pct']:.1f}%")
@@ -1469,26 +2119,38 @@ def analyze_yaw(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> dic
                     if prom > 0.15:
                         surges += 1
                         last_surge_t = float(vt[k])
+                # 匀速段等效滞后 (cmd - fb) / v_nom 与跟踪 RMS（用线性插值对齐消 ZOH 偏置）
+                cy_at_vt = np.interp(vt, ct_u, cy_u2)
+                fy_seg_u = np.unwrap(fb_y[sm])
+                fy_seg_u = fy_seg_u - round(float(np.median(fy_seg_u - cy_at_vt)) / (2.0 * math.pi)) * (2.0 * math.pi)
+                err_seg = cy_at_vt - fy_seg_u
+                stroke_lag_ms = float(np.median(err_seg / v_nom) * 1e3) if abs(v_nom) > 1e-3 else 0.0
+                stroke_rms_deg = float(np.sqrt(np.mean(np.degrees(err_seg) ** 2)))
                 cruise_strokes.append({
                     "v_nom_deg_s": math.degrees(v_nom),
                     "dur_s": t_hi - t_lo,
                     "ripple_pct": ripple_pct,
                     "surges": surges,
+                    "lag_ms": stroke_lag_ms,
+                    "rms_err_deg": stroke_rms_deg,
                 })
 
         if cruise_strokes:
             avg_surges = float(np.mean([cs["surges"] for cs in cruise_strokes]))
             max_surges = max(cs["surges"] for cs in cruise_strokes)
             max_ripple = max(cs["ripple_pct"] for cs in cruise_strokes)
-            if max_surges >= 5 or max_ripple >= 25.0:
+            med_lag_ms = float(np.median([cs["lag_ms"] for cs in cruise_strokes]))
+            max_rms_deg = max(cs["rms_err_deg"] for cs in cruise_strokes)
+            if max_surges >= 5 or max_ripple >= 25.0 or abs(med_lag_ms) >= 110.0:
                 st_cr = "FAIL"
-            elif avg_surges < 2.0 and max_ripple < 12.0:
+            elif avg_surges < 2.0 and max_ripple < 12.0 and abs(med_lag_ms) < 80.0:
                 st_cr = "PASS"
             else:
                 st_cr = "WARN"
             statuses.append(st_cr)
             details.append(
-                f"匀速跟踪品质 ({st_cr}, {len(cruise_strokes)} 段): 速度纹波最大 {max_ripple:.1f}%, "
+                f"匀速跟踪品质 ({st_cr}, {len(cruise_strokes)} 段): 等效滞后 {med_lag_ms:+.1f} ms, "
+                f"RMS {max_rms_deg:.2f}°, 速度纹波最大 {max_ripple:.1f}%, "
                 f"突冲均值 {avg_surges:.1f} 次/行程 (最大 {max_surges} 次)"
             )
             metrics["cruise"] = {
@@ -1496,6 +2158,8 @@ def analyze_yaw(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> dic
                 "avg_surges": avg_surges,
                 "max_surges": max_surges,
                 "max_ripple_pct": max_ripple,
+                "lag_ms": med_lag_ms,
+                "rms_err_deg": max_rms_deg,
                 "status": st_cr,
             }
 
@@ -1616,17 +2280,374 @@ def analyze_yaw(state: dict[str, np.ndarray], cmd: dict[str, np.ndarray]) -> dic
             details.append(f"跨 ±π 最短弧验证 ({st_w}): 穿越 {len(cross_idx)} 次, 解包最大偏差 {max_wrap_err:.1f}°")
             metrics["wrap"] = {"crossings": int(len(cross_idx)), "max_err_deg": max_wrap_err, "status": st_w}
 
+    # ⑤ 一阶大阶跃响应（严格前/后平顶隔离 spin，抓低带宽/限速/单边过冲卡滞；放行健康欠阻尼）
+    c_y_arr = np.asarray(cmd["yaw"], dtype=float)
+    y_step_events: list[dict[str, Any]] = []
+    t0_st = float(st_t[0])
+    i_s = 1
+    while i_s < len(ct):
+        if c_ctrl[i_s] and c_ctrl[i_s - 1] and np.isfinite(c_y_arr[i_s]) and np.isfinite(c_y_arr[i_s - 1]):
+            delta_rad = wrap_pi(float(c_y_arr[i_s] - c_y_arr[i_s - 1]))
+            delta_deg = math.degrees(delta_rad)
+            if abs(delta_deg) >= 4.0:
+                t_e = float(ct[i_s])
+                y_pre = float(c_y_arr[i_s - 1])
+                y_post = float(c_y_arr[i_s])
+                # 跳变前 >= 0.35 s 指令平顶（波动 <= 0.35°），彻底隔离 spin 换板斜坡
+                pre_m = (ct >= t_e - 0.38) & (ct < t_e) & c_ctrl & np.isfinite(c_y_arr)
+                pre_ok = (
+                    int(np.sum(pre_m)) >= 5
+                    and float(np.max(np.abs(np.degrees(_wrap_arr(c_y_arr[pre_m] - y_pre))))) <= 0.35
+                )
+                j_s = i_s
+                while j_s < len(ct) and c_ctrl[j_s] and np.isfinite(c_y_arr[j_s]):
+                    if abs(math.degrees(wrap_pi(float(c_y_arr[j_s] - y_post)))) > 0.35:
+                        break
+                    j_s += 1
+                t_post_end = float(ct[j_s - 1]) if j_s > i_s else t_e
+                if pre_ok and (t_post_end - t_e) >= 0.50:
+                    w_m = (st_t >= t_e) & (st_t <= t_post_end) & ctrl & np.isfinite(fb_y)
+                    pre_st = (st_t >= t_e - 0.12) & (st_t < t_e) & ctrl & np.isfinite(fb_y)
+                    if int(np.sum(w_m)) >= 25:
+                        wt = st_t[w_m] - t_e
+                        wy_u = np.unwrap(fb_y[w_m])
+                        wyv = fb_yv[w_m]
+                        if int(np.sum(pre_st)) >= 3:
+                            # 以 y_pre 为圆周参考锚定中位数，防止 ±π 交界处抖动把中位数拉塌到 0 rad
+                            fb0 = wrap_pi(y_pre + float(np.median(_wrap_arr(fb_y[pre_st] - y_pre))))
+                        else:
+                            fb0 = float(wy_u[0])
+                        # 将 wy_u 锚定到 fb0 所在圆周，并算出 y_post 相对 fb0 的最短弧
+                        wy_u = wy_u - round((float(wy_u[0]) - fb0) / (2.0 * math.pi)) * (2.0 * math.pi)
+                        travel_signed_deg = math.degrees(wrap_pi(y_post - fb0))
+                        sgn = 1.0 if delta_deg > 0 else -1.0
+                        actual_travel = sgn * travel_signed_deg
+                        if actual_travel >= 2.0:
+                            disp = sgn * np.degrees(wy_u - fb0)
+                            dead_thr = max(0.20, 0.05 * actual_travel)
+                            idx_st = np.where(disp >= dead_thr)[0]
+                            deadtime_ms = float(wt[idx_st[0]] * 1e3) if len(idx_st) > 0 else math.inf
+                            idx_90 = np.where(disp >= 0.90 * actual_travel)[0]
+                            t90_s = float(wt[idx_90[0]]) if len(idx_90) > 0 else math.inf
+                            peak_vel = float(np.max(np.abs(wyv)))
+                            overshoot_deg = max(0.0, float(np.max(disp)) - actual_travel)
+                            overshoot_pct = overshoot_deg / actual_travel * 100.0
+                            tail_start = max(0.50, 0.45 * (t_post_end - t_e))
+                            tail_m = wt >= tail_start
+                            if int(np.sum(tail_m)) >= 10:
+                                tail_err_deg = float(np.median(np.degrees(_wrap_arr(wy_u[tail_m] - y_post))))
+                            else:
+                                tail_err_deg = float(math.degrees(wrap_pi(float(wy_u[-1]) - y_post)))
+                            # 过冲不回拉卡滞：沿运动方向超过目标 >=0.60° 且尾部稳态仍卡在同侧 >=0.60°
+                            stuck_overshoot = (overshoot_deg >= 0.60) and ((sgn * tail_err_deg) >= 0.60)
+                            y_step_events.append({
+                                "t_edge": t_e - t0_st,
+                                "cmd_pre_deg": math.degrees(y_pre),
+                                "cmd_post_deg": math.degrees(y_post),
+                                "step_deg": delta_deg,
+                                "actual_travel_deg": actual_travel,
+                                "deadtime_ms": deadtime_ms,
+                                "t90_s": t90_s,
+                                "peak_vel_rads": peak_vel,
+                                "overshoot_deg": overshoot_deg,
+                                "overshoot_pct": overshoot_pct,
+                                "tail_err_deg": tail_err_deg,
+                                "stuck_overshoot": stuck_overshoot,
+                            })
+                    i_s = max(i_s + 1, j_s)
+                    continue
+        i_s += 1
+
+    if y_step_events:
+        worst_t90 = max(ev["t90_s"] for ev in y_step_events)
+        min_peak_vel = min(ev["peak_vel_rads"] for ev in y_step_events)
+        max_peak_vel = max(ev["peak_vel_rads"] for ev in y_step_events)
+        worst_tail_ev = max(y_step_events, key=lambda e: abs(e["tail_err_deg"]))
+        worst_tail_abs = abs(worst_tail_ev["tail_err_deg"])
+        worst_os_pct = max(ev["overshoot_pct"] for ev in y_step_events)
+        stuck_hits = sum(1 for ev in y_step_events if ev["stuck_overshoot"])
+        large_steps = [ev for ev in y_step_events if ev["actual_travel_deg"] >= 10.0]
+        large_min_vmax = min((ev["peak_vel_rads"] for ev in large_steps), default=max_peak_vel)
+
+        pos_tails = [ev["tail_err_deg"] for ev in y_step_events if ev["step_deg"] > 0]
+        neg_tails = [ev["tail_err_deg"] for ev in y_step_events if ev["step_deg"] < 0]
+        pos_med_err = float(np.median(pos_tails)) if pos_tails else None
+        neg_med_err = float(np.median(neg_tails)) if neg_tails else None
+
+        st_ystep = "PASS"
+        if (
+            (not math.isfinite(worst_t90))
+            or worst_t90 >= 0.45
+            or worst_tail_abs >= 0.70
+            or stuck_hits > 0
+            or worst_os_pct >= 40.0
+            or (large_steps and large_min_vmax < 2.0)
+        ):
+            st_ystep = "FAIL"
+        elif (
+            worst_t90 >= 0.25
+            or worst_tail_abs >= 0.35
+            or worst_os_pct >= 25.0
+            or (large_steps and large_min_vmax < 3.0)
+        ):
+            st_ystep = "WARN"
+        statuses.append(st_ystep)
+        t90_txt = f"{worst_t90:.2f}s" if math.isfinite(worst_t90) else "未达90%(inf)"
+        stuck_txt = f", 过冲卡滞 {stuck_hits}/{len(y_step_events)} 次" if stuck_hits > 0 else ""
+        dir_txt = ""
+        if pos_med_err is not None and neg_med_err is not None:
+            dir_txt = f" (正跳残差 {pos_med_err:+.2f}° / 负跳 {neg_med_err:+.2f}°)"
+        details.append(
+            f"一阶阶跃响应 ({st_ystep}, n={len(y_step_events)}): 最差 t90={t90_txt}, "
+            f"峰值速度 {min_peak_vel:.2f}~{max_peak_vel:.2f} rad/s, 最大超调 {worst_os_pct:.1f}%, "
+            f"最坏稳态残差 {worst_tail_ev['tail_err_deg']:+.2f}°{dir_txt}{stuck_txt}"
+        )
+        if st_ystep in ("FAIL", "WARN"):
+            bad_rows = sorted(
+                y_step_events,
+                key=lambda e: (1 if e["stuck_overshoot"] else 0, abs(e["tail_err_deg"]), 99.0 if not math.isfinite(e["t90_s"]) else e["t90_s"]),
+                reverse=True,
+            )[:5]
+            for ev in bad_rows:
+                t90_e = "inf" if not math.isfinite(ev["t90_s"]) else f"{ev['t90_s']:.2f}s"
+                tag_s = " [过冲不回拉]" if ev["stuck_overshoot"] else ""
+                details.append(
+                    f"  事件 t={ev['t_edge']:5.1f}s: cmd {ev['cmd_pre_deg']:+6.1f}°→{ev['cmd_post_deg']:+6.1f}° "
+                    f"(Δ{ev['step_deg']:+5.1f}°) | 终位残差 {ev['tail_err_deg']:+5.2f}° | t90={t90_e} | vmax={ev['peak_vel_rads']:.2f} rad/s{tag_s}"
+                )
+        metrics["step"] = {
+            "n_events": len(y_step_events),
+            "worst_t90_s": worst_t90,
+            "min_peak_vel_rads": min_peak_vel,
+            "max_peak_vel_rads": max_peak_vel,
+            "worst_tail_err_deg": worst_tail_ev["tail_err_deg"],
+            "worst_tail_err_abs_deg": worst_tail_abs,
+            "worst_overshoot_pct": worst_os_pct,
+            "stuck_overshoot_hits": stuck_hits,
+            "pos_med_err_deg": pos_med_err,
+            "neg_med_err_deg": neg_med_err,
+            "events": y_step_events,
+            "status": st_ystep,
+        }
+
+    # ⑥ 微阶跃响应与死区评估（抓 4.0° 指令仅动 0.67° 等大死区问题）
+    y_micro = _analyze_micro_steps(st_t, ct, c_ctrl, c_y_arr, fb_y, ctrl, wrap=True)
+    if y_micro is not None:
+        st_ym = y_micro["status"]
+        statuses.append(st_ym)
+        dead_note = f", <= {y_micro['max_dead_step_deg']:.1f}° 档位不响应" if y_micro["max_dead_step_deg"] > 0.0 else ""
+        details.append(
+            f"微阶跃死区 ({st_ym}, n={y_micro['n_steps']}): 总跨度 {y_micro['fb_span_deg']:.2f}°/{y_micro['cmd_span_deg']:.2f}° "
+            f"({y_micro['span_ratio']:.2f}x), 中位档位响应比 {y_micro['med_ratio']:.2f}x, 达标率 {y_micro['pass_rate']*100:.0f}%{dead_note}"
+        )
+        if st_ym in ("FAIL", "WARN"):
+            ev_s = " | ".join(
+                f"Δ{s['cmd_delta_deg']:+.1f}°→{s['fb_delta_deg']:+.2f}°({s['ratio']*100:.0f}%)"
+                for s in y_micro["steps"][:8]
+            )
+            details.append(f"  微阶跃逐档: {ev_s}")
+        metrics["micro_step"] = y_micro
+
+    # ⑦ 正弦一阶跟踪（解包裹 + 对齐圈数 + 多谐波拟合，抓 sine_yaw 滞后暴涨/幅值塌缩/失真）
+    lin_y = _align_cmd_linear(st_t, cmd)
+    lin_ctrl_y = lin_y["control"] & np.isfinite(lin_y["yaw"]) & np.isfinite(fb_y) & np.isfinite(fb_yv)
+    y_runs = _contiguous_runs(lin_ctrl_y)
+    if y_runs:
+        rs_y, re_y = max(y_runs, key=lambda pair: st_t[pair[1] - 1] - st_t[pair[0]])
+        t_sy0 = float(st_t[rs_y]) + 1.5
+        t_sy1 = float(st_t[re_y - 1]) - 0.6
+        if t_sy1 - t_sy0 >= 2.0:
+            sm_y = (st_t >= t_sy0) & (st_t <= t_sy1) & lin_ctrl_y
+            if int(np.sum(sm_y)) >= 100:
+                ts_y = st_t[sm_y]
+                keep_y = np.concatenate([[True], np.diff(ts_y) > 1e-6])
+                ts_y = ts_y[keep_y]
+                # 同步解包裹并消除 2π 整圈差，保证跨 ±π 正弦无跳变
+                cys = np.unwrap(lin_y["yaw"][sm_y][keep_y])
+                fys = np.unwrap(fb_y[sm_y][keep_y])
+                fys = fys - round(float(np.median(fys - cys)) / (2.0 * math.pi)) * (2.0 * math.pi)
+                fyvs = fb_yv[sm_y][keep_y]
+                if len(ts_y) >= 80 and float(np.degrees(np.ptp(cys))) >= 2.0:
+                    try:
+                        t0_y = ts_y - ts_y[0]
+                        omega_y = _estimate_cmd_omega(t0_y, cys)
+                        fit_cy = _multi_harmonic_sine_fit(t0_y, cys, omega_y, n_harm=5)
+                        if fit_cy["r2_fund"] >= 0.995 and fit_cy["thd_pct"] < 1.5 and math.degrees(fit_cy["amp1"]) >= 1.0:
+                            fit_fy = _multi_harmonic_sine_fit(t0_y, fys, omega_y, n_harm=5)
+                            phase_lag_y = wrap_pi(fit_cy["phase1"] - fit_fy["phase1"])
+                            lag_ms_y = (phase_lag_y / omega_y) * 1e3
+                            gain_y = fit_fy["amp1"] / max(fit_cy["amp1"], 1e-9)
+                            rms_err_deg_y = float(np.sqrt(np.mean(np.degrees(fys - cys) ** 2)))
+                            dead_duty_y = float(np.mean(np.abs(fyvs) < 0.03) * 100.0)
+                            s_lag_y = "PASS" if abs(lag_ms_y) < 80.0 else ("WARN" if abs(lag_ms_y) < 110.0 else "FAIL")
+                            if 0.90 <= gain_y <= 1.10:
+                                s_gain_y = "PASS"
+                            elif 0.82 <= gain_y <= 1.18:
+                                s_gain_y = "WARN"
+                            else:
+                                s_gain_y = "FAIL"
+                            s_thd_y = "PASS" if fit_fy["thd_pct"] < 3.0 else ("WARN" if fit_fy["thd_pct"] < 5.0 else "FAIL")
+                            st_ysine = _worst_status([s_lag_y, s_gain_y, s_thd_y])
+                            statuses.append(st_ysine)
+                            details.append(
+                                f"正弦跟踪 ({st_ysine}, f={omega_y/(2*math.pi):.2f} Hz): 滞后={lag_ms_y:+.1f} ms, "
+                                f"增益={gain_y:.3f}x, RMS={rms_err_deg_y:.2f}°, R²(fb)={fit_fy['r2_fund']:.4f}, "
+                                f"THD={fit_fy['thd_pct']:.1f}% (3次谐波 {fit_fy['h3_pct']:.1f}%), 速度死区={dead_duty_y:.1f}%"
+                            )
+                            metrics["sine"] = {
+                                "freq_hz": omega_y / (2.0 * math.pi),
+                                "lag_ms": lag_ms_y,
+                                "gain": gain_y,
+                                "rms_err_deg": rms_err_deg_y,
+                                "r2_fb": fit_fy["r2_fund"],
+                                "thd_pct": fit_fy["thd_pct"],
+                                "h3_pct": fit_fy["h3_pct"],
+                                "dead_duty_pct": dead_duty_y,
+                                "status": st_ysine,
+                            }
+                    except Exception:
+                        pass
+
+    # ⑧ 高频换板/小陀螺追踪品质（抗毛刺 P95-P5 + 逐周期中位幅值比 + 互相关滞后，封死 0.22x 假 PASS）
+    if len(edges) >= 3:
+        edge_ts = np.array([ev["t"] for ev in edges], dtype=float)
+        edge_dts = np.diff(edge_ts)
+        med_edge_dt = float(np.median(edge_dts)) if len(edge_dts) > 0 else 99.0
+        # 换板频率 >= ~1.25 Hz (周期 <= 0.80 s) 精确隔离 spin / move_spin
+        if 0.08 <= med_edge_dt <= 0.80:
+            t_sp0 = float(edge_ts[0])
+            t_sp1 = min(float(st_t[-1]), float(edge_ts[-1]) + min(0.35, med_edge_dt))
+            sp_m = (st_t >= t_sp0) & (st_t <= t_sp1) & ctrl & np.isfinite(cmd_y) & np.isfinite(fb_y)
+            if int(np.sum(sp_m)) >= 60:
+                sp_t = st_t[sp_m]
+                sp_cy = np.unwrap(cmd_y[sp_m])
+                sp_fy = np.unwrap(fb_y[sp_m])
+                sp_fy = sp_fy - round(float(np.median(sp_fy - sp_cy)) / (2.0 * math.pi)) * (2.0 * math.pi)
+                sp_fv = fb_yv[sp_m]
+                # 若存在持续大平移趋势（如 move_spin 单向平移 >15°），各自剥离自身线性趋势以评估高频换板幅值，
+                # 同时把低频平移斜率追踪比 trend_ratio 并入 eff_ratio，避免云台冻结/塌缩时把 -cmd_trend 当成假追踪
+                sp_t0 = sp_t - float(sp_t[0])
+                trend_slope, trend_ic = np.polyfit(sp_t0, sp_cy, 1)
+                trend_span_deg = abs(math.degrees(float(trend_slope) * float(sp_t0[-1])))
+                detrended = trend_span_deg >= 15.0
+                trend_ratio: Optional[float] = None
+                if detrended:
+                    fb_slope, fb_ic = np.polyfit(sp_t0, sp_fy, 1)
+                    sp_cy_eval = sp_cy - (trend_slope * sp_t0 + trend_ic)
+                    sp_fy_eval = sp_fy - (fb_slope * sp_t0 + fb_ic)
+                    trend_ratio = max(0.0, float(fb_slope) / float(trend_slope)) if abs(float(trend_slope)) > 1e-6 else 1.0
+                else:
+                    sp_cy_eval = sp_cy
+                    sp_fy_eval = sp_fy
+
+                # 抗单点毛刺总体幅值比 (P95 - P5)
+                cmd_p95_p5_deg = float(np.degrees(np.percentile(sp_cy_eval, 95) - np.percentile(sp_cy_eval, 5)))
+                fb_p95_p5_deg = float(np.degrees(np.percentile(sp_fy_eval, 95) - np.percentile(sp_fy_eval, 5)))
+                p95_ratio = fb_p95_p5_deg / max(cmd_p95_p5_deg, 1e-6)
+                fb_vmax_p99 = float(np.percentile(np.abs(sp_fv), 99))
+                rms_sp_deg = float(np.sqrt(np.mean(np.degrees(sp_fy - sp_cy) ** 2)))
+
+                # 按重叠切片局部去均值与局部范数归一化计算互相关滞后 ([-50ms, +250ms])
+                t_u = np.arange(float(sp_t[0]), float(sp_t[-1]), 0.004)
+                xcorr_lag_ms = 0.0
+                xcorr_r = 0.0
+                if len(t_u) >= 80:
+                    cu_r = np.interp(t_u, sp_t, sp_cy_eval)
+                    fu_r = np.interp(t_u, sp_t, sp_fy_eval)
+                    best_r = -2.0
+                    best_sh = 0
+                    max_sh = min(62, len(t_u) // 3)
+                    min_sh = -min(12, len(t_u) // 6)
+                    for sh in range(min_sh, max_sh + 1):
+                        if sh > 0:
+                            c_seg, f_seg = cu_r[:-sh], fu_r[sh:]
+                        elif sh < 0:
+                            c_seg, f_seg = cu_r[-sh:], fu_r[:sh]
+                        else:
+                            c_seg, f_seg = cu_r, fu_r
+                        cz = c_seg - float(np.mean(c_seg))
+                        fz = f_seg - float(np.mean(f_seg))
+                        den = math.sqrt(float(np.sum(cz * cz) * np.sum(fz * fz)))
+                        if den <= 1e-12:
+                            continue
+                        r_val = float(np.sum(cz * fz)) / den
+                        if r_val > best_r:
+                            best_r = r_val
+                            best_sh = sh
+                    if best_r > -1.5:
+                        xcorr_r = best_r
+                        xcorr_lag_ms = best_sh * 4.0
+
+                lag_s_align = max(0.0, min(0.18, xcorr_lag_ms * 1e-3))
+                cyc_ratios: list[float] = []
+                for k_e in range(len(edge_ts) - 1):
+                    t_c0, t_c1 = float(edge_ts[k_e]), float(edge_ts[k_e + 1])
+                    # 窗口前扩 30ms 包含换板跳变前锚点，避免漏掉跳变阶跃本身导致分母偏小
+                    t_a0 = max(float(sp_t[0]), t_c0 - 0.03)
+                    cm_k = (sp_t >= t_a0) & (sp_t < t_c1)
+                    fm_k = (sp_t >= t_a0 + lag_s_align) & (sp_t < t_c1 + lag_s_align)
+                    if int(np.sum(cm_k)) >= 10 and int(np.sum(fm_k)) >= 10:
+                        c_ptp = float(np.ptp(sp_cy_eval[cm_k]))
+                        f_ptp = float(np.ptp(sp_fy_eval[fm_k]))
+                        if math.degrees(c_ptp) >= 2.0:
+                            cyc_ratios.append(f_ptp / c_ptp)
+                cyc_ratio_med = float(np.median(cyc_ratios)) if cyc_ratios else p95_ratio
+                eff_ratio = min(p95_ratio, cyc_ratio_med)
+                if trend_ratio is not None:
+                    eff_ratio = min(eff_ratio, trend_ratio)
+
+                switch_hz = 1.0 / med_edge_dt
+                st_sp = "PASS"
+                if eff_ratio < 0.65 or xcorr_r < 0.60 or xcorr_lag_ms > 120.0:
+                    st_sp = "FAIL"
+                elif eff_ratio < 0.80 or eff_ratio > 1.35 or cyc_ratio_med > 1.35 or xcorr_lag_ms > 80.0:
+                    st_sp = "WARN"
+                statuses.append(st_sp)
+                dt_note = f"，去趋势/平移比{trend_ratio:.2f}x" if (detrended and trend_ratio is not None) else ""
+                details.append(
+                    f"高频换板追踪 ({st_sp}, {switch_hz:.2f} Hz, {len(edges)} 次换板{dt_note}): "
+                    f"P95-P5 幅值 {fb_p95_p5_deg:.2f}°/{cmd_p95_p5_deg:.2f}° ({p95_ratio:.2f}x, 逐周期中位 {cyc_ratio_med:.2f}x), "
+                    f"互相关滞后 {xcorr_lag_ms:+.0f} ms (r={xcorr_r:.2f}), RMS={rms_sp_deg:.2f}°, |yv|_P99={fb_vmax_p99:.2f} rad/s"
+                )
+                metrics["spin_track"] = {
+                    "switch_hz": switch_hz,
+                    "n_edges": len(edges),
+                    "cmd_p95_p5_deg": cmd_p95_p5_deg,
+                    "fb_p95_p5_deg": fb_p95_p5_deg,
+                    "p95_ratio": p95_ratio,
+                    "cycle_ratio_med": cyc_ratio_med,
+                    "eff_ratio": eff_ratio,
+                    "xcorr_lag_ms": xcorr_lag_ms,
+                    "xcorr_r": xcorr_r,
+                    "rms_err_deg": rms_sp_deg,
+                    "fb_vmax_p99_rads": fb_vmax_p99,
+                    "status": st_sp,
+                }
+
     if not statuses:
         return {
             "card": "YAW",
             "status": "N/A",
-            "summary": "无 Yaw 阶跃/换板/匀速/跨π 有效激励",
+            "summary": "无 Yaw 阶跃/微步/正弦/换板/匀速/跨π 有效激励",
             "details": details,
             "metrics": metrics,
         }
 
     final_status = _worst_status(statuses)
     parts: list[str] = []
+    if "step" in metrics:
+        st_m = metrics["step"]
+        t90_p = f"{st_m['worst_t90_s']:.2f}s" if math.isfinite(st_m["worst_t90_s"]) else "inf"
+        parts.append(f"阶跃t90={t90_p}/vmax={st_m['min_peak_vel_rads']:.2f}/残差{st_m['worst_tail_err_deg']:+.2f}°")
+    if "micro_step" in metrics:
+        ms = metrics["micro_step"]
+        parts.append(f"微步 {ms['fb_span_deg']:.2f}°/{ms['cmd_span_deg']:.2f}°({ms['span_ratio']:.2f}x)")
+    if "sine" in metrics:
+        sn = metrics["sine"]
+        parts.append(f"正弦 {sn['lag_ms']:+.0f}ms/{sn['gain']:.2f}x/THD{sn['thd_pct']:.1f}%")
+    if "spin_track" in metrics:
+        sp = metrics["spin_track"]
+        parts.append(f"换板追踪 {sp['eff_ratio']:.2f}x/滞后{sp['xcorr_lag_ms']:+.0f}ms")
     if "m_peak" in metrics:
         mp = metrics["m_peak"]
         parts.append(f"反刹双峰 {mp['hits']}/{mp['total']} ({mp['ratio']*100:.0f}%)")
@@ -1842,6 +2863,107 @@ def _point_cloud_diameter_m(pts: np.ndarray) -> float:
     return best
 
 
+def _analyze_5pose_sensitivity(
+    kept_pts: np.ndarray,
+    kept_y: np.ndarray,
+    kept_p: np.ndarray,
+) -> Optional[dict[str, Any]]:
+    """在目标视线局部正交系 (depth, lat, vert) 下计算无量纲角灵敏度矩阵 J 与物理归因。"""
+    p_bar = np.mean(kept_pts, axis=0)
+    dist = float(np.linalg.norm(p_bar))
+    if not math.isfinite(dist) or dist < 0.30:
+        return None
+    e_depth = p_bar / dist
+    uz = np.array([0.0, 0.0, 1.0], dtype=float)
+    if abs(float(np.dot(e_depth, uz))) >= 0.98:
+        return None
+    e_lat = np.cross(uz, e_depth)
+    e_lat /= float(np.linalg.norm(e_lat))
+    e_vert = np.cross(e_depth, e_lat)
+    e_vert /= float(np.linalg.norm(e_vert))
+
+    delta = kept_pts - p_bar
+    d_depth = delta @ e_depth
+    d_lat = delta @ e_lat
+    d_vert = delta @ e_vert
+
+    pp_depth_cm = float(np.ptp(d_depth) * 100.0)
+    pp_lat_cm = float(np.ptp(d_lat) * 100.0)
+    pp_vert_cm = float(np.ptp(d_vert) * 100.0)
+
+    dy = kept_y - float(np.mean(kept_y))
+    dp_neg = -(kept_p - float(np.mean(kept_p)))
+    X = np.column_stack([np.ones_like(dy), dy, dp_neg])
+    cond = float(np.linalg.cond(X))
+    if not math.isfinite(cond) or cond >= 1e2:
+        return {
+            "dist_m": dist,
+            "pp_cm": {"depth": pp_depth_cm, "lat": pp_lat_cm, "vert": pp_vert_cm},
+            "J": None,
+            "hints": ["姿态激励共线（条件数偏高），无法独立分离 Yaw/Pitch 灵敏度"],
+        }
+
+    Y_ang = np.column_stack([d_lat / dist, d_vert / dist])
+    coef, _, _, _ = np.linalg.lstsq(X, Y_ang, rcond=None)
+    pred = X @ coef
+    J = np.array(
+        [[float(coef[1, 0]), float(coef[2, 0])], [float(coef[1, 1]), float(coef[2, 1])]],
+        dtype=float,
+    )
+    tss_lat = float(np.sum((Y_ang[:, 0] - np.mean(Y_ang[:, 0])) ** 2))
+    tss_vert = float(np.sum((Y_ang[:, 1] - np.mean(Y_ang[:, 1])) ** 2))
+    r2_lat = 1.0 - float(np.sum((Y_ang[:, 0] - pred[:, 0]) ** 2)) / tss_lat if tss_lat > 1e-12 else 0.0
+    r2_vert = 1.0 - float(np.sum((Y_ang[:, 1] - pred[:, 1]) ** 2)) / tss_vert if tss_vert > 1e-12 else 0.0
+
+    j11, j12 = float(J[0, 0]), float(J[0, 1])
+    j21, j22 = float(J[1, 0]), float(J[1, 1])
+    hints: list[str] = []
+
+    if r2_lat >= 0.50 and 1.30 <= abs(j11) <= 2.70:
+        hints.append(f"Yaw 轴旋转极性疑似反号 (J11={j11:+.2f}≈±2.0, R²={r2_lat:.2f}) -> 查 R_gimbal_to_imu 与 0xB1 Yaw 极性")
+    elif r2_lat >= 0.50 and 0.75 <= abs(j11) < 1.30:
+        hints.append(f"Yaw 旋转补偿疑似缺失/未生效 (J11={j11:+.2f}≈±1.0, R²={r2_lat:.2f}) -> 查姿态订阅与坐标变换链")
+
+    if r2_vert >= 0.50 and 1.30 <= abs(j22) <= 2.70:
+        hints.append(f"Pitch 轴旋转极性疑似反号 (J22={j22:+.2f}≈±2.0, R²={r2_vert:.2f}) -> 查 R_gimbal_to_imu 与 0xB1 Pitch 极性")
+    elif r2_vert >= 0.50 and 0.75 <= abs(j22) < 1.30:
+        hints.append(f"Pitch 旋转补偿疑似缺失/未生效 (J22={j22:+.2f}≈±1.0, R²={r2_vert:.2f}) -> 查姿态订阅与坐标变换链")
+
+    # 反对称跨轴耦合：手眼绕光轴 Roll 偏角 / R_gimbal_to_imu 安装偏角
+    if abs(j12) >= 0.05 and abs(j21) >= 0.05 and (j12 * j21 < 0.0) and max(r2_lat, r2_vert) >= 0.45:
+        roll_est_deg = math.degrees(math.atan2(0.5 * (j12 - j21), 1.0))
+        hints.append(
+            f"存在反对称跨轴耦合 (J12={j12:+.2f}, J21={j21:+.2f}, 估算光轴Roll偏角≈{roll_est_deg:+.1f}°) "
+            "-> 查相机绕光轴 Roll 手眼外参或 R_gimbal_to_imu 安装偏角"
+        )
+
+    # 比例误差：内参焦距 fx/fy 或杆臂 t_camera_to_gimbal 偏移
+    diag_scale_hit = (
+        (r2_lat >= 0.45 and 0.04 <= abs(j11) <= 0.45)
+        or (r2_vert >= 0.45 and 0.04 <= abs(j22) <= 0.45)
+    )
+    if diag_scale_hit and not hints:
+        hints.append(
+            f"存在对角比例灵敏度 (J11={j11:+.2f}, J22={j22:+.2f}, R²={r2_lat:.2f}/{r2_vert:.2f}) "
+            "-> 查相机内参焦距 fx/fy 标定比例或杆臂平移 t_camera_to_gimbal 偏移"
+        )
+
+    if not hints and pp_depth_cm > 2.2 * max(pp_lat_cm, pp_vert_cm) and max(r2_lat, r2_vert) < 0.40:
+        hints.append(
+            f"漂移以视线深度方向为主 (depth={pp_depth_cm:.1f} cm vs lat/vert={pp_lat_cm:.1f}/{pp_vert_cm:.1f} cm，与转角弱相关) "
+            "-> 查 PnP 测距抖动、靶板几何尺寸或内参畸变"
+        )
+
+    return {
+        "dist_m": dist,
+        "pp_cm": {"depth": pp_depth_cm, "lat": pp_lat_cm, "vert": pp_vert_cm},
+        "J": [[j11, j12], [j21, j22]],
+        "r2_lat": r2_lat,
+        "r2_vert": r2_vert,
+        "hints": hints,
+    }
+
+
 def analyze_5pose(
     target: dict[str, np.ndarray],
     pose: dict[str, np.ndarray],
@@ -1984,21 +3106,45 @@ def analyze_5pose(
         }
 
     status = "PASS" if diam_cm < 5.0 else ("WARN" if diam_cm < 10.0 else "FAIL")
+    sens: Optional[dict[str, Any]] = None
+    if status in ("WARN", "FAIL"):
+        sens = _analyze_5pose_sensitivity(kept_pts, kept_y, kept_p)
+        if sens is not None:
+            pp_s = sens["pp_cm"]
+            details.append(
+                f"视线局部系残差 (D={sens['dist_m']:.2f} m): depth={pp_s['depth']:.2f}, "
+                f"lat={pp_s['lat']:.2f}, vert={pp_s['vert']:.2f} cm"
+            )
+            if sens.get("J") is not None:
+                Jm = sens["J"]
+                details.append(
+                    f"无量纲角灵敏度 J=∂(lat,vert)/D·∂(Δψ,-Δθ): "
+                    f"[[{Jm[0][0]:+.2f}, {Jm[0][1]:+.2f}], [{Jm[1][0]:+.2f}, {Jm[1][1]:+.2f}]] "
+                    f"(R²_lat={sens['r2_lat']:.2f}, R²_vert={sens['r2_vert']:.2f})"
+                )
+            for h in sens.get("hints", []):
+                details.append(f"归因提示: {h}")
+
     summary = f"3D 点云直径 {diam_cm:.2f} cm (RMS {rms_3d_cm:.2f} cm, Yaw={yaw_span_deg:.1f}° / Pitch={pitch_span_deg:.1f}°)"
+    if sens and sens.get("hints"):
+        summary += f" | {sens['hints'][0].split(' -> ')[0]}"
+    out_metrics: dict[str, Any] = {
+        "n_kept": n_kept,
+        "yaw_span_deg": yaw_span_deg,
+        "pitch_span_deg": pitch_span_deg,
+        "diam_cm": diam_cm,
+        "rms_3d_cm": rms_3d_cm,
+        "axis_pp_cm": axis_pp_cm.tolist(),
+        "axis_p99_cm": axis_p99_cm.tolist(),
+    }
+    if sens is not None:
+        out_metrics["sensitivity"] = sens
     return {
         "card": "5-POSE",
         "status": status,
         "summary": summary,
         "details": details,
-        "metrics": {
-            "n_kept": n_kept,
-            "yaw_span_deg": yaw_span_deg,
-            "pitch_span_deg": pitch_span_deg,
-            "diam_cm": diam_cm,
-            "rms_3d_cm": rms_3d_cm,
-            "axis_pp_cm": axis_pp_cm.tolist(),
-            "axis_p99_cm": axis_p99_cm.tolist(),
-        },
+        "metrics": out_metrics,
     }
 
 
@@ -2770,6 +3916,9 @@ def _compact_card_tag(card_name: str, card: dict[str, Any]) -> str:
                 if stall >= 40.0:
                     seg += f"·卡停{stall:.0f}ms"
                 sub_tags.append(seg)
+        if "micro_step" in m and m["micro_step"].get("status") in ("FAIL", "WARN"):
+            ms = m["micro_step"]
+            sub_tags.append(f"微步{ms['span_ratio']:.2f}x")
         if "sine" in m and m["sine"].get("status") in ("FAIL", "WARN"):
             sn = m["sine"]
             sub_tags.append(f"正弦{sn['lag_ms']:.0f}ms·{sn['gain']:.2f}x·THD{sn['thd_pct']:.1f}%")
@@ -2780,6 +3929,28 @@ def _compact_card_tag(card_name: str, card: dict[str, Any]) -> str:
         if st == "SKIP":
             return "Y无指令"
         sub_tags = []
+        if "step" in m and m["step"].get("status") in ("FAIL", "WARN"):
+            st_y = m["step"]
+            st_bits: list[str] = []
+            if st_y.get("stuck_overshoot_hits", 0) > 0:
+                st_bits.append(f"卡滞{st_y['worst_tail_err_deg']:+.1f}°")
+            elif st_y.get("worst_tail_err_abs_deg", 0.0) >= 0.35:
+                st_bits.append(f"残差{st_y['worst_tail_err_deg']:+.1f}°")
+            if st_y.get("min_peak_vel_rads", 9.9) < 3.0:
+                st_bits.append(f"v={st_y['min_peak_vel_rads']:.1f}")
+            t90_y = st_y.get("worst_t90_s", 0.0)
+            if (not math.isfinite(t90_y)) or t90_y >= 0.25:
+                st_bits.append(f"t90={'inf' if not math.isfinite(t90_y) else f'{t90_y:.2f}s'}")
+            sub_tags.append("阶跃" + ("/".join(st_bits) if st_bits else st_y["status"]))
+        if "micro_step" in m and m["micro_step"].get("status") in ("FAIL", "WARN"):
+            ms = m["micro_step"]
+            sub_tags.append(f"微步{ms['span_ratio']:.2f}x")
+        if "sine" in m and m["sine"].get("status") in ("FAIL", "WARN"):
+            sn = m["sine"]
+            sub_tags.append(f"正弦{sn['lag_ms']:.0f}ms·{sn['gain']:.2f}x")
+        if "spin_track" in m and m["spin_track"].get("status") in ("FAIL", "WARN"):
+            sp = m["spin_track"]
+            sub_tags.append(f"换板{sp['eff_ratio']:.2f}x·{sp['xcorr_lag_ms']:.0f}ms")
         if "m_peak" in m and m["m_peak"].get("status") in ("FAIL", "WARN"):
             mp = m["m_peak"]
             sub_tags.append(f"双峰{mp['hits']}/{mp['total']}")
@@ -2867,10 +4038,23 @@ def _healthy_case_summary(cs: dict[str, Any]) -> str:
     if "sine" in pm:
         sn = pm["sine"]
         bits.append(f"P正弦 {sn['lag_ms']:.0f}ms·{sn['gain']:.2f}x")
+    elif "micro_step" in pm:
+        bits.append(f"P微步 {pm['micro_step']['span_ratio']:.2f}x")
     elif "worst_static_err_deg" in pm:
         bits.append(f"P静差 {pm['worst_static_err_deg']:+.2f}°")
     ym = (cs.get("YAW") or {}).get("metrics") or {}
-    if "hysteresis_deg" in ym:
+    if "sine" in ym:
+        sn = ym["sine"]
+        bits.append(f"Y正弦 {sn['lag_ms']:.0f}ms·{sn['gain']:.2f}x")
+    elif "spin_track" in ym:
+        sp = ym["spin_track"]
+        bits.append(f"Y换板 {sp['eff_ratio']:.2f}x·{sp['xcorr_lag_ms']:.0f}ms")
+    elif "step" in ym:
+        st_y = ym["step"]
+        bits.append(f"Y阶跃 t90={st_y['worst_t90_s']:.2f}s·v={st_y['min_peak_vel_rads']:.1f}")
+    elif "micro_step" in ym:
+        bits.append(f"Y微步 {ym['micro_step']['span_ratio']:.2f}x")
+    elif "hysteresis_deg" in ym:
         bits.append(f"Y滞回 ±{ym['hysteresis_deg']:.2f}°")
     im = (cs.get("IMU-Q") or {}).get("metrics") or {}
     if (cs.get("IMU-Q") or {}).get("status") == "PASS" and "e_zyx_mean_deg" in im:
@@ -2977,11 +4161,31 @@ def _build_issue_summary(
             tilt_s = f", 静倾角 {cp['static_tilt_deg']:.2f}°" if cp.get("static_tilt_deg") is not None else ""
             p_dims.append((rk, f"Yaw→Pitch 耦合 {dyn_pp:.2f}°{tilt_s} ({cn})"))
 
+        pmicro_cands = []
+        for cn, pc in pitch_cases:
+            pm = pc.get("metrics") or {}
+            ms = pm.get("micro_step")
+            if ms and ms.get("status") in ("FAIL", "WARN"):
+                pmicro_cands.append((_STATUS_RANK[ms["status"]], 1.0 - ms["span_ratio"], ms, cn))
+        if pmicro_cands:
+            rk, _, ms, cn = max(pmicro_cands, key=lambda x: (x[0], x[1]))
+            p_dims.append((rk, f"微阶跃死区 {ms['fb_span_deg']:.2f}°/{ms['cmd_span_deg']:.2f}° ({ms['span_ratio']:.2f}x, {cn})"))
+
         p_dims.sort(key=lambda x: x[0], reverse=True)
         if p_dims:
-            lines.append("· [PITCH] " + "；".join(txt for _, txt in p_dims) + " -> 查重力前馈、机械阻尼与外环带宽")
+            p_fixes: list[str] = []
+            if stat_cands:
+                p_fixes.append("查重力前馈与积分限幅")
+            if any(c[3] >= 40.0 for c in step_cands) or pmicro_cands:
+                p_fixes.append("查机械阻尼与静摩擦死区")
+            if sine_cands or any((not math.isfinite(c[2])) or c[2] >= 0.35 for c in step_cands):
+                p_fixes.append("查位置/速度外环带宽")
+            if cpl_cands:
+                p_fixes.append("查 Yaw→Pitch 动力学耦合与结构刚度")
+            p_fix_txt = "；".join(p_fixes) if p_fixes else "查重力前馈、机械阻尼与外环带宽"
+            lines.append("· [PITCH] " + "；".join(txt for _, txt in p_dims) + f" -> {p_fix_txt}")
 
-    # 3) Yaw 按 6 个物理故障维度全量聚合
+    # 3) Yaw 按全量一阶控制契约 + 专项异常维度聚合，并动态生成针对性根因指向
     yaw_cases = [
         (c["name"], c["cards"]["YAW"])
         for c in cases
@@ -2989,9 +4193,25 @@ def _build_issue_summary(
     ]
     if yaw_cases:
         y_dims: list[tuple[int, str]] = []
+        st_cands, ms_cands, sn_cands, sp_cands = [], [], [], []
         mp_cands, cr_cands, hy_cands, po_cands, kb_cands, wr_cands = [], [], [], [], [], []
         for cn, yc in yaw_cases:
             ym = yc.get("metrics") or {}
+            if "step" in ym and ym["step"].get("status") in ("FAIL", "WARN"):
+                sy = ym["step"]
+                score = sy.get("worst_tail_err_abs_deg", 0.0) * 10.0 + (20.0 if sy.get("stuck_overshoot_hits", 0) > 0 else 0.0) + max(0.0, 5.0 - sy.get("min_peak_vel_rads", 5.0))
+                st_cands.append((_STATUS_RANK[sy["status"]], score, sy, cn))
+            if "micro_step" in ym and ym["micro_step"].get("status") in ("FAIL", "WARN"):
+                ms = ym["micro_step"]
+                ms_cands.append((_STATUS_RANK[ms["status"]], 1.0 - ms["span_ratio"], ms, cn))
+            if "sine" in ym and ym["sine"].get("status") in ("FAIL", "WARN"):
+                sn = ym["sine"]
+                score = abs(sn.get("lag_ms", 0.0)) + abs(sn.get("gain", 1.0) - 1.0) * 200.0 + sn.get("thd_pct", 0.0) * 10.0
+                sn_cands.append((_STATUS_RANK[sn["status"]], score, sn, cn))
+            if "spin_track" in ym and ym["spin_track"].get("status") in ("FAIL", "WARN"):
+                sp = ym["spin_track"]
+                score = (1.0 - sp.get("eff_ratio", 1.0)) * 200.0 + abs(sp.get("xcorr_lag_ms", 0.0))
+                sp_cands.append((_STATUS_RANK[sp["status"]], score, sp, cn))
             if "m_peak" in ym and ym["m_peak"].get("status") in ("FAIL", "WARN"):
                 mp = ym["m_peak"]
                 mp_cands.append((_STATUS_RANK[mp["status"]], mp["ratio"], mp["hits"], mp["total"], mp.get("worst_rev_acc", 0.0), cn))
@@ -3011,6 +4231,20 @@ def _build_issue_summary(
                 wr = ym["wrap"]
                 wr_cands.append((_STATUS_RANK["FAIL"], wr["max_err_deg"], cn))
 
+        if sp_cands:
+            rk, _, sp, cn = max(sp_cands, key=lambda x: (x[0], x[1]))
+            y_dims.append((rk, f"换板追踪塌缩 {sp['eff_ratio']:.2f}x/滞后 {sp['xcorr_lag_ms']:+.0f}ms ({cn})"))
+        if sn_cands:
+            rk, _, sn, cn = max(sn_cands, key=lambda x: (x[0], x[1]))
+            y_dims.append((rk, f"正弦 {sn['freq_hz']:.2f}Hz 滞后 {sn['lag_ms']:.0f}ms/增益 {sn['gain']:.2f}x ({cn})"))
+        if st_cands:
+            rk, _, sy, cn = max(st_cands, key=lambda x: (x[0], x[1]))
+            t90_y = f"{sy['worst_t90_s']:.2f}s" if math.isfinite(sy["worst_t90_s"]) else "inf"
+            stuck_s = f"/过冲卡滞{sy['stuck_overshoot_hits']}次" if sy.get("stuck_overshoot_hits", 0) > 0 else ""
+            y_dims.append((rk, f"阶跃 t90={t90_y}/vmax={sy['min_peak_vel_rads']:.2f}/残差{sy['worst_tail_err_deg']:+.2f}°{stuck_s} ({cn})"))
+        if ms_cands:
+            rk, _, ms, cn = max(ms_cands, key=lambda x: (x[0], x[1]))
+            y_dims.append((rk, f"微步死区 {ms['fb_span_deg']:.2f}°/{ms['cmd_span_deg']:.2f}° ({ms['span_ratio']:.2f}x, {cn})"))
         if mp_cands:
             rk, _, hits, total, rev_a, cn = max(mp_cands, key=lambda x: (x[0], x[1], x[2]))
             y_dims.append((rk, f"反刹双峰 {hits}/{total} (最深 {rev_a:.0f} rad/s², {cn})"))
@@ -3032,7 +4266,19 @@ def _build_issue_summary(
 
         y_dims.sort(key=lambda x: x[0], reverse=True)
         if y_dims:
-            lines.append("· [YAW] " + "；".join(txt for _, txt in y_dims) + " -> 锁大 Yaw 跑 1 min 隔离专项定位大小 Yaw")
+            y_fixes: list[str] = []
+            if sp_cands or sn_cands or any(c[2].get("min_peak_vel_rads", 9.9) < 3.0 for c in st_cands):
+                y_fixes.append("查小 Yaw 电机使能/速度限幅与外环带宽")
+            if ms_cands or hy_cands:
+                y_fixes.append("查死区阈值/静摩擦与位置环最小输出")
+            if any(c[2].get("stuck_overshoot_hits", 0) > 0 or c[2].get("worst_tail_err_abs_deg", 0.0) >= 0.70 for c in st_cands):
+                y_fixes.append("查单向限幅/积分抗饱和与大-小 Yaw 分配")
+            if mp_cands or cr_cands or po_cands or kb_cands:
+                y_fixes.append("锁大 Yaw 跑 1 min 隔离专项定位大小 Yaw 协同")
+            if wr_cands:
+                y_fixes.append("核查 ±π 最短弧解算")
+            y_fix_txt = "；".join(y_fixes) if y_fixes else "核查 Yaw 控制回路参数"
+            lines.append("· [YAW] " + "；".join(txt for _, txt in y_dims) + f" -> {y_fix_txt}")
 
     # 4) LINK 问题
     link_bad = [
@@ -3291,19 +4537,448 @@ def render_report(result: dict[str, Any], *, color: bool = False, brief: bool = 
 
 
 # ---------------------------------------------------------------------------
+# 跨版本对比引擎 (analyze_sentry_bag.py diff <baseline> <current|latest>)
+# ---------------------------------------------------------------------------
+
+_DIFF_ANSI = {
+    "IMPROVED": "\033[1;32m",
+    "REGRESSION": "\033[1;31m",
+    "SAME": "\033[0;37m",
+    "CHANGED": "\033[1;33m",
+}
+
+
+def _fmt_diff_tag(verdict: str, color: bool) -> str:
+    tag = f"[{verdict}]"
+    if not color:
+        return tag
+    code = _DIFF_ANSI.get(verdict, "")
+    return f"{code}{tag}{_ANSI['RESET']}" if code else tag
+
+
+def _extract_case_metrics(case_res: dict[str, Any]) -> list[dict[str, Any]]:
+    """从单个工况诊断结果提取可用于跨版本对比的结构化定量指标。"""
+    cards = case_res.get("cards") or {}
+    out: list[dict[str, Any]] = []
+
+    def _add(
+        key: str,
+        label: str,
+        val: Optional[float],
+        unit: str,
+        mode: str,
+        tol: float,
+        fmt: str = "{:.2f}",
+        allow_inf: bool = False,
+    ) -> None:
+        if val is None:
+            return
+        fv = float(val)
+        if math.isnan(fv) or (math.isinf(fv) and not allow_inf):
+            return
+        out.append({
+            "key": key,
+            "label": label,
+            "val": fv,
+            "unit": unit,
+            "mode": mode,  # lower | higher | abs_lower | target_one
+            "tol": float(tol),
+            "fmt": fmt,
+        })
+
+    im = (cards.get("IMU-Q") or {}).get("metrics") or {}
+    if (cards.get("IMU-Q") or {}).get("status") in ("PASS", "WARN", "FAIL"):
+        _add("imu_zyx_mean", "IMU ZYX均值", im.get("e_zyx_mean_deg"), "°", "lower", 0.20)
+        _add("imu_zyx_max", "IMU ZYX最大", im.get("e_zyx_max_deg"), "°", "lower", 0.30)
+
+    lk = (cards.get("LINK") or {}).get("metrics") or {}
+    if "hz" in lk:
+        _add("link_max_gap", "链路最大gap", lk.get("max_gap_ms"), "ms", "lower", 2.0, "{:.1f}")
+
+    pm = (cards.get("PITCH") or {}).get("metrics") or {}
+    if "worst_static_err_deg" in pm:
+        _add("p_static", "Pitch最坏静差", pm.get("worst_static_err_deg"), "°", "abs_lower", 0.10, "{:+.2f}")
+    if "worst_t90_s" in pm:
+        _add("p_t90", "Pitch阶跃t90", pm.get("worst_t90_s"), "s", "lower", 0.05, allow_inf=True)
+    if "worst_stall_ms" in pm and pm.get("worst_stall_ms", 0.0) > 0.0:
+        _add("p_stall", "Pitch黏滑卡停", pm.get("worst_stall_ms"), "ms", "lower", 20.0, "{:.0f}")
+    if "micro_step" in pm:
+        _add("p_micro_ratio", "Pitch微步跨度比", pm["micro_step"].get("span_ratio"), "x", "target_one", 0.08)
+    if "sine" in pm:
+        sn = pm["sine"]
+        _add("p_sine_lag", "Pitch正弦滞后", sn.get("lag_ms"), "ms", "abs_lower", 8.0, "{:+.1f}")
+        _add("p_sine_gain", "Pitch正弦增益", sn.get("gain"), "x", "target_one", 0.05)
+        _add("p_sine_thd", "Pitch正弦THD", sn.get("thd_pct"), "%", "lower", 1.0, "{:.1f}")
+    if "coupling" in pm:
+        _add("p_coupling", "Yaw→Pitch耦合", pm["coupling"].get("dyn_pp_deg"), "°", "lower", 0.15)
+
+    ym = (cards.get("YAW") or {}).get("metrics") or {}
+    if "step" in ym:
+        sy = ym["step"]
+        _add("y_step_t90", "Yaw阶跃t90", sy.get("worst_t90_s"), "s", "lower", 0.05, allow_inf=True)
+        _add("y_step_vmax", "Yaw阶跃峰值速度", sy.get("min_peak_vel_rads"), "rad/s", "higher", 0.30)
+        _add("y_step_tail", "Yaw阶跃最大残差", sy.get("worst_tail_err_abs_deg"), "°", "lower", 0.15)
+    if "micro_step" in ym:
+        _add("y_micro_ratio", "Yaw微步跨度比", ym["micro_step"].get("span_ratio"), "x", "target_one", 0.08)
+    if "sine" in ym:
+        sn = ym["sine"]
+        _add("y_sine_lag", "Yaw正弦滞后", sn.get("lag_ms"), "ms", "abs_lower", 8.0, "{:+.1f}")
+        _add("y_sine_gain", "Yaw正弦增益", sn.get("gain"), "x", "target_one", 0.05)
+        _add("y_sine_thd", "Yaw正弦THD", sn.get("thd_pct"), "%", "lower", 1.0, "{:.1f}")
+    if "spin_track" in ym:
+        sp = ym["spin_track"]
+        _add("y_spin_ratio", "Yaw换板追踪比", sp.get("eff_ratio"), "x", "target_one", 0.08)
+        _add("y_spin_lag", "Yaw换板滞后", sp.get("xcorr_lag_ms"), "ms", "abs_lower", 10.0, "{:+.0f}")
+    if "m_peak" in ym:
+        _add("y_mpeak_pct", "Yaw反刹双峰率", ym["m_peak"].get("ratio", 0.0) * 100.0, "%", "lower", 5.0, "{:.0f}")
+    if "cruise" in ym:
+        _add("y_cruise_lag", "Yaw匀速滞后", ym["cruise"].get("lag_ms"), "ms", "abs_lower", 8.0, "{:+.1f}")
+        _add("y_cruise_surges", "Yaw匀速突冲", ym["cruise"].get("avg_surges"), "次", "lower", 0.5, "{:.1f}")
+        _add("y_cruise_ripple", "Yaw匀速纹波", ym["cruise"].get("max_ripple_pct"), "%", "lower", 3.0, "{:.1f}")
+    if "hysteresis_deg" in ym:
+        _add("y_hyst", "Yaw滞回半宽", ym.get("hysteresis_deg"), "°", "lower", 0.05)
+
+    p5 = (cards.get("5-POSE") or {}).get("metrics") or {}
+    if "diam_cm" in p5:
+        _add("pose5_diam", "5-POSE 3D直径", p5.get("diam_cm"), "cm", "lower", 0.50)
+
+    return out
+
+
+def _judge_metric_change(v_old: float, v_new: float, mode: str, tol: float) -> str:
+    """判定标量指标变化方向: IMPROVED / REGRESSION / SAME（支持 +inf 达标/失标跳变）。"""
+    o_inf, n_inf = math.isinf(v_old), math.isinf(v_new)
+    if o_inf and n_inf:
+        return "SAME"
+    if o_inf or n_inf:
+        if mode in ("lower", "abs_lower", "target_one"):
+            return "IMPROVED" if o_inf else "REGRESSION"
+        if mode == "higher":
+            return "IMPROVED" if (n_inf and v_new > 0) else "REGRESSION"
+        return "SAME"
+    if mode == "lower":
+        d = v_new - v_old
+        if d <= -tol:
+            return "IMPROVED"
+        if d >= tol:
+            return "REGRESSION"
+        return "SAME"
+    if mode == "higher":
+        d = v_new - v_old
+        if d >= tol:
+            return "IMPROVED"
+        if d <= -tol:
+            return "REGRESSION"
+        return "SAME"
+    if mode == "abs_lower":
+        d = abs(v_new) - abs(v_old)
+        if d <= -tol:
+            return "IMPROVED"
+        if d >= tol:
+            return "REGRESSION"
+        return "SAME"
+    if mode == "target_one":
+        d = abs(v_new - 1.0) - abs(v_old - 1.0)
+        if d <= -tol:
+            return "IMPROVED"
+        if d >= tol:
+            return "REGRESSION"
+        return "SAME"
+    return "SAME"
+
+
+def _judge_status_change(s_old: str, s_new: str) -> str:
+    r_old = _STATUS_RANK.get(s_old, 0)
+    r_new = _STATUS_RANK.get(s_new, 0)
+    if s_old == s_new:
+        return "SAME"
+    if s_old in ("N/A", "SKIP", "INCONCLUSIVE") or s_new in ("N/A", "SKIP", "INCONCLUSIVE"):
+        return "CHANGED"
+    return "IMPROVED" if r_new < r_old else "REGRESSION"
+
+
+def compare_results(base_res: dict[str, Any], curr_res: dict[str, Any]) -> dict[str, Any]:
+    """比较两次诊断结果（支持套包 vs 套包、单包 vs 单包，以及套包 vs 单工况同口径精准对齐）。"""
+    base_is_suite = bool(base_res.get("is_suite"))
+    curr_is_suite = bool(curr_res.get("is_suite"))
+
+    # 先对齐工况列表，套包 vs 单工况混传命中子工况时顶部 gate_changes 同步按该子工况 cards 对比
+    matched_suite_case: Optional[dict[str, Any]] = None
+    if base_is_suite and curr_is_suite:
+        base_map = {c.get("canon_name", _canonical_case_name(c["name"])): c for c in base_res["cases"]}
+        curr_map = {c.get("canon_name", _canonical_case_name(c["name"])): c for c in curr_res["cases"]}
+        ordered_keys = list(curr_map.keys()) + [k for k in base_map.keys() if k not in curr_map]
+        aligned: list[tuple[str, Optional[dict[str, Any]], Optional[dict[str, Any]]]] = [
+            (k, base_map.get(k), curr_map.get(k)) for k in ordered_keys
+        ]
+    elif base_is_suite != curr_is_suite:
+        suite_res = base_res if base_is_suite else curr_res
+        single_res = curr_res if base_is_suite else base_res
+        single_raw_name = str(single_res.get("name") or Path(str(single_res.get("path", "single"))).name)
+        single_canon = _canonical_case_name(single_raw_name)
+        for c in suite_res.get("cases") or []:
+            c_canon = c.get("canon_name", _canonical_case_name(c["name"]))
+            if c_canon == single_canon or c["name"] == single_raw_name:
+                matched_suite_case = c
+                break
+        if base_is_suite:
+            aligned = [(single_canon[:20], matched_suite_case, single_res)]
+        else:
+            aligned = [(single_canon[:20], single_res, matched_suite_case)]
+    else:
+        cname_single = str(curr_res.get("name", "curr"))
+        if len(cname_single) > 20:
+            cname_single = _canonical_case_name(cname_single)[:20]
+        aligned = [(cname_single, base_res, curr_res)]
+
+    def _agg_from(res: dict[str, Any], is_suite: bool, matched_override: Optional[dict[str, Any]]) -> dict[str, str]:
+        if is_suite and matched_override is not None:
+            return {k: v["status"] for k, v in (matched_override.get("cards") or {}).items()}
+        return res["agg_cards"] if is_suite else {k: v["status"] for k, v in (res.get("cards") or {}).items()}
+
+    base_agg = _agg_from(base_res, base_is_suite, matched_suite_case if base_is_suite else None)
+    curr_agg = _agg_from(curr_res, curr_is_suite, matched_suite_case if curr_is_suite else None)
+
+    base_gates = {lbl: st for lbl, st, _ in _stage_gates(base_agg)}
+    curr_gates = {lbl: st for lbl, st, _ in _stage_gates(curr_agg)}
+    gate_changes: list[dict[str, str]] = []
+    for lbl in base_gates:
+        so, sn = base_gates[lbl], curr_gates.get(lbl, "N/A")
+        if so == "N/A" and sn == "N/A":
+            continue
+        gate_changes.append({
+            "label": lbl,
+            "old": so,
+            "new": sn,
+            "verdict": _judge_status_change(so, sn),
+        })
+
+    metric_rows: list[dict[str, Any]] = []
+    only_in_base: list[str] = []
+    only_in_curr: list[str] = []
+
+    for cname, bc, cc in aligned:
+        if bc is None:
+            only_in_curr.append(cname)
+            continue
+        if cc is None:
+            only_in_base.append(cname)
+            continue
+        if bc.get("error") or cc.get("error"):
+            continue
+        bm = {m["key"]: m for m in _extract_case_metrics(bc)}
+        cm = {m["key"]: m for m in _extract_case_metrics(cc)}
+        # 保留双方共有的指标；若某一方在步进/卡停为 0 时缺失（例如 worst_stall_ms 从 824 -> 0），按 0 补齐对比
+        all_keys = list(bm.keys()) + [k for k in cm.keys() if k not in bm]
+        for k in all_keys:
+            if k in bm and k in cm:
+                mo, mn = bm[k], cm[k]
+                v_old, v_new = mo["val"], mn["val"]
+            elif k == "p_stall":
+                ref = bm.get(k) or cm[k]
+                v_old = bm[k]["val"] if k in bm else 0.0
+                v_new = cm[k]["val"] if k in cm else 0.0
+                mo = ref
+            else:
+                continue
+            verdict = _judge_metric_change(v_old, v_new, mo["mode"], mo["tol"])
+            delta_val = 0.0 if (math.isinf(v_old) and math.isinf(v_new)) else (v_new - v_old)
+            metric_rows.append({
+                "case": cname,
+                "key": k,
+                "label": mo["label"],
+                "unit": mo["unit"],
+                "fmt": mo["fmt"],
+                "old": v_old,
+                "new": v_new,
+                "delta": delta_val,
+                "verdict": verdict,
+            })
+
+    regressions = [r for r in metric_rows if r["verdict"] == "REGRESSION"]
+    improvements = [r for r in metric_rows if r["verdict"] == "IMPROVED"]
+    return {
+        "base_path": base_res["path"],
+        "curr_path": curr_res["path"],
+        "gate_changes": gate_changes,
+        "metric_rows": metric_rows,
+        "regressions": regressions,
+        "improvements": improvements,
+        "only_in_base": only_in_base,
+        "only_in_curr": only_in_curr,
+    }
+
+
+def render_diff_report(diff_res: dict[str, Any], *, color: bool = False) -> str:
+    width = 92
+    sep = "=" * width
+    sub = "-" * width
+    out: list[str] = [
+        sep,
+        "  ITL_AutoAim 跨版本对比报告 (Before -> After)",
+        f"  基线 (Base): {diff_res['base_path']}",
+        f"  当前 (Curr): {diff_res['curr_path']}",
+        sub,
+    ]
+    for g in diff_res["gate_changes"]:
+        out.append(
+            f"  {_pad(g['label'], 22)} {_pad(_fmt_status(g['old'], color), 14)} -> "
+            f"{_pad(_fmt_status(g['new'], color), 14)} {_fmt_diff_tag(g['verdict'], color)}"
+        )
+    out.append(sub)
+    n_reg = len(diff_res["regressions"])
+    n_imp = len(diff_res["improvements"])
+    out.append(f"  汇总: 退化 {n_reg} 项 | 改善 {n_imp} 项 | 共对比 {len(diff_res['metric_rows'])} 项指标")
+    out.append(sep)
+
+    def _fmt_val(v: float, fmt: str, unit: str) -> str:
+        return "inf" if math.isinf(v) else (fmt.format(v) + unit)
+
+    def _fmt_delta(d: float, unit: str) -> str:
+        if math.isinf(d):
+            return "+inf" if d > 0 else "-inf"
+        return f"{d:+.2f}{unit}"
+
+    if diff_res["regressions"]:
+        out.append("")
+        out.append("【退化项 REGRESSION（优先发给电控排查）】")
+        for r in diff_res["regressions"]:
+            vo = _fmt_val(r["old"], r["fmt"], r["unit"])
+            vn = _fmt_val(r["new"], r["fmt"], r["unit"])
+            dv = _fmt_delta(r["delta"], r["unit"])
+            out.append(
+                f"  · {_pad(r['case'], 20)} {_pad(r['label'], 16)} {vo:>10} -> {vn:<10} "
+                f"(Δ{dv}) {_fmt_diff_tag('REGRESSION', color)}"
+            )
+
+    if diff_res["improvements"]:
+        out.append("")
+        out.append("【改善项 IMPROVED】")
+        for r in diff_res["improvements"]:
+            vo = _fmt_val(r["old"], r["fmt"], r["unit"])
+            vn = _fmt_val(r["new"], r["fmt"], r["unit"])
+            dv = _fmt_delta(r["delta"], r["unit"])
+            out.append(
+                f"  · {_pad(r['case'], 20)} {_pad(r['label'], 16)} {vo:>10} -> {vn:<10} "
+                f"(Δ{dv}) {_fmt_diff_tag('IMPROVED', color)}"
+            )
+
+    if diff_res["metric_rows"]:
+        out.append("")
+        out.append("【全量指标对照表】")
+        out.append(
+            f"  {_pad('工况', 20)} {_pad('指标', 16)} {_pad('基线', 10, 'right')} "
+            f"{_pad('当前', 10, 'right')} {_pad('变化', 11, 'right')}  判定"
+        )
+        out.append("  " + "-" * (width - 2))
+        for r in diff_res["metric_rows"]:
+            vo = _fmt_val(r["old"], r["fmt"], r["unit"])
+            vn = _fmt_val(r["new"], r["fmt"], r["unit"])
+            dv = _fmt_delta(r["delta"], r["unit"])
+            out.append(
+                f"  {_pad(r['case'], 20)} {_pad(r['label'], 16)} {_pad(vo, 10, 'right')} "
+                f"{_pad(vn, 10, 'right')} {_pad(dv, 11, 'right')}  {_fmt_diff_tag(r['verdict'], color)}"
+            )
+
+    if diff_res["only_in_base"] or diff_res["only_in_curr"]:
+        out.append("")
+        if diff_res["only_in_base"]:
+            out.append("  仅基线包含工况: " + ", ".join(diff_res["only_in_base"]))
+        if diff_res["only_in_curr"]:
+            out.append("  仅当前包含工况: " + ", ".join(diff_res["only_in_curr"]))
+
+    out.append(sep)
+    return "\n".join(out) + "\n"
+
+
+def _analyze_target_path(
+    target_path: Path,
+    *,
+    check_5pose: bool = False,
+    decision_speed: float = 7.0,
+) -> tuple[dict[str, Any], Path]:
+    """统一按路径自动路由到单包或整批套包分析，返回 (result, default_report_path)。"""
+    if target_path.is_file() or _resolve_db3_files(target_path):
+        result = analyze_single_bag(target_path, check_5pose=check_5pose, decision_speed=decision_speed)
+        save_target = (target_path.parent if target_path.is_file() else target_path) / "REPORT.txt"
+        return result, save_target
+    if _find_suite_subdirs(target_path):
+        result = analyze_suite_dir(target_path, check_5pose=check_5pose, decision_speed=decision_speed)
+        return result, target_path / "REPORT.txt"
+    result = analyze_single_bag(target_path, check_5pose=check_5pose, decision_speed=decision_speed)
+    save_target = target_path / "REPORT.txt" if target_path.is_dir() else (target_path.parent / "REPORT.txt")
+    return result, save_target
+
+
+def _resolve_target_arg(target_arg: str, repo_root: Path) -> tuple[Optional[Path], bool]:
+    if target_arg == "latest":
+        roots = [repo_root / "bags"]
+        cwd_bags = Path.cwd() / "bags"
+        if cwd_bags.resolve() != (repo_root / "bags").resolve():
+            roots.insert(0, cwd_bags)
+        found = find_latest_target(roots)
+        return found, True
+    p = Path(target_arg)
+    return (p if p.exists() else None), False
+
+
+def _run_diff_cli(argv: Sequence[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="analyze_sentry_bag.py diff",
+        description="对比两次录包/套包的门禁迁移与全部定量指标变化（Before -> After）",
+    )
+    p.add_argument("baseline", help="基线录包/套包路径")
+    p.add_argument("current", nargs="?", default="latest", help="当前录包/套包路径（默认 latest）")
+    p.add_argument("--check-5pose", action="store_true", help="强制启用 5-POSE 卡片对比")
+    p.add_argument("--decision-speed", type=float, default=7.0, help="视觉闭环高速/低速分档阈值 rad/s")
+    p.add_argument("--report", default=None, help="写入纯文本对比报告到指定路径")
+    p.add_argument("--no-color", action="store_true", help="禁用 ANSI 终端着色")
+    args = p.parse_args(argv)
+
+    repo_root = Path(_THIS_DIR).resolve().parents[1]
+    base_path, _ = _resolve_target_arg(args.baseline, repo_root)
+    if base_path is None:
+        sys.stderr.write(f"[ERROR] 基线路径不存在: {args.baseline}\n")
+        return 2
+    curr_path, curr_from_latest = _resolve_target_arg(args.current or "latest", repo_root)
+    if curr_path is None:
+        sys.stderr.write(f"[ERROR] 当前路径不存在或未找到 latest: {args.current}\n")
+        return 2
+    if curr_from_latest:
+        mtime_str = datetime.fromtimestamp(curr_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+        print(f"解析 current=latest -> {curr_path} (修改时间: {mtime_str})")
+    if base_path.resolve() == curr_path.resolve():
+        sys.stderr.write(f"[WARN] baseline 与 current 指向同一路径: {base_path}\n")
+
+    base_res, _ = _analyze_target_path(base_path, check_5pose=args.check_5pose, decision_speed=args.decision_speed)
+    curr_res, _ = _analyze_target_path(curr_path, check_5pose=args.check_5pose, decision_speed=args.decision_speed)
+    diff_res = compare_results(base_res, curr_res)
+
+    use_color = (not args.no_color) and sys.stdout.isatty()
+    sys.stdout.write(render_diff_report(diff_res, color=use_color))
+
+    if args.report is not None:
+        rp = Path(args.report)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(render_diff_report(diff_res, color=False), encoding="utf-8")
+        print(f"已写入纯文本对比报告: {rp}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI 主入口
 # ---------------------------------------------------------------------------
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="哨兵五阶段台架与真视觉闭环统一离线红绿灯分锅诊断工具（默认只读不覆写历史 REPORT.txt）"
+        description="哨兵五阶段台架与真视觉闭环统一离线红绿灯分锅诊断工具（默认只读不覆写历史 REPORT.txt；支持 diff <base> <curr|latest>）"
     )
     p.add_argument(
         "target",
         nargs="?",
         default="latest",
-        help="rosbag2 目录 / .db3 文件 / 单工况目录 / 整批套包目录，或省略/传 latest 自动查找最新包",
+        help="rosbag2 目录 / .db3 文件 / 单工况目录 / 整批套包目录，或省略/传 latest 自动查找最新包（亦可用首参 diff 进入跨版本对比）",
     )
     p.add_argument("--check-5pose", action="store_true", help="强制启用 Stage 2B 5 姿态静态外参验收卡片")
     p.add_argument("--brief", action="store_true", help="精简输出（省略逐包详细卡片明细，保留门禁、总览表与异常汇总）")
@@ -3315,57 +4990,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "diff":
+        return _run_diff_cli(raw_argv[1:])
+
     parser = build_arg_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     repo_root = Path(_THIS_DIR).resolve().parents[1]
     target_arg = args.target or "latest"
-    resolved_from_latest = False
-
-    if target_arg == "latest":
-        roots = [repo_root / "bags"]
-        cwd_bags = Path.cwd() / "bags"
-        if cwd_bags.resolve() != (repo_root / "bags").resolve():
-            roots.insert(0, cwd_bags)
-        found = find_latest_target(roots)
-        if found is None:
+    target_path, resolved_from_latest = _resolve_target_arg(target_arg, repo_root)
+    if target_path is None:
+        if resolved_from_latest:
             sys.stderr.write("[ERROR] 未在 bags/ 下找到任何有效 rosbag 或套包目录。\n")
-            return 2
-        target_path = found
-        resolved_from_latest = True
-    else:
-        target_path = Path(target_arg)
-        if not target_path.exists():
-            sys.stderr.write(f"[ERROR] 路径不存在: {target_path}\n")
-            return 2
+        else:
+            sys.stderr.write(f"[ERROR] 路径不存在: {target_arg}\n")
+        return 2
 
     if resolved_from_latest:
         mtime_str = datetime.fromtimestamp(target_path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
         print(f"解析 latest -> {target_path} (修改时间: {mtime_str})")
 
     # 判断是单包还是整批套包目录（CLI 默认只读不覆写历史 REPORT.txt）
-    if target_path.is_file() or _resolve_db3_files(target_path):
-        result = analyze_single_bag(
-            target_path,
-            check_5pose=args.check_5pose,
-            decision_speed=args.decision_speed,
-        )
-        save_target = (target_path.parent if target_path.is_file() else target_path) / "REPORT.txt"
-    elif _find_suite_subdirs(target_path):
-        result = analyze_suite_dir(
-            target_path,
-            check_5pose=args.check_5pose,
-            decision_speed=args.decision_speed,
-        )
-        save_target = target_path / "REPORT.txt"
-    else:
-        # 空目录或损坏包仍优雅出 ERROR 卡，不崩
-        result = analyze_single_bag(
-            target_path,
-            check_5pose=args.check_5pose,
-            decision_speed=args.decision_speed,
-        )
-        save_target = target_path / "REPORT.txt" if target_path.is_dir() else (target_path.parent / "REPORT.txt")
+    result, save_target = _analyze_target_path(
+        target_path,
+        check_5pose=args.check_5pose,
+        decision_speed=args.decision_speed,
+    )
 
     use_color = (not args.no_color) and sys.stdout.isatty()
     text_term = render_report(result, color=use_color, brief=args.brief)

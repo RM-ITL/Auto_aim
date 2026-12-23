@@ -15,6 +15,7 @@ print_help() {
   run_sentry_bench_suite.sh record [tag]              Stage 3 录 5 轻量话题，Ctrl-C 停录自动分锅
   run_sentry_bench_suite.sh record-5pose [tag]        Stage 2B 录 5 姿态外参包，Ctrl-C 停录自动 --check-5pose
   run_sentry_bench_suite.sh check [latest|<path>] ... 离线红绿灯诊断（默认只读，加 --brief / --save-report）
+  run_sentry_bench_suite.sh diff <base> [curr|latest] 跨版本 Before->After 指标对比（标出退化/改善项）
 
 内置 5 套预设（按联调阶段推荐顺序）:
   imu_quat  (~15s)    Stage 0A 双轴四元数专验（检验 0xB1 ZYX vs Ry·Rz，解锁 Stage 2）
@@ -170,6 +171,10 @@ case "$SUB" in
     else
       exec python3 -s "$ANALYZE_PY" "$@"
     fi
+    ;;
+  diff)
+    shift
+    exec python3 -s "$ANALYZE_PY" diff "$@"
     ;;
   *)
     declare -a SUITE_ITEMS=() EXTRA_OPTS=()

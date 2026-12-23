@@ -1146,6 +1146,509 @@ class TestAnalyzeSentryBagSyntheticFixtures(unittest.TestCase):
         self.assertTrue(any("震荡" in d for d in res_wn["details"]))
         self.assertTrue(any("bullet_speed" in d for d in res_wn["details"]))
 
+    def test_imu_quat_general_math_inversion_equiv_and_so3_guard(self):
+        """通用数学反演：覆盖 90°/180° SO(3) 轴系旋转、欧拉乱序、异源 Δψ₀ 及非群同构翻号警告。"""
+        y = np.radians(np.concatenate([np.full(50, 35.0), np.full(50, 35.0), np.full(50, -35.0), np.full(50, -35.0)]))
+        p = np.radians(np.concatenate([np.full(50, 10.0), np.full(50, -10.0), np.full(50, -10.0), np.full(50, 10.0)]))
+        R_true = rotmat_zyx(y, p)
+        qw, qx, qy, qz = _rotmat_to_quat_wxyz(R_true)
+
+        # 1) 复现 162719: R_meas = Rz(+y)·Rx(+p) (IMU 绕 Z 差 90°，Pitch 串到 Roll) -> SO(3) Rz(+90°) 相似变换 (+w, -y, +x, +z)
+        R_162719 = np.einsum("nij,njk->nik", asb._axis_rotmat("z", y), asb._axis_rotmat("x", p))
+        w1, x1, y1, z1 = _rotmat_to_quat_wxyz(R_162719)
+        r1 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": w1, "qx": x1, "qy": y1, "qz": z1})
+        self.assertEqual(r1["status"], "FAIL")
+        self.assertEqual(r1["metrics"]["diagnosis"], "so3_frame_rotation")
+        self.assertIn("(+w, -y, +x, +z)", r1["metrics"]["fix_hint"])
+        # 轴耦合斜率应一眼看出标量 pitch 串到四元数 roll
+        self.assertAlmostEqual(r1["metrics"]["axis_coupling"]["d_dpitch"][2], 1.0, places=1)
+
+        # 2) 复现 171405: 实测 q_meas = (+w, -x, -y, +z)（平地 roll=0 时与 Pitch 反号等价于 Rz(180°)）
+        r2 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": qw, "qx": -qx, "qy": -qy, "qz": qz})
+        self.assertEqual(r2["status"], "FAIL")
+        self.assertEqual(r2["metrics"]["diagnosis"], "pitch_sign_flipped")
+        self.assertIn("(+w, -x, -y, +z)", r2["metrics"]["fix_hint"])
+
+        # 2b) 90° 绕 X 轴安装差 Rx(+90°) 相似变换 -> 命中 so3_frame_rotation 并给精确 SO(3) 公式
+        R_rx90 = asb._axis_rotmat("x", np.full(1, math.radians(-90.0)))[0]
+        R_meas_rx = np.einsum("ij,njk,lk->nil", R_rx90, R_true, R_rx90)
+        w2b, x2b, y2b, z2b = _rotmat_to_quat_wxyz(R_meas_rx)
+        r2b = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": w2b, "qx": x2b, "qy": y2b, "qz": z2b})
+        self.assertEqual(r2b["status"], "FAIL")
+        self.assertEqual(r2b["metrics"]["diagnosis"], "so3_frame_rotation")
+        self.assertIn("(+w, +x, -z, +y)", r2b["metrics"]["fix_hint"])
+
+        # 3) 复现 165345: 欧拉传参顺序错乱 Rx(+pitch)·Rz(+yaw)（左右因子对调，非 SO(3) 相似变换）-> 命中 euler_order_or_axis_mismatch 且附 Roll 复核警示
+        R_perm = np.einsum("nij,njk->nik", asb._axis_rotmat("x", p), asb._axis_rotmat("z", y))
+        w3, x3, y3, z3 = _rotmat_to_quat_wxyz(R_perm)
+        r3 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": w3, "qx": x3, "qy": y3, "qz": z3})
+        self.assertEqual(r3["status"], "FAIL")
+        self.assertEqual(r3["metrics"]["diagnosis"], "euler_order_or_axis_mismatch")
+        self.assertIn("Rx(+pitch)", r3["summary"])
+        self.assertIn("垫轮", r3["metrics"]["fix_hint"])
+        self.assertIn("Roll", r3["metrics"]["fix_hint"])
+
+        # 4) 异源编码器 + IMU 绕 Z 差 90° + 任意上电航向零偏 Δψ₀=+27° -> 命中 so3_rot_plus_yaw_offset
+        R_off90 = np.einsum("nij,njk->nik", asb._axis_rotmat("z", y + math.radians(27.0)), asb._axis_rotmat("x", p))
+        w4, x4, y4, z4 = _rotmat_to_quat_wxyz(R_off90)
+        r4 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": w4, "qx": x4, "qy": y4, "qz": z4})
+        self.assertEqual(r4["status"], "FAIL")
+        self.assertEqual(r4["metrics"]["diagnosis"], "so3_rot_plus_yaw_offset")
+        self.assertIn("(+w, -y, +x, +z)", r4["metrics"]["fix_hint"])
+
+        # 5) 单分量镜像翻号 qy -> -qy（加 3° 真实 roll 防平地退化）-> 命中 so3_frame_rotation_conj 且必带垫轮 Roll 极性警示
+        R_with_roll = rotmat_zyx(y, p, np.radians(np.full_like(y, 3.0)))
+        wr, xr, yr, zr = _rotmat_to_quat_wxyz(R_with_roll)
+        r5 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": wr, "qx": xr, "qy": -yr, "qz": zr})
+        self.assertEqual(r5["status"], "FAIL")
+        self.assertEqual(r5["metrics"]["diagnosis"], "so3_frame_rotation_conj")
+        self.assertIn("垫轮", r5["metrics"]["fix_hint"])
+        self.assertIn("Roll", r5["metrics"]["fix_hint"])
+
+        # 6) 原生重力对齐 AHRS 体轴竖装右乘偏置 R_meas = R_zyx @ Rz(+90°) -> 命中 so3_body_right_rotation
+        R_z90 = asb._axis_rotmat("z", np.full(1, math.radians(90.0)))[0]
+        R_body_right = np.einsum("nij,jk->nik", R_true, R_z90)
+        w6, x6, y6, z6 = _rotmat_to_quat_wxyz(R_body_right)
+        r6 = asb.analyze_imu_quat({"yaw": y, "pitch": p, "qw": w6, "qx": x6, "qy": y6, "qz": z6})
+        self.assertEqual(r6["status"], "FAIL")
+        self.assertEqual(r6["metrics"]["diagnosis"], "so3_body_right_rotation")
+        self.assertIn("右乘", r6["metrics"]["fix_hint"])
+
+    def test_link_bridge_status_delta_vs_instant_flags_and_restart(self):
+        """[LINK] 严格区分单调计数器包内增量、历史基线 INFO、瞬时超时位与中途重启回零。"""
+        t = np.arange(0.0, 2.0, 0.004)
+        st = {"t": t, "yaw": np.zeros_like(t), "pitch": np.zeros_like(t), "yaw_vel": np.zeros_like(t), "pitch_vel": np.zeros_like(t)}
+
+        def _mk(tx_drop=0, crc_fail=0, sessions=1, tf=0, online=True, degraded=False):
+            return {
+                "online": online,
+                "degraded": degraded,
+                "sessions": sessions,
+                "crc_fail": crc_fail,
+                "tx_drop": tx_drop,
+                "tx_stall": 0,
+                "overflow": 0,
+                "slides": 0,
+                "invalid_payload": 0,
+                "len_mismatch": 0,
+                "peer_lost": 0,
+                "peer_reset": 0,
+                "current_timeout_flags": tf,
+            }
+
+        # 1) 复现 162719: 历史 tx_drop=3369 恒定不变 + sessions=2 恒定 -> PASS 且提示历史累计非零
+        res_hist = asb.analyze_link(st, [_mk(tx_drop=3369, sessions=2), _mk(tx_drop=3369, sessions=2), _mk(tx_drop=3369, sessions=2)])
+        self.assertEqual(res_hist["status"], "PASS")
+        self.assertEqual(res_hist["metrics"]["bridge"]["tx_drop"], 0)
+        self.assertEqual(res_hist["metrics"]["bridge"]["tx_drop_baseline"], 3369)
+        self.assertTrue(any("历史累计非零" in d for d in res_hist["details"]))
+
+        # 2) 包内实际新增 Δtx_drop=+2 -> FAIL
+        res_inc = asb.analyze_link(st, [_mk(tx_drop=3369), _mk(tx_drop=3371)])
+        self.assertEqual(res_inc["status"], "FAIL")
+        self.assertEqual(res_inc["metrics"]["bridge"]["tx_drop"], 2)
+
+        # 3) 包内中途重启计数器回零 (10 -> 0) -> FAIL
+        res_rst = asb.analyze_link(st, [_mk(tx_drop=10), _mk(tx_drop=0)])
+        self.assertEqual(res_rst["status"], "FAIL")
+        self.assertTrue(res_rst["metrics"]["bridge"]["counter_restarted"])
+
+        # 4) 瞬时位 current_timeout_flags 全程 0x04 -> 必须报 WARN（不可因 last-first=0 漏报）
+        res_tf = asb.analyze_link(st, [_mk(tf=0x04), _mk(tf=0x04)])
+        self.assertEqual(res_tf["status"], "WARN")
+        self.assertEqual(res_tf["metrics"]["bridge"]["current_timeout_flags"], 0x04)
+
+    def test_yaw_first_principles_step_stuck_micro_deadzone_sine_lag_and_spin_collapse(self):
+        """复现 173133 四大新病：单边过冲卡滞+限速、微步大死区、正弦 172ms 滞后、spin 0.22x 塌缩。"""
+        dt = 0.004
+        # 1) 03_step_yaw: 限速 vmax≈1.5 rad/s + 正向过冲 +2.3° 卡死不回拉
+        st_t = np.arange(0.0, 8.0, dt)
+        ct = np.arange(0.0, 8.0, 0.01)
+        cmd_y = np.where((ct >= 1.5) & (ct < 4.5), math.radians(15.0), 0.0)
+        fb_y = np.zeros_like(st_t)
+        for i, ti in enumerate(st_t):
+            if ti < 1.5:
+                fb_y[i] = 0.0
+            elif ti < 4.5:
+                tau = ti - 1.5
+                # 1.4 rad/s 慢爬到 +17.3° 后卡死在 +17.3°（残差 +2.3°）
+                fb_y[i] = min(math.radians(17.3), 1.4 * tau)
+            else:
+                tau = ti - 4.5
+                fb_y[i] = max(math.radians(0.45), math.radians(17.3) - 1.4 * tau)
+        fb_yv = np.gradient(fb_y, dt)
+        r_step = asb.analyze_yaw(
+            {"t": st_t, "yaw": fb_y, "yaw_vel": fb_yv, "pitch": np.zeros_like(st_t), "pitch_vel": np.zeros_like(st_t)},
+            {"t": ct, "control": np.ones(len(ct), dtype=bool), "yaw": cmd_y, "yaw_vel": np.zeros_like(ct), "pitch": np.zeros_like(ct), "pitch_vel": np.zeros_like(ct)},
+        )
+        self.assertEqual(r_step["status"], "FAIL")
+        self.assertIn("step", r_step["metrics"])
+        self.assertEqual(r_step["metrics"]["step"]["status"], "FAIL")
+        self.assertGreaterEqual(r_step["metrics"]["step"]["stuck_overshoot_hits"], 1)
+        self.assertLess(r_step["metrics"]["step"]["min_peak_vel_rads"], 2.0)
+        self.assertTrue(any("过冲不回拉" in d for d in r_step["details"]))
+
+        # 2) 04_micro_step_yaw: 4.0° 跨度指令仅动 0.67° (0.17x 死区) -> FAIL
+        cfg_ms = BenchConfig(mode="micro_step", axis="yaw", duration_s=16.0, hold_sec=1.5)
+        gen_ms = TrajectoryGenerator(cfg_ms, 0.0, 0.0)
+        st_t2 = np.arange(0.0, 16.0, dt)
+        ct2 = np.arange(0.0, 16.0, 0.01)
+        cy_ms = np.array([gen_ms.sample(float(t)).yaw for t in ct2])
+        fy_ms = np.array([0.17 * gen_ms.sample(float(t)).yaw for t in st_t2])
+        r_ms = asb.analyze_yaw(
+            {"t": st_t2, "yaw": fy_ms, "yaw_vel": np.gradient(fy_ms, dt), "pitch": np.zeros_like(st_t2), "pitch_vel": np.zeros_like(st_t2)},
+            {"t": ct2, "control": np.ones(len(ct2), dtype=bool), "yaw": cy_ms, "yaw_vel": np.zeros_like(ct2), "pitch": np.zeros_like(ct2), "pitch_vel": np.zeros_like(ct2)},
+        )
+        self.assertEqual(r_ms["status"], "FAIL")
+        self.assertIn("micro_step", r_ms["metrics"])
+        self.assertEqual(r_ms["metrics"]["micro_step"]["status"], "FAIL")
+        self.assertLess(r_ms["metrics"]["micro_step"]["span_ratio"], 0.25)
+
+        # 3) 06_sine_yaw_0p5hz: +172 ms 滞后 -> FAIL
+        st_t3 = np.arange(0.0, 12.0, dt)
+        ct3 = np.arange(0.0, 12.0, 0.01)
+        w = 2.0 * math.pi * 0.5
+        amp = math.radians(15.0)
+        cy_sn = amp * np.sin(w * ct3)
+        fy_sn = amp * np.sin(w * (st_t3 - 0.172))
+        r_sn = asb.analyze_yaw(
+            {"t": st_t3, "yaw": fy_sn, "yaw_vel": np.gradient(fy_sn, dt), "pitch": np.zeros_like(st_t3), "pitch_vel": np.zeros_like(st_t3)},
+            {"t": ct3, "control": np.ones(len(ct3), dtype=bool), "yaw": cy_sn, "yaw_vel": np.zeros_like(ct3), "pitch": np.zeros_like(ct3), "pitch_vel": np.zeros_like(ct3)},
+        )
+        self.assertEqual(r_sn["status"], "FAIL")
+        self.assertIn("sine", r_sn["metrics"])
+        self.assertAlmostEqual(r_sn["metrics"]["sine"]["lag_ms"], 172.0, delta=3.0)
+
+        # 4) 09_spin_6rads: 幅值塌缩 0.22x（无反刹双峰 + 注入 1 帧单点毛刺），绝不能假 PASS！
+        cfg_sp = BenchConfig(mode="spin", axis="yaw", spin_omega=6.0, duration_s=10.0)
+        gen_sp = TrajectoryGenerator(cfg_sp, 0.0, 0.0)
+        st_t4 = np.arange(0.0, 10.0, dt)
+        ct4 = np.arange(0.0, 10.0, 0.01)
+        cy_sp = np.array([gen_sp.sample(float(t)).yaw for t in ct4])
+        fy_sp = np.array([0.22 * gen_sp.sample(max(0.0, float(t) - 0.08)).yaw for t in st_t4])
+        fy_sp[len(fy_sp) // 2] += math.radians(8.0)  # 单点毛刺不得掩盖 P95-P5 塌缩
+        r_sp = asb.analyze_yaw(
+            {"t": st_t4, "yaw": fy_sp, "yaw_vel": np.gradient(fy_sp, dt), "pitch": np.zeros_like(st_t4), "pitch_vel": np.zeros_like(st_t4)},
+            {"t": ct4, "control": np.ones(len(ct4), dtype=bool), "yaw": cy_sp, "yaw_vel": np.zeros_like(ct4), "pitch": np.zeros_like(ct4), "pitch_vel": np.zeros_like(ct4)},
+        )
+        self.assertEqual(r_sp["status"], "FAIL")
+        self.assertIn("spin_track", r_sp["metrics"])
+        self.assertEqual(r_sp["metrics"]["spin_track"]["status"], "FAIL")
+        self.assertLess(r_sp["metrics"]["spin_track"]["p95_ratio"], 0.35)
+        self.assertNotIn("step", r_sp["metrics"])  # spin 不得误触发大阶跃
+
+    def test_pitch_micro_step_deadzone_detection(self):
+        """公共微阶跃检测器同时覆盖 Pitch：健康 0.95x PASS vs 死区 0.30x FAIL。"""
+        dt = 0.004
+        cfg_pm = BenchConfig(mode="micro_step", axis="pitch", duration_s=16.0, hold_sec=1.5)
+        gen_pm = TrajectoryGenerator(cfg_pm, 0.0, 0.0)
+        st_t = np.arange(0.0, 16.0, dt)
+        ct = np.arange(0.0, 16.0, 0.01)
+        cp = np.array([gen_pm.sample(float(t)).pitch for t in ct])
+        fp_bad = np.array([0.30 * gen_pm.sample(float(t)).pitch for t in st_t])
+        r_bad = asb.analyze_pitch(
+            {"t": st_t, "yaw": np.zeros_like(st_t), "yaw_vel": np.zeros_like(st_t), "pitch": fp_bad, "pitch_vel": np.gradient(fp_bad, dt)},
+            {"t": ct, "control": np.ones(len(ct), dtype=bool), "yaw": np.zeros_like(ct), "yaw_vel": np.zeros_like(ct), "pitch": cp, "pitch_vel": np.zeros_like(ct)},
+        )
+        self.assertEqual(r_bad["status"], "FAIL")
+        self.assertIn("micro_step", r_bad["metrics"])
+        self.assertEqual(r_bad["metrics"]["micro_step"]["status"], "FAIL")
+
+    def test_5pose_los_local_frame_sensitivity_attribution(self):
+        """5-POSE 在目标视线局部系做无量纲角灵敏度归因（与世界系 +X 上电航向无关，且不混入时间偏移）。"""
+        t = np.linspace(0.0, 10.0, 200)
+        # 5 个双轴停稳姿态（每段 40 帧）
+        y = np.radians(np.repeat([0.0, 15.0, -15.0, 0.0, 0.0], 40))
+        p = np.radians(np.repeat([0.0, 0.0, 0.0, 6.0, -6.0], 40))
+        pose = {"t": t, "yaw": y, "pitch": p, "yaw_vel": np.zeros_like(t), "pitch_vel": np.zeros_like(t), "source": "/gimbal/state"}
+
+        # 故意把靶板摆在世界系 +Y 方向 (0, 3.0, 0)，验证局部系完全不受上电航向影响！
+        D = 3.0
+        p0 = np.array([0.0, D, 0.0])
+        e_lat = np.array([-1.0, 0.0, 0.0])  # u_z x (0,1,0) = (-1,0,0)
+        e_vert = np.array([0.0, 0.0, 1.0])
+
+        # 1) Yaw 反号: δ_lat = -2 * D * Δψ -> J11 ≈ -2.0
+        pts_yflip = p0 + np.outer(-2.0 * D * y, e_lat)
+        r_yf = asb.analyze_5pose({"t": t, "x": pts_yflip[:, 0], "y": pts_yflip[:, 1], "z": pts_yflip[:, 2]}, pose)
+        self.assertEqual(r_yf["status"], "FAIL")
+        sens_yf = r_yf["metrics"]["sensitivity"]
+        self.assertAlmostEqual(sens_yf["J"][0][0], -2.0, delta=0.1)
+        self.assertTrue(any("Yaw 轴旋转极性疑似反号" in h for h in sens_yf["hints"]))
+        self.assertFalse(any("时间偏移" in d for d in r_yf["details"]))
+
+        # 2) 光轴 Roll 偏角 12° -> 反对称 J12 ≈ +sin(12°), J21 ≈ -sin(12°)
+        s12 = math.sin(math.radians(12.0))
+        pts_roll = p0 + np.outer(D * s12 * (-p), e_lat) + np.outer(-D * s12 * y, e_vert)
+        r_rl = asb.analyze_5pose({"t": t, "x": pts_roll[:, 0], "y": pts_roll[:, 1], "z": pts_roll[:, 2]}, pose)
+        self.assertEqual(r_rl["status"], "FAIL")
+        sens_rl = r_rl["metrics"]["sensitivity"]
+        self.assertTrue(any("光轴Roll偏角" in h for h in sens_rl["hints"]))
+
+        # 3) 焦距/杆臂比例偏差 0.15 -> 对角比例灵敏度提示
+        pts_sc = p0 + np.outer(0.15 * D * y, e_lat) + np.outer(0.15 * D * (-p), e_vert)
+        r_sc = asb.analyze_5pose({"t": t, "x": pts_sc[:, 0], "y": pts_sc[:, 1], "z": pts_sc[:, 2]}, pose)
+        self.assertEqual(r_sc["status"], "FAIL")
+        sens_sc = r_sc["metrics"]["sensitivity"]
+        self.assertTrue(any("焦距" in h for h in sens_sc["hints"]))
+
+    def test_diff_compare_results_and_cli_compat(self):
+        """跨版本 diff：准确标记 IMPROVED / REGRESSION，INCONCLUSIVE 不误判改善，CLI 首参分发兼容旧用法。"""
+        base_suite = {
+            "is_suite": True,
+            "path": "/tmp/base_1222",
+            "agg_cards": {"LINK": "PASS", "IMU-Q": "FAIL", "PITCH": "FAIL", "YAW": "FAIL"},
+            "cases": [
+                {
+                    "name": "01_imu_quat",
+                    "canon_name": "imu_quat",
+                    "cards": {"IMU-Q": {"status": "FAIL", "metrics": {"e_zyx_mean_deg": 6.94, "e_zyx_max_deg": 9.73}}},
+                },
+                {
+                    "name": "05_step_pitch",
+                    "canon_name": "step_pitch",
+                    "cards": {"PITCH": {"status": "FAIL", "metrics": {"worst_t90_s": 2.84, "worst_stall_ms": 824.0}}},
+                },
+                {
+                    "name": "06_sine_yaw_0p5hz_ff0",
+                    "canon_name": "sine_yaw_0p5hz_ff0",
+                    "cards": {"YAW": {"status": "PASS", "metrics": {"sine": {"lag_ms": 58.0, "gain": 1.00, "thd_pct": 0.8}}}},
+                },
+                {
+                    "name": "09_spin_6rads_ff0",
+                    "canon_name": "spin_6rads_ff0",
+                    "cards": {"YAW": {"status": "FAIL", "metrics": {"spin_track": {"eff_ratio": 0.85, "xcorr_lag_ms": 52.0}}}},
+                },
+            ],
+        }
+        curr_suite = {
+            "is_suite": True,
+            "path": "/tmp/curr_173133",
+            "agg_cards": {"LINK": "PASS", "IMU-Q": "PASS", "PITCH": "FAIL", "YAW": "FAIL"},
+            "cases": [
+                {
+                    "name": "01_imu_quat",
+                    "canon_name": "imu_quat",
+                    "cards": {"IMU-Q": {"status": "PASS", "metrics": {"e_zyx_mean_deg": 0.44, "e_zyx_max_deg": 0.84}}},
+                },
+                {
+                    "name": "05_step_pitch",
+                    "canon_name": "step_pitch",
+                    "cards": {"PITCH": {"status": "FAIL", "metrics": {"worst_t90_s": 0.69, "worst_stall_ms": 156.0}}},
+                },
+                {
+                    "name": "06_sine_yaw_0p5hz_ff0",
+                    "canon_name": "sine_yaw_0p5hz_ff0",
+                    "cards": {"YAW": {"status": "FAIL", "metrics": {"sine": {"lag_ms": 172.0, "gain": 1.04, "thd_pct": 1.2}}}},
+                },
+                {
+                    "name": "09_spin_6rads_ff0",
+                    "canon_name": "spin_6rads_ff0",
+                    "cards": {"YAW": {"status": "FAIL", "metrics": {"spin_track": {"eff_ratio": 0.22, "xcorr_lag_ms": 160.0}}}},
+                },
+            ],
+        }
+        diff = asb.compare_results(base_suite, curr_suite)
+        gate_map = {g["label"]: g for g in diff["gate_changes"]}
+        self.assertEqual(gate_map["Stage 0A 链路与四元数"]["verdict"], "IMPROVED")
+        reg_keys = {r["key"] for r in diff["regressions"]}
+        imp_keys = {r["key"] for r in diff["improvements"]}
+        self.assertIn("y_sine_lag", reg_keys)
+        self.assertIn("y_spin_ratio", reg_keys)
+        self.assertIn("imu_zyx_mean", imp_keys)
+        self.assertIn("p_t90", imp_keys)
+        self.assertIn("p_stall", imp_keys)
+        # FAIL -> INCONCLUSIVE 不得误判 IMPROVED
+        self.assertEqual(asb._judge_status_change("FAIL", "INCONCLUSIVE"), "CHANGED")
+
+        txt = asb.render_diff_report(diff, color=False)
+        self.assertIn("【退化项 REGRESSION", txt)
+        self.assertIn("【改善项 IMPROVED】", txt)
+        self.assertIn("172.0ms", txt)
+        self.assertIn("0.22x", txt)
+        # CLI 路径不存在时返回 2（不崩、不干扰默认模式）
+        self.assertEqual(asb.main(["diff", "/nonexistent_base_xyz", "/nonexistent_curr_xyz"]), 2)
+
+        # inf -> finite (IMPROVED) 与 finite -> inf (REGRESSION) 不被静默丢弃
+        base_inf = {
+            "is_suite": False,
+            "name": "05_step_pitch",
+            "path": "/tmp/base_inf",
+            "cards": {
+                "PITCH": {"status": "FAIL", "metrics": {"worst_t90_s": math.inf}},
+                "YAW": {"status": "PASS", "metrics": {"step": {"worst_t90_s": 0.09, "min_peak_vel_rads": 4.5, "worst_tail_err_abs_deg": 0.2}}},
+            },
+        }
+        curr_inf = {
+            "is_suite": False,
+            "name": "05_step_pitch",
+            "path": "/tmp/curr_inf",
+            "cards": {
+                "PITCH": {"status": "FAIL", "metrics": {"worst_t90_s": 0.69}},
+                "YAW": {"status": "FAIL", "metrics": {"step": {"worst_t90_s": math.inf, "min_peak_vel_rads": 1.2, "worst_tail_err_abs_deg": 2.1}}},
+            },
+        }
+        d_inf = asb.compare_results(base_inf, curr_inf)
+        self.assertIn("p_t90", {r["key"] for r in d_inf["improvements"]})
+        self.assertIn("y_step_t90", {r["key"] for r in d_inf["regressions"]})
+        txt_inf = asb.render_diff_report(d_inf, color=False)
+        self.assertIn("inf -> 0.69s", txt_inf)
+        self.assertIn("0.09s -> inf", txt_inf)
+
+        # 套包 vs 单工况子目录混传：按 canonical 名精准匹配且顶部 gate_changes 同步按该子工况对比
+        # 构造套包整体 Stage 0B=FAIL（因 step_pitch FAIL），但内部 06_sine_yaw_0p5hz_ff0 为 PASS，diff 同名健康子工况必报 SAME
+        single_sine_ok = {
+            "is_suite": False,
+            "name": "06_sine_yaw_0p5hz_ff0",
+            "path": "/tmp/06_sine_yaw_0p5hz_ff0",
+            "cards": {"YAW": {"status": "PASS", "metrics": {"sine": {"lag_ms": 20.0, "gain": 1.00, "thd_pct": 1.0}}}},
+        }
+        d_mix_ok = asb.compare_results(base_suite, single_sine_ok)
+        g_mix_ok = {g["label"]: g for g in d_mix_ok["gate_changes"]}
+        self.assertEqual(g_mix_ok["Stage 0B 电控闭环"]["verdict"], "SAME")
+        self.assertEqual(g_mix_ok["Stage 0B 电控闭环"]["old"], "PASS")
+        self.assertEqual(g_mix_ok["Stage 0B 电控闭环"]["new"], "PASS")
+
+        single_pitch = {
+            "is_suite": False,
+            "name": "03_step_pitch",
+            "path": "/tmp/03_step_pitch",
+            "cards": {"PITCH": {"status": "FAIL", "metrics": {"worst_t90_s": 0.69, "worst_stall_ms": 156.0}}},
+        }
+        d_mix = asb.compare_results(base_suite, single_pitch)
+        mix_keys = {r["key"] for r in d_mix["metric_rows"]}
+        self.assertIn("p_t90", mix_keys)
+        self.assertNotIn("imu_zyx_mean", mix_keys)
+        self.assertEqual(d_mix["regressions"], [])
+
+    def test_online_imu_quat_classifier_thresholds_and_latch_reset(self):
+        """P1-2: 在线 [IMU-Q] 静倾阈值 5° 对齐离线、Ry·Rz+静倾不误降级、跨工况锁存完整清零。"""
+        import sentry_gimbal_bench as sgb
+
+        y_r = math.radians(35.0)
+        p_r = math.radians(10.0)
+        # 1) Ry·Rz + 同号 +3.5° 静倾 -> 必须判 rev（FAIL），绝不降级 tilt（WARN）
+        R_rev_tilt = rotmat_rev_yz(y_r, p_r) @ asb._axis_rotmat("x", np.array([math.radians(3.5)]))[0]
+        w, x, y, z = [float(a[0]) for a in _rotmat_to_quat_wxyz(R_rev_tilt[None, :, :])]
+        kind, *_ = sgb._classify_online_imu_quat(y_r, p_r, w, x, y, z)
+        self.assertEqual(kind, "rev")
+
+        # 2) 纯 6.0° 歪装 -> 必须判 mismatch（FAIL），绝不降级 tilt（WARN）
+        R_roll6 = rotmat_zyx(y_r, p_r, math.radians(6.0))
+        w2, x2, y2, z2 = [float(a[0]) for a in _rotmat_to_quat_wxyz(R_roll6[None, :, :])]
+        kind2, *_ = sgb._classify_online_imu_quat(y_r, p_r, w2, x2, y2, z2)
+        self.assertEqual(kind2, "mismatch")
+
+        # 3) 3.8° 合法底座静倾 -> tilt (WARN)；0° -> ok
+        R_roll38 = rotmat_zyx(y_r, p_r, math.radians(3.8))
+        w3, x3, y3, z3 = [float(a[0]) for a in _rotmat_to_quat_wxyz(R_roll38[None, :, :])]
+        self.assertEqual(sgb._classify_online_imu_quat(y_r, p_r, w3, x3, y3, z3)[0], "tilt")
+        R_ok = rotmat_zyx(y_r, p_r, 0.0)
+        w4, x4, y4, z4 = [float(a[0]) for a in _rotmat_to_quat_wxyz(R_ok[None, :, :])]
+        self.assertEqual(sgb._classify_online_imu_quat(y_r, p_r, w4, x4, y4, z4)[0], "ok")
+
+        # 4) BenchNode.reset_case_stats() 必须清空全部锁存与 worst 状态，防止跨工况串扰
+        class _DummyBase:
+            def __init__(self, _name):
+                pass
+            def create_subscription(self, *args, **kwargs):
+                return None
+
+        BenchCls = sgb._make_bench_node_class(None, _DummyBase, None, None, None, (object, object, object))
+        node = BenchCls("/gimbal/state", "/gimbal/cmd", "/gimbal/debug")
+        node.imu_quat_alert_latched = True
+        node.imu_quat_mismatch_latched = True
+        node.imu_quat_tilt_latched = True
+        node.imu_quat_worst_zyx_deg = 9.5
+        node.imu_quat_last_rev_deg = 0.2
+        node.imu_quat_worst_deroll_deg = 8.1
+        node.reset_case_stats()
+        self.assertFalse(node.imu_quat_alert_latched)
+        self.assertFalse(node.imu_quat_mismatch_latched)
+        self.assertFalse(node.imu_quat_tilt_latched)
+        self.assertEqual(node.imu_quat_worst_zyx_deg, 0.0)
+        self.assertEqual(node.imu_quat_worst_deroll_deg, 0.0)
+
+    def test_yaw_step_pi_boundary_and_micro_step_dropout_resilience(self):
+        """P2-3 & P2-4: Yaw 大阶跃在 ±π 交界抖动不吞事件；微阶跃中间缺帧跳过档位不失步假 FAIL。"""
+        dt = 0.004
+        # 1) P2-3: 起始在 ±179.95° 对半抖动，跳到 -165°（正向 +15° 跨 ±π 最短弧）
+        st_t = np.arange(0.0, 5.0, dt)
+        ct = np.arange(0.0, 5.0, 0.01)
+        cmd_y = np.where(ct < 1.5, math.radians(179.95), math.radians(-165.0))
+        fb_y = np.zeros_like(st_t)
+        for idx, ti in enumerate(st_t):
+            if ti < 1.5:
+                fb_y[idx] = math.radians(179.95) if (idx % 2 == 0) else math.radians(-179.95)
+            else:
+                tau = ti - 1.5
+                prog = 1.0 - math.exp(-tau / 0.04)
+                fb_y[idx] = wrap_pi(math.radians(179.95) + math.radians(15.0) * prog)
+        r_pi = asb.analyze_yaw(
+            {"t": st_t, "yaw": fb_y, "yaw_vel": np.gradient(np.unwrap(fb_y), dt), "pitch": np.zeros_like(st_t), "pitch_vel": np.zeros_like(st_t)},
+            {"t": ct, "control": np.ones(len(ct), dtype=bool), "yaw": cmd_y, "yaw_vel": np.zeros_like(ct), "pitch": np.zeros_like(ct), "pitch_vel": np.zeros_like(ct)},
+        )
+        self.assertIn("step", r_pi["metrics"])
+        self.assertEqual(r_pi["metrics"]["step"]["status"], "PASS")
+        self.assertLess(r_pi["metrics"]["step"]["worst_t90_s"], 0.15)
+
+        # 2) P2-4: 微阶跃 1.00x 完美跟踪 + 中间某档缺 0.35s 状态帧 -> 仍必须 PASS 且跨度比 ≈ 1.00x
+        cfg_ms = BenchConfig(mode="micro_step", axis="yaw", duration_s=16.0, hold_sec=1.5)
+        gen_ms = TrajectoryGenerator(cfg_ms, 0.0, 0.0)
+        st_t2 = np.arange(0.0, 16.0, dt)
+        ct2 = np.arange(0.0, 16.0, 0.01)
+        cy_ms = np.array([gen_ms.sample(float(t)).yaw for t in ct2])
+        # 在 t ∈ [6.65, 7.05] 丢掉状态帧（触发第 4 档被 continue 跳过）
+        keep_st = ~((st_t2 >= 6.65) & (st_t2 <= 7.05))
+        st_t2_drop = st_t2[keep_st]
+        fy_ms = np.array([gen_ms.sample(float(t)).yaw for t in st_t2_drop])
+        r_drop = asb.analyze_yaw(
+            {"t": st_t2_drop, "yaw": fy_ms, "yaw_vel": np.zeros_like(fy_ms), "pitch": np.zeros_like(fy_ms), "pitch_vel": np.zeros_like(fy_ms)},
+            {"t": ct2, "control": np.ones(len(ct2), dtype=bool), "yaw": cy_ms, "yaw_vel": np.zeros_like(ct2), "pitch": np.zeros_like(ct2), "pitch_vel": np.zeros_like(ct2)},
+        )
+        self.assertIn("micro_step", r_drop["metrics"])
+        self.assertEqual(r_drop["metrics"]["micro_step"]["status"], "PASS")
+        self.assertAlmostEqual(r_drop["metrics"]["micro_step"]["span_ratio"], 1.0, delta=0.05)
+
+        # 3) P2-A: 前导单帧 NaN 不得触发 RuntimeWarning 或通过 np.unwrap cumsum 毒化整段微阶跃
+        fy_nan = fy_ms.copy()
+        fy_nan[5] = float("nan")
+        r_nan = asb.analyze_yaw(
+            {"t": st_t2_drop, "yaw": fy_nan, "yaw_vel": np.zeros_like(fy_nan), "pitch": np.zeros_like(fy_nan), "pitch_vel": np.zeros_like(fy_nan)},
+            {"t": ct2, "control": np.ones(len(ct2), dtype=bool), "yaw": cy_ms, "yaw_vel": np.zeros_like(ct2), "pitch": np.zeros_like(ct2), "pitch_vel": np.zeros_like(ct2)},
+        )
+        self.assertIn("micro_step", r_nan["metrics"])
+        self.assertEqual(r_nan["metrics"]["micro_step"]["status"], "PASS")
+        self.assertAlmostEqual(r_nan["metrics"]["micro_step"]["span_ratio"], 1.0, delta=0.05)
+
+        # 4) P2-B: 单向大平移 move_spin（>15° 触发 detrended=True）下，云台冻结必现 0.00x、0.22x 塌缩必现 ~0.22x
+        t_ms = np.arange(0.0, 5.0, dt)
+        ct_ms = np.arange(0.0, 5.0, 0.01)
+        # 5s 单向平移 40° + 2.0 Hz (0.5s 周期) 锯齿换板 ±4.5°
+        def _ms_wave(ta: np.ndarray) -> np.ndarray:
+            ramp = math.radians(8.0) * ta
+            saw = math.radians(9.0) * ((ta % 0.5) / 0.5 - 0.5)
+            return np.array([wrap_pi(float(v)) for v in (ramp + saw)])
+
+        c_ms_w = _ms_wave(ct_ms)
+        f_ms_0 = np.zeros_like(t_ms)
+        r_freeze = asb.analyze_yaw(
+            {"t": t_ms, "yaw": f_ms_0, "yaw_vel": np.zeros_like(t_ms), "pitch": np.zeros_like(t_ms), "pitch_vel": np.zeros_like(t_ms)},
+            {"t": ct_ms, "control": np.ones(len(ct_ms), dtype=bool), "yaw": c_ms_w, "yaw_vel": np.zeros_like(ct_ms), "pitch": np.zeros_like(ct_ms), "pitch_vel": np.zeros_like(ct_ms)},
+        )
+        self.assertIn("spin_track", r_freeze["metrics"])
+        self.assertEqual(r_freeze["metrics"]["spin_track"]["status"], "FAIL")
+        self.assertLess(r_freeze["metrics"]["spin_track"]["eff_ratio"], 0.05)
+
+        f_ms_022 = np.array([wrap_pi(float(0.22 * (math.radians(8.0) * ti + math.radians(9.0) * ((ti % 0.5) / 0.5 - 0.5)))) for ti in t_ms])
+        r_022 = asb.analyze_yaw(
+            {"t": t_ms, "yaw": f_ms_022, "yaw_vel": np.gradient(np.unwrap(f_ms_022), dt), "pitch": np.zeros_like(t_ms), "pitch_vel": np.zeros_like(t_ms)},
+            {"t": ct_ms, "control": np.ones(len(ct_ms), dtype=bool), "yaw": c_ms_w, "yaw_vel": np.zeros_like(ct_ms), "pitch": np.zeros_like(ct_ms), "pitch_vel": np.zeros_like(ct_ms)},
+        )
+        self.assertIn("spin_track", r_022["metrics"])
+        self.assertEqual(r_022["metrics"]["spin_track"]["status"], "FAIL")
+        self.assertAlmostEqual(r_022["metrics"]["spin_track"]["eff_ratio"], 0.22, delta=0.05)
+
 
 class TestMeasureCommLatencyNanRegression(unittest.TestCase):
     def test_wrap_nan_zero_runtime_warning(self):

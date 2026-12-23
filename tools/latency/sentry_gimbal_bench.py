@@ -33,6 +33,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+import numpy as np
+
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -201,6 +203,49 @@ def _stop_bag_record(proc: Optional[subprocess.Popen]) -> None:
                 pass
 
 
+def _classify_online_imu_quat(
+    y_r: float, p_r: float, qw: float, qx: float, qy: float, qz: float
+) -> tuple[str, float, float, float, float]:
+    """在线单帧双轴 [IMU-Q] 分类：返回 (kind, e_zyx, e_rev_eff, e_deroll, r_cur_deg)。
+
+    kind ∈ {'rev', 'mismatch', 'tilt', 'ok'}；严格对齐离线规则：
+      - |roll| > 5.0° 必判 'mismatch'（FAIL），绝不误降级为 'tilt'（WARN）；
+      - 对称计算 Ry·Rz 剥离局部静倾角误差 e_rev_deroll，防止「Ry·Rz + 同号静倾」误降级为 WARN。
+    """
+    R_m = quat_to_rotmat(float(qw), float(qx), float(qy), float(qz))
+    R_zyx = rotmat_zyx(y_r, p_r)
+    R_rev = rotmat_rev_yz(y_r, p_r)
+    e_zyx = float(rotmat_angle_diff_deg(R_m, R_zyx))
+    e_rev = float(rotmat_angle_diff_deg(R_m, R_rev))
+    _, _, r_cur = rotmat_to_zyx_eulers(R_m)
+    r_cur_deg = math.degrees(float(r_cur))
+    e_deroll = float(rotmat_angle_diff_deg(R_m, rotmat_zyx(y_r, p_r, float(r_cur))))
+
+    M_rev = R_rev.T @ R_m
+    r_rev = math.atan2(float(M_rev[2, 1]), float(M_rev[2, 2]))
+    r_rev_deg = math.degrees(r_rev)
+    cr_r, sr_r = math.cos(r_rev), math.sin(r_rev)
+    R_rev_r = R_rev @ np.array(
+        [[1.0, 0.0, 0.0], [0.0, cr_r, -sr_r], [0.0, sr_r, cr_r]], dtype=float
+    )
+    e_rev_deroll = float(rotmat_angle_diff_deg(R_m, R_rev_r))
+
+    is_rev_plain = (e_rev < 1.5) and (e_zyx > 2.5 * e_rev) and (e_zyx >= 2.0)
+    is_rev_tilted = (
+        (e_rev_deroll < 1.5)
+        and (abs(r_rev_deg) <= 5.0)
+        and (e_deroll >= 1.5)
+        and (e_deroll > 1.8 * max(e_rev_deroll, 0.1))
+    )
+    if is_rev_plain or is_rev_tilted:
+        return "rev", e_zyx, min(e_rev, e_rev_deroll), e_deroll, r_cur_deg
+    if e_deroll >= 3.5 or abs(r_cur_deg) > 5.0:
+        return "mismatch", e_zyx, e_rev, e_deroll, r_cur_deg
+    if e_zyx >= 3.5:
+        return "tilt", e_zyx, e_rev, e_deroll, r_cur_deg
+    return "ok", e_zyx, e_rev, e_deroll, r_cur_deg
+
+
 def _make_bench_node_class(rclpy_mod: Any, NodeCls: Any, QoSProfile: Any, ReliabilityPolicy: Any, qos_sensor: Any, msg_cls: tuple):
     Debug, GimbalCmd, GimbalState = msg_cls
 
@@ -229,12 +274,15 @@ def _make_bench_node_class(rclpy_mod: Any, NodeCls: Any, QoSProfile: Any, Reliab
 
             # 在线双轴 [IMU-Q] 实时 P0 拦截状态
             self._imu_hit_streak: int = 0
+            self._imu_mismatch_streak: int = 0
             self._imu_tilt_streak: int = 0
             self._imu_last_alert_mono: float = -1e9
             self.imu_quat_alert_latched: bool = False
+            self.imu_quat_mismatch_latched: bool = False
             self.imu_quat_tilt_latched: bool = False
             self.imu_quat_worst_zyx_deg: float = 0.0
             self.imu_quat_last_rev_deg: float = 0.0
+            self.imu_quat_worst_deroll_deg: float = 0.0
 
             self.state_sub = self.create_subscription(
                 GimbalState,
@@ -254,7 +302,15 @@ def _make_bench_node_class(rclpy_mod: Any, NodeCls: Any, QoSProfile: Any, Reliab
             self.max_rx_gap_s = 0.0
             self.first_rx_mono = 0.0
             self._imu_hit_streak = 0
+            self._imu_mismatch_streak = 0
             self._imu_tilt_streak = 0
+            self._imu_last_alert_mono = -1e9
+            self.imu_quat_alert_latched = False
+            self.imu_quat_mismatch_latched = False
+            self.imu_quat_tilt_latched = False
+            self.imu_quat_worst_zyx_deg = 0.0
+            self.imu_quat_last_rev_deg = 0.0
+            self.imu_quat_worst_deroll_deg = 0.0
 
         def conflict_threshold(self) -> int:
             return 1 if self.publishers_created else 0
@@ -310,13 +366,12 @@ def _make_bench_node_class(rclpy_mod: Any, NodeCls: Any, QoSProfile: Any, Reliab
                 q = msg.orientation
                 qn = math.sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z)
                 if math.isfinite(qn) and qn > 0.5:
-                    R_m = quat_to_rotmat(float(q.w), float(q.x), float(q.y), float(q.z))
-                    e_zyx = float(rotmat_angle_diff_deg(R_m, rotmat_zyx(y_r, p_r)))
-                    e_rev = float(rotmat_angle_diff_deg(R_m, rotmat_rev_yz(y_r, p_r)))
-                    is_rev = (e_rev < 1.5) and (e_zyx > 2.5 * e_rev) and (e_zyx >= 2.0)
-                    is_nonrev_large = (not is_rev) and (e_zyx >= 3.5) and (e_rev >= e_zyx)
-                    if is_rev:
+                    kind, e_zyx, e_rev, e_deroll, r_cur_deg = _classify_online_imu_quat(
+                        y_r, p_r, float(q.w), float(q.x), float(q.y), float(q.z)
+                    )
+                    if kind == "rev":
                         self._imu_hit_streak += 1
+                        self._imu_mismatch_streak = 0
                         self._imu_tilt_streak = 0
                         if e_zyx > self.imu_quat_worst_zyx_deg:
                             self.imu_quat_worst_zyx_deg = e_zyx
@@ -334,21 +389,41 @@ def _make_bench_node_class(rclpy_mod: Any, NodeCls: Any, QoSProfile: Any, Reliab
                                 else:
                                     sys.stderr.write(f"{msg_txt}\n")
                                 sys.stderr.flush()
-                    elif is_nonrev_large:
+                    elif kind == "mismatch":
+                        self._imu_mismatch_streak += 1
+                        self._imu_hit_streak = 0
+                        self._imu_tilt_streak = 0
+                        if e_deroll > self.imu_quat_worst_deroll_deg:
+                            self.imu_quat_worst_deroll_deg = e_deroll
+                        if self._imu_mismatch_streak >= 10:
+                            self.imu_quat_mismatch_latched = True
+                            if now - self._imu_last_alert_mono >= 2.0:
+                                self._imu_last_alert_mono = now
+                                msg_txt = (
+                                    f"[FAIL][IMU-Q] 实时检测到 0xB1 四元数与标量姿态严重失配（非 Ry·Rz 反序），严禁进入手眼标定！"
+                                    f" (扣静roll={r_cur_deg:+.1f}°后残差={e_deroll:.2f}°, ZYX={e_zyx:.2f}°)"
+                                )
+                                if sys.stderr.isatty():
+                                    sys.stderr.write(f"{_RED_BOLD}{msg_txt}{_RESET}\n")
+                                else:
+                                    sys.stderr.write(f"{msg_txt}\n")
+                                sys.stderr.flush()
+                    elif kind == "tilt":
                         self._imu_tilt_streak += 1
                         self._imu_hit_streak = 0
+                        self._imu_mismatch_streak = 0
                         if self._imu_tilt_streak >= 10:
                             self.imu_quat_tilt_latched = True
                             if now - self._imu_last_alert_mono >= 2.0:
                                 self._imu_last_alert_mono = now
                                 msg_txt = (
-                                    f"[WARN][IMU-Q] 实时检测到四元数与标量姿态偏差较大，疑似静态底座倾角或外参异常（非 Ry·Rz 反序）"
-                                    f" (ZYX={e_zyx:.2f}° vs Ry·Rz={e_rev:.2f}°)"
+                                    f"[WARN][IMU-Q] 实时检测到疑似静态底座倾角 (roll≈{r_cur_deg:+.1f}°, ZYX={e_zyx:.2f}° -> 扣roll后 {e_deroll:.2f}°)"
                                 )
                                 sys.stderr.write(f"{msg_txt}\n")
                                 sys.stderr.flush()
                     else:
                         self._imu_hit_streak = 0
+                        self._imu_mismatch_streak = 0
                         self._imu_tilt_streak = 0
 
         def ensure_publishers(self) -> None:
@@ -808,6 +883,11 @@ def _execute_single_case(
             node.get_logger().error(
                 f"[FAIL][IMU-Q] 本次运行已锁存 0xB1 四元数反序 (Ry·Rz) 告警"
                 f"（最差 ZYX={node.imu_quat_worst_zyx_deg:.2f}° vs Ry·Rz={node.imu_quat_last_rev_deg:.2f}°），严禁进入手眼标定！"
+            )
+        elif node.imu_quat_mismatch_latched:
+            node.get_logger().error(
+                f"[FAIL][IMU-Q] 本次运行已锁存 0xB1 四元数严重失配告警"
+                f"（扣静 roll 后最差残差 {node.imu_quat_worst_deroll_deg:.2f}°），请查看下方离线反演公式！"
             )
 
     return exit_code
