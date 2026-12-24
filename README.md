@@ -17,6 +17,7 @@
 | `src/Messages/` | 跨仓共享消息包 `autoaim_msgs`（须与平级 `ITL_SentryNav/src/Messages/` 保持一致） |
 | `src/config/` | 公共基线 `base_common.yaml` 与各车型配置（`sentry.yaml`、`standard3.yaml`、`hero.yaml` 等） |
 | `src/core/` | `app_config`（配置加载/校验）、`auto_aim`（检测/解算/跟踪/规划/火控）、`auto_base`；`auto_buff` 冻结未入主链 |
+| `src/utils/` | 公共基础库 `utils`（数学、日志、弹道与自车速度估计） |
 | `src/io/` | 硬件封装层 `deveice/`（相机/云台/IMU，历史包名勿擅改）与串口通信 `serial/` |
 | `src/model/` | OpenVINO / ONNX 推理权重（`yolov5.xml`、`tiny_resnet.onnx` 等） |
 | `src/node/` | 实车节点包 `pipeline`（`sentry_node`、`standard3_node`、`hero_node`） |
@@ -30,7 +31,7 @@
 
 ### 核心依赖
 - **系统与基础库**：Ubuntu 22.04、ROS 2 Humble、OpenCV、Eigen3、yaml-cpp、fmt、libusb-1.0、OpenVINO 2024.06
-- **可选工具依赖**：`ros-humble-plotjuggler-ros`（曲线分析）、Ceres（手眼标定 `--ba=true`）
+- **可选工具依赖**：`ros-humble-plotjuggler-ros`（曲线分析）、Ceres（手眼标定 `-m=robotworld --ba=true`）
 - **相机 SDK**：
   - **海康 MVS**（默认路径 `/opt/MVS`，当前 `deveice` 构建强依赖）
   - **迈德威视 SDK**（默认路径 `/opt/MindVision`，可选，不存在时自动跳过）
@@ -101,10 +102,10 @@ ros2 run pipeline standard3_node src/config/standard3.yaml --ros-args \
 
 ### 哨兵（默认 `run_mode:=bridge` · 经 `ITL_SentryNav/sentry_bridge`）
 
->`sentry_bridge` 仅负责串口协议桥接，**`sentry_node` 才是相机采集与视觉自瞄主程序**；无相机电控台架脚本 `run_sentry_bench_suite.sh`（激励模式）会代发 `/gimbal/cmd`，须与 `sentry_node` 互斥运行
+> `sentry_bridge` 仅负责串口协议桥接，**`sentry_node` 才是相机采集与视觉自瞄主程序**；无相机电控台架脚本 `run_sentry_bench_suite.sh`（激励模式）会代发 `/gimbal/cmd`，须与 `sentry_node` 互斥运行。
 
 1. **单调自瞄**：
-   - 终端 1（先加载 ROS 2、工作空间与共机 DDS 环境，再启动 `autoaim_debug.launch.py`：
+   - 终端 1（`ITL_SentryNav` 侧；若实机导航仓带后缀如 `ITL_SentryNav_field_*`，可用 `ls -d ../ITL_SentryNav*/scripts/cohost_env.sh` 确认并替换下方路径）先加载 ROS 2、工作空间与共机 DDS 环境，再启动 `autoaim_debug.launch.py`：
 
 ```bash
 cd ../ITL_SentryNav
@@ -146,7 +147,9 @@ python3 -s tools/decision_debug_permit.py
    - 导航共机如需启用「边走边打」自车速度前馈（依赖导航侧 `/odom`，须先实车核验 `odom_yaw_offset_rad`）：
 
 ```bash
-ros2 run pipeline sentry_node src/config/sentry.yaml --ros-args -p enable_self_vel_comp:=true
+# 须先按上方加载 ROS 2、本工作空间与 cohost_env.sh
+ros2 run pipeline sentry_node src/config/sentry.yaml --ros-args \
+  -p enable_self_vel_comp:=true -p odom_yaw_offset_rad:=0.0
 ```
 
 3. **带设备等待的启动脚本与自启服务**：
@@ -175,7 +178,7 @@ bash scripts/start_node.sh pipeline standard3_node
 | `Tracker.enemy_color` | 敌方颜色（`"red"` / `"blue"`，唯一生效真源；建议同步修改 `yolo.enemy_color`） |
 | `Planner.yaw_offset` / `pitch_offset` | 静态机械偏置（deg），静靶微调落点 |
 | `Planner.low_speed_delay_time` / `high_speed_delay_time` | 云台通信+响应预测提前量（s），由延迟工具实测标定 |
-| `Shooter.auto_fire` | 是否允许自瞄自动下发开火指令（调车阶段置 `false`） |
+| `Shooter.auto_fire` | 是否允许自瞄自动下发开火指令（调车阶段置 `false`；当前仅 `standard3.yaml` 为 `false`，`sentry.yaml` / `hero.yaml` 为 `true`） |
 
 > 配置文件启动时会做 schema 强校验（未知键告警、分辨率/主点错配或非法值直接拒启）。
 
@@ -194,11 +197,13 @@ bash scripts/start_node.sh pipeline standard3_node
 | 手眼外参标定 | `ros2 run test_pipeline handeye_calib_node assets/calib_01 -c=src/config/standard3.yaml -m=handeye` | 支持 `handeye` / `robotworld`（OpenCV 参数须用 `=` 连接），校验重投影与 IPPE 二义性 |
 | 平地 Pitch 外参微调 | `python3 -s tools/calib/calibrate_camera_pitch.py --bag <bag_dir> --yaml src/config/standard3.yaml` | 利用平地目标 `/target` 的 `z` 方差反推相机安装 Pitch 残差 |
 
+> 哨兵标定请换用 `src/config/sentry.yaml` 与对应 `--lens=`；纯内参采集设 `pose_source:=none`，手眼采集设 `pose_source:=bridge`（先 `source cohost_env.sh`，勿用 `gimbal` 抢占串口）。
+
 ### 通信压测、延迟标定与哨兵 250 Hz 台架工具链
 
 | 场景 | 命令示例 | 说明 |
 |---|---|---|
-| 普通车串口/前馈测试 | `ros2 run test_pipeline gimbal_comm_test --port /dev/gimbal --baud 921600` | 默认测丢包与 RTT；加 `--mode sine --axis yaw` 会以当前角为中心做 `±10° / 0.5 Hz` 正弦前馈测试 |
+| 普通车串口/前馈测试 | `ros2 run test_pipeline gimbal_comm_test --port /dev/gimbal --baud 921600` | 仅普通车 legacy/v2（哨兵 wire v4 请改用下方 `run_sentry_bench_suite.sh`）；默认测丢包与 RTT，加 `--mode sine --axis yaw` 做 `±10° / 0.5 Hz` 正弦前馈测试 |
 | 图像↔IMU 时间偏移 | `python3 -s tools/latency/measure_image_imu_offset.py` | 标定 `Gimbal.image_imu_offset` |
 | 控制滞后与健康体检 | `python3 -s tools/latency/measure_comm_latency.py --bag <bag_dir> --decision-speed 7.0` | 支持离线 `--bag` 或在线订阅 `/debug`+`/target`，输出滞后与电控健康红绿灯 |
 | 哨兵台架统一入口 | `bash tools/latency/run_sentry_bench_suite.sh <子命令>` | 自动加载 ROS 2 与 `cohost_env.sh`；详见下方常用子命令 |
@@ -249,7 +254,7 @@ source /opt/ros/humble/setup.bash
 source ../ITL_SentryNav/install/local_setup.bash && source install/local_setup.bash
 LATEST_DIR="$(ssh "$REMOTE" "ls -td ${REMOTE_WS}/bags/sentry_bench_* 2>/dev/null | head -n 1")"
 [[ -n "$LATEST_DIR" ]] && rsync -avzP "${REMOTE}:${LATEST_DIR}" bags/remote/
-CASE=02_step_yaw
+CASE=03_step_yaw
 LATEST_LOCAL="$(find "$PWD/bags" -type d -name 'sentry_bench_*' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)"
 META="${LATEST_LOCAL:+${LATEST_LOCAL}/${CASE}/bag/metadata.yaml}"
 [[ -f "$META" ]] || META="$(find "$PWD/bags" -path '*/sentry_bench_*/*/bag/metadata.yaml' -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | cut -d' ' -f2-)"
