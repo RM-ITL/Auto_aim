@@ -68,9 +68,9 @@ bash scripts/ci_local.sh --quick
 ## 3. 实车运行
 
 ### 注意安全
-1. **未标定硬锁**：选中镜头的 `profiles.<lens>` 含 `uncalibrated: true` 时，运行节点强锁 `control=false, fire=false`，完成内参标定并删除该字段后才解锁。
-2. **多层禁火**：无弹调试与新改参联调时务必物理断摩擦轮，并确认配置文件中 `Shooter.auto_fire: false`（哨兵共机联调额外保持禁火许可）。
-3. **哨兵串口独占**：`sentry_node` 默认 `run_mode:=bridge`，`/dev/gimbal` 归 `ITL_SentryNav/sentry_bridge` 独占；联调许可脚本 `tools/decision_debug_permit.py` 严禁与 `sentry_brain` 同机混跑。
+1. **未标定硬锁**：选中镜头的 `profiles.<lens>` 含 `uncalibrated: true` 时（当前 `src/config/sentry.yaml` 默认 `cs016_6mm` 即带此保护），运行节点强锁 `control=false, fire=false`，完成内参标定并删除该字段后才解锁。
+2. **多层禁火**：无弹调试与新改参联调时务必物理断摩擦轮，并确认配置文件中 `Shooter.auto_fire: false`（注意当前 `src/config/sentry.yaml` 默认为 `true`，哨兵侧须同时保持桥端 `allow_fire:=false` 或决策禁火许可）。
+3. **哨兵串口独占**：`sentry_node` 默认 `run_mode:=bridge`，`/dev/gimbal` 归 `ITL_SentryNav/sentry_bridge` 独占；临时许可脚本 `tools/decision_debug_permit.py` 仅用于**导航共机且无 `sentry_brain`** 场景，严禁与 `sentry_brain` 同机混跑。
 
 ### 一次性串口 udev 映射（普通车直连或哨兵桥接机）
 
@@ -78,6 +78,8 @@ bash scripts/ci_local.sh --quick
 sudo bash scripts/setup_gimbal_udev.sh
 ls -l /dev/gimbal
 ```
+
+> 哨兵 STM32 USB CDC（`/dev/ttyACM*`）须先禁用 `ModemManager`（`sudo systemctl disable --now ModemManager`）防止抢占串口；多串口场景建议改用 `ITL_SentryNav/scripts/deploy/udev/99-itl-sentry.rules` 按 `ATTRS{serial}` 绑定并设置 `ID_MM_DEVICE_IGNORE`。
 
 ### 普通车（步兵 / 英雄 · 直连 `io::Gimbal`）
 
@@ -99,8 +101,25 @@ ros2 run pipeline standard3_node src/config/standard3.yaml --ros-args \
 
 ### 哨兵（默认 `run_mode:=bridge` · 经 `ITL_SentryNav/sentry_bridge`）
 
-1. 先在 `ITL_SentryNav` 侧加载共机环境并启动 `sentry_bridge`（单调自瞄配套 `ros2 launch sentry_bridge autoaim_debug.launch.py`）。
-2. 本仓终端**先加载 ROS 2 与本工作空间，再 `source` 共机 DDS 环境**，然后启动 `sentry_node`：
+>`sentry_bridge` 仅负责串口协议桥接，**`sentry_node` 才是相机采集与视觉自瞄主程序**；无相机电控台架脚本 `run_sentry_bench_suite.sh`（激励模式）会代发 `/gimbal/cmd`，须与 `sentry_node` 互斥运行
+
+1. **单调自瞄**：
+   - 终端 1（先加载 ROS 2、工作空间与共机 DDS 环境，再启动 `autoaim_debug.launch.py`：
+
+```bash
+cd ../ITL_SentryNav
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+source scripts/cohost_env.sh   # 须在 setup.bash 之后，双仓共享同一份 DDS 配置
+
+# 底盘恒零速，默认 allow_gimbal:=true、allow_fire:=false（已放行云台并禁火，勿再叠加 decision_debug_permit.py）
+ros2 launch sentry_bridge autoaim_debug.launch.py device_name:=/dev/gimbal
+# 标定/调焦/防甩头排查禁控：追加 allow_gimbal:=false allow_fire:=false
+# 无电控仅看相机画面/推流：   追加 use_serial:=false mock_serial:=true
+# 靶场确认安全后实弹测试：    追加 allow_fire:=true
+```
+
+   - 终端 2（本仓 `ITL_AutoAim` 侧）**先加载 ROS 2 与本工作空间，再 `source` 同一份共机 DDS 环境**，然后启动 `sentry_node`：
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -108,11 +127,15 @@ source install/setup.bash
 source ../ITL_SentryNav/scripts/cohost_env.sh   # 须在 install/setup.bash 之后
 
 ros2 run pipeline sentry_node src/config/sentry.yaml
-# 如需边走边打速度前馈（须先实车核验 odom_yaw_offset_rad）：
-# ros2 run pipeline sentry_node src/config/sentry.yaml --ros-args -p enable_self_vel_comp:=true
+# 本地有屏看画面：追加 --ros-args -p enable_visualization:=true
+# 接敌留图复盘：  追加 --ros-args -p enable_ring_bag:=true -p ring_bag_fps:=15.0
 ```
 
-3. 单调自瞄、无 `sentry_brain` 时，可另开终端受控下发云台许可（默认硬禁火，需显式 `--allow-fire` 才放行开火）：
+> `sentry_node` 收到 `/gimbal/state` 后才进入检测与推流；默认无本地弹窗，无头环境看图可另开终端（同样先 `source cohost_env.sh`）运行 `python3 -s tools/web_monitor.py --port 8088`。
+
+2. **导航 + 自瞄共机联调（无 `sentry_brain` 临时许可与边走边打）**：
+   - 整车导航运行时 `/dev/gimbal` 已由导航侧 `sentry_bridge` 独占，**不要再起 `autoaim_debug.launch.py`**。
+   - 仅在导航共机且**未启动 `sentry_brain`**（桥端默认 `gimbal_permit=false`）时，才另开终端受控下发云台许可（默认硬禁火，需显式 `--allow-fire` 才放行；严禁与 `sentry_brain` 混跑，也勿与 `autoaim_debug.launch.py` 混用）：
 
 ```bash
 source /opt/ros/humble/setup.bash && source install/setup.bash
@@ -120,17 +143,24 @@ source ../ITL_SentryNav/scripts/cohost_env.sh
 python3 -s tools/decision_debug_permit.py
 ```
 
-4. **带设备等待的启动脚本与自启服务**：
+   - 导航共机如需启用「边走边打」自车速度前馈（依赖导航侧 `/odom`，须先实车核验 `odom_yaw_offset_rad`）：
 
 ```bash
-# 哨兵 bridge 模式（自动跳过串口检测；通过 COHOST_ENV_SCRIPT 对齐共机 DDS 环境）
-COHOST_ENV_SCRIPT=../ITL_SentryNav/scripts/cohost_env.sh bash scripts/start_node.sh pipeline sentry_node
+ros2 run pipeline sentry_node src/config/sentry.yaml --ros-args -p enable_self_vel_comp:=true
+```
+
+3. **带设备等待的启动脚本与自启服务**：
+
+```bash
+# 哨兵 bridge 模式（自动跳过串口检测；COHOST_ENV_SCRIPT 建议传绝对路径对齐共机 DDS 环境）
+COHOST_ENV_SCRIPT="$(cd ../ITL_SentryNav && pwd)/scripts/cohost_env.sh" \
+  bash scripts/start_node.sh pipeline sentry_node
 
 # 普通车直连（自动等待相机与 /dev/gimbal）
 bash scripts/start_node.sh pipeline standard3_node
 ```
 
-> 开机自启模板见 `scripts/auto_aim.service`（部署前替换 `<WORKSPACE_DIR>` 并按需取消注释 DDS 环境变量）。更多节点参数可运行 `ros2 run pipeline sentry_node --help` 或 `standard3_node --help`。
+> 开机自启模板见 `scripts/auto_aim.service`（部署前替换 `<WORKSPACE_DIR>`；哨兵建议在 `[Service]` 中注入 `Environment=COHOST_ENV_SCRIPT=<ITL_SentryNav 绝对路径>/scripts/cohost_env.sh` 完整对齐 DDS 环境变量）。更多节点参数可运行 `ros2 run pipeline sentry_node --help` 或 `standard3_node --help`。
 
 ---
 
@@ -153,7 +183,7 @@ bash scripts/start_node.sh pipeline standard3_node
 
 ## 5. 标定与诊断工具速查
 
-以下所有命令默认已执行 `source /opt/ros/humble/setup.bash && source install/setup.bash`；各工具完整参数均可通过追加 `--help` 查看。
+以下所有命令默认已执行 `source /opt/ros/humble/setup.bash && source install/setup.bash`（哨兵在线订阅话题前另须 `source ../ITL_SentryNav/scripts/cohost_env.sh`；`run_sentry_bench_suite.sh` 内置自动加载）；各工具完整参数均可通过追加 `--help` 查看。
 
 ### 相机内参、手眼与安装 Pitch 标定
 
@@ -173,21 +203,28 @@ bash scripts/start_node.sh pipeline standard3_node
 | 控制滞后与健康体检 | `python3 -s tools/latency/measure_comm_latency.py --bag <bag_dir> --decision-speed 7.0` | 支持离线 `--bag` 或在线订阅 `/debug`+`/target`，输出滞后与电控健康红绿灯 |
 | 哨兵台架统一入口 | `bash tools/latency/run_sentry_bench_suite.sh <子命令>` | 自动加载 ROS 2 与 `cohost_env.sh`；详见下方常用子命令 |
 
-哨兵台架工具链（`run_sentry_bench_suite.sh`）常用子命令：
+哨兵台架工具链（`run_sentry_bench_suite.sh`）常用子命令（自动探测并加载 ROS 2、`cohost_env.sh`、`install/` 与 `python3 -s`）：
 
 ```bash
-bash tools/latency/run_sentry_bench_suite.sh imu_quat             # 四元数序与链路快检（手眼标定前置）
-bash tools/latency/run_sentry_bench_suite.sh gate                 # 电控闭环核心门禁（9 工况）
-bash tools/latency/run_sentry_bench_suite.sh ab                   # 速度前馈 A/B 对比
-bash tools/latency/run_sentry_bench_suite.sh record-5pose pose5   # 5 姿态外参录包并自动定量验收
-bash tools/latency/run_sentry_bench_suite.sh record run_tag       # 轻量 5 话题录包，Ctrl-C 后自动出诊断卡
-bash tools/latency/run_sentry_bench_suite.sh check latest --brief # 只读复盘最新录包
-bash tools/latency/run_sentry_bench_suite.sh diff <base> latest   # 跨版本 Before->After 指标对比
+# ① 无相机电控激励（前置：终端 1 已启 autoaim_debug.launch.py，且已停 sentry_node、物理断摩擦轮）
+bash tools/latency/run_sentry_bench_suite.sh imu_quat                # 四元数序与链路快检（手眼标定前置）
+bash tools/latency/run_sentry_bench_suite.sh gate                    # 电控闭环核心门禁（9 工况）
+bash tools/latency/run_sentry_bench_suite.sh ab                      # 速度前馈 A/B 对比
+bash tools/latency/run_sentry_bench_suite.sh full                    # 全量无相机电控体检（不含 wrap；默认逐工况 Enter 确认，连跑加 --yes）
+bash tools/latency/run_sentry_bench_suite.sh wrap --allow-slew-to-pi # 跨 ±π 最短弧专项
+# 若本车 Pitch 物理行程更紧，可追加：--pitch-min-deg <下限> --pitch-max-deg <上限>
+
+# ② 配合 sentry_node 录包与离线复盘（只读订阅，不发 /gimbal/cmd）
+bash tools/latency/run_sentry_bench_suite.sh record-5pose pose5      # 5 姿态外参录包并定量验收（桥端锁 allow_gimbal:=false）
+bash tools/latency/run_sentry_bench_suite.sh record run_tag          # 视觉闭环 5 话题轻量录包，Ctrl-C 自动出分锅卡
+bash tools/latency/run_sentry_bench_suite.sh check latest --brief    # 只读复盘最新录包
+bash tools/latency/run_sentry_bench_suite.sh diff <base> latest      # 跨版本 Before->After 指标对比
 ```
 
 ### 远程监控、拉包与 PlotJuggler 曲线分析
 
 ```bash
+# 哨兵 bridge 模式请先 source ../ITL_SentryNav/scripts/cohost_env.sh
 # 无头远程 MJPEG + JSON 监控面板（默认监听 0.0.0.0:8088，不启动零开销）
 python3 -s tools/web_monitor.py --port 8088
 
