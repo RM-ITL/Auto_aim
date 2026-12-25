@@ -220,6 +220,8 @@ CalibParam:
   write_file(
     overlay,
     "extends: \"" + (config_dir / "standard3.yaml").string() + "\"\n"
+    "Shooter:\n"
+    "  full_shape_mode: true\n"
     "Planner:\n"
     "  yaw_offset: 1.25\n"
     "Gimbal:\n"
@@ -227,6 +229,13 @@ CalibParam:
     "  rx_silence_reconnect_sec: 3.5\n"
     "  tx_heartbeat_hz: 25.0\n");
   const auto cfg = app_config::AppConfig::load(overlay.string());
+  check(cfg.shooter.full_shape_mode, "overlay Shooter.full_shape_mode=true applied");
+  check(
+    !app_config::AppConfig::load((config_dir / "standard3.yaml").string()).shooter.full_shape_mode,
+    "standard3.yaml must inherit Shooter.full_shape_mode=false by default");
+  check(
+    !app_config::AppConfig::load((config_dir / "sim.yaml").string()).shooter.full_shape_mode,
+    "sim.yaml must keep Shooter.full_shape_mode=false by default");
   check(std::abs(cfg.planner.yaw_offset - 1.25) < 1e-9, "overlay Planner.yaw_offset applied");
   check(cfg.gimbal.protocol_mode == "crc16", "overlay Gimbal.protocol_mode applied");
   check(std::abs(cfg.gimbal.rx_silence_reconnect_sec - 3.5) < 1e-9, "overlay rx_silence applied");

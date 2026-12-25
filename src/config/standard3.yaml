@@ -137,6 +137,7 @@ Shooter:
   first_tolerance: 1.8        # 近距离射击容差上限，degree（与自适应物理弦宽取 std::min）
   second_tolerance: 1.4       # 远距离射击容差上限，degree
   auto_fire: false            # 是否由自瞄控制射击（台架保持 false，实弹验收再改 true）
+  full_shape_mode: false      # Full Shape Mode（完整形态模式，默认关闭；开启后在旋转+同向平移时禁火）
 
 
 # Planner 单车覆写（Q/R、decision_speed、17mm 弹速窗等继承自 base_common.yaml）

@@ -12,11 +12,105 @@ Shooter::Shooter(const app_config::ShooterConfig & config)
   second_tolerance_ = config.second_tolerance / 57.3;
   judge_distance_ = config.judge_distance;
   auto_fire_ = config.auto_fire;
+  full_shape_mode_ = config.full_shape_mode;
 
   utils::logger()->info("[Shooter] first_tolerance  = {:.3f} deg ({:.6f} rad)", first_tolerance_ * 57.3, first_tolerance_);
   utils::logger()->info("[Shooter] second_tolerance = {:.3f} deg ({:.6f} rad)", second_tolerance_ * 57.3, second_tolerance_);
   utils::logger()->info("[Shooter] judge_distance   = {:.3f}", judge_distance_);
   utils::logger()->info("[Shooter] auto_fire        = {}", auto_fire_);
+  utils::logger()->info("[Shooter] full_shape_mode  = {}", full_shape_mode_);
+}
+
+void Shooter::reset_full_shape_state()
+{
+  fs_same_dir_inhibited_ = false;
+  has_fs_track_ = false;
+}
+
+bool Shooter::should_inhibit_full_shape_fire(const TargetVariant & target)
+{
+  // 经多场景仿真与实车录包标定固化的内部门限（不暴露至 YAML）：
+  // 视线横向速度分量判据 + 施密特滞回，仅在明确处于「四板旋转且正面切向速度与底盘横向平移同向」时禁火。
+  constexpr double kMinCenterDistM = 0.1;
+  constexpr double kTrackResetGapSec = 0.35;
+  constexpr double kEnterOmegaRadS = 1.5;
+  constexpr double kExitOmegaRadS = 1.0;
+  constexpr double kEnterSameDirSpeedMps = 0.30;
+  constexpr double kExitSameDirSpeedMps = 0.15;
+
+  return std::visit(
+    [&](const auto & t) -> bool {
+      using T = std::decay_t<decltype(t)>;
+      if constexpr (!std::is_same_v<T, predict::Target>) {
+        reset_full_shape_state();
+        return false;
+      } else {
+        if (t.single_plate_mode || t.active_model() != predict::TrackingModelType::Vehicle11D) {
+          reset_full_shape_state();
+          return false;
+        }
+        const auto ekf_x = t.ekf_x();
+        if (ekf_x.size() < 11 || t.armor_xyza_list().size() != 4) {
+          reset_full_shape_state();
+          return false;
+        }
+        const double xc = ekf_x[0];
+        const double vx = ekf_x[1];
+        const double yc = ekf_x[2];
+        const double vy = ekf_x[3];
+        const double omega = ekf_x[7];
+        if (
+          !std::isfinite(xc) || !std::isfinite(vx) ||
+          !std::isfinite(yc) || !std::isfinite(vy) || !std::isfinite(omega)) {
+          reset_full_shape_state();
+          return false;
+        }
+        const double dist_xy = std::hypot(xc, yc);
+        if (!std::isfinite(dist_xy) || dist_xy <= kMinCenterDistM) {
+          reset_full_shape_state();
+          return false;
+        }
+
+        if (t.has_track_timestamp()) {
+          const auto eval_t = std::max(t.observed_at(), t.predicted_at());
+          const bool track_changed =
+            !has_fs_track_ ||
+            fs_track_id_ != t.tracking_started_at() ||
+            fs_track_name_ != t.name ||
+            std::abs(utils::delta_time(eval_t, fs_last_eval_t_)) > kTrackResetGapSec;
+          if (track_changed) {
+            fs_same_dir_inhibited_ = false;
+          }
+          has_fs_track_ = true;
+          fs_track_id_ = t.tracking_started_at();
+          fs_track_name_ = t.name;
+          fs_last_eval_t_ = eval_t;
+        } else {
+          // 无建轨时间戳的合成对象按单帧无状态评估，避免独立单测间状态串扰
+          reset_full_shape_state();
+        }
+
+        // 右手世界系（+X 前，+Y 左，+Z 上），静止击打车位于原点：
+        // 视线左向单位法向量 e_perp = (-yc/d, xc/d)；
+        // 车心横向平动速度 v_perp = v_c · e_perp = (-vx*yc + vy*xc)/d；
+        // 正面装甲板旋转切向速度沿 e_perp 分量为 -r*omega，与 v_perp 同号即同向（合成速度叠加）。
+        const double v_perp = (-vx * yc + vy * xc) / dist_xy;
+        const double abs_omega = std::abs(omega);
+        const double v_same = (omega > 0.0) ? (-v_perp) : (omega < 0.0 ? v_perp : 0.0);
+
+        if (!fs_same_dir_inhibited_) {
+          if (abs_omega >= kEnterOmegaRadS && v_same >= kEnterSameDirSpeedMps) {
+            fs_same_dir_inhibited_ = true;
+          }
+        } else {
+          if (abs_omega <= kExitOmegaRadS || v_same <= kExitSameDirSpeedMps) {
+            fs_same_dir_inhibited_ = false;
+          }
+        }
+        return fs_same_dir_inhibited_;
+      }
+    },
+    target);
 }
 
 bool Shooter::checkfire(
@@ -41,6 +135,12 @@ bool Shooter::checkfire(
   }
   const double center_distance = std::hypot(ekf_x[0], ekf_x[2]);
   if (!std::isfinite(center_distance) || center_distance <= 1e-6) {
+    return false;
+  }
+
+  // Full Shape Mode（完整形态模式）：关闭时零侵入直通；开启时每帧刷新施密特滞回状态，
+  // 并在明确检测到「四板旋转 + 同向横向平移」时抑制开火。
+  if (full_shape_mode_ && should_inhibit_full_shape_fire(target)) {
     return false;
   }
 

@@ -141,6 +141,7 @@ Shooter:
   second_tolerance: 1.3
   judge_distance: 2
   auto_fire: true
+  full_shape_mode: false   # Full Shape Mode（完整形态模式，默认关闭；开启后在旋转+同向平移时禁火）
 
 # Planner：仿真枪口从云台原点沿实际姿态出膛，相机与枪管无安装偏差 → offset 置 0。
 # 仿真重力 9.7833 与 utils/trajectory.cpp 一致；弹速取 state.weapon.speed（默认 23 m/s）。

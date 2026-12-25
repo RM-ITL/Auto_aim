@@ -1594,6 +1594,207 @@ void test_planner_fly_time_under_relaxation_trapezoid_and_outer_horizon(const st
   }
 }
 
+void test_shooter_full_shape_mode()
+{
+  auto make_moving_spinning_target = [](
+    double xc0, double yc0, double vx, double vy, double omega,
+    Clock::time_point t0, int steps = 40, double dt = 0.01) -> predict::Target {
+    const double r = 0.25;
+    auto build_obs = [&](double t_sec) -> std::vector<solver::Armor_pose> {
+      const double xc = xc0 + vx * t_sec;
+      const double yc = yc0 + vy * t_sec;
+      const double theta0 = std::atan2(yc, xc) + omega * t_sec;
+      std::vector<solver::Armor_pose> obs;
+      for (int id = 0; id < 4; ++id) {
+        const double a = utils::limit_rad(theta0 + id * M_PI * 0.5);
+        const Eigen::Vector3d p(xc - r * std::cos(a), yc - r * std::sin(a), 0.1);
+        const double d_xy = std::hypot(p[0], p[1]);
+        const double cos_inc = (p[0] * std::cos(a) + p[1] * std::sin(a)) / std::max(d_xy, 1e-6);
+        if (cos_inc > 0.35) {
+          solver::Armor_pose pose;
+          pose.id = armor_auto_aim::three;
+          pose.type = armor_auto_aim::small;
+          pose.world_position = p;
+          const auto ypd = utils::xyz2ypd(p);
+          pose.world_spherical.yaw = ypd[0];
+          pose.world_spherical.pitch = ypd[1];
+          pose.world_spherical.distance = ypd[2];
+          pose.world_orientation.yaw = a;
+          pose.timestamp = t_sec;
+          obs.push_back(pose);
+        }
+      }
+      return obs;
+    };
+
+    const auto init_obs = build_obs(0.0);
+    predict::Target target(
+      init_obs.front(), t0, r, 4,
+      (Eigen::VectorXd(11) << 1, 64, 1, 64, 1, 64, 0.4, 100, 1, 1, 1).finished());
+    target.dual_model_enabled = true;
+    for (int k = 1; k <= steps; ++k) {
+      const double t_sec = k * dt;
+      const auto tk = t0 + std::chrono::duration_cast<Clock::duration>(
+                             std::chrono::duration<double>(t_sec));
+      target.predict(tk);
+      target.update(build_obs(t_sec));
+    }
+    return target;
+  };
+
+  app_config::ShooterConfig off_cfg;
+  off_cfg.first_tolerance = 3.0;
+  off_cfg.second_tolerance = 3.0;
+  off_cfg.judge_distance = 2.0;
+  off_cfg.auto_fire = true;
+  off_cfg.full_shape_mode = false;
+
+  app_config::ShooterConfig on_cfg = off_cfg;
+  on_cfg.full_shape_mode = true;
+
+  shooter::Shooter shooter_off(off_cfg);
+  shooter::Shooter shooter_on(on_cfg);
+
+  const auto base_t = Clock::now();
+  auto make_aligned_gs = [](const predict::Target & t) -> io::GimbalState {
+    const auto x = t.ekf_x();
+    io::GimbalState gs{};
+    gs.yaw = static_cast<float>(std::atan2(x[2], x[0]));
+    gs.pitch = 0.0f;
+    return gs;
+  };
+
+  // 1) 正前方 (+X) 目标：omega > 0（逆时针，正面装甲板向右 -Y 扫动）
+  //    a) 底盘向右 (vy = -1.2 m/s)：同向平移 -> full_shape_mode=true 禁火，false 正常放行
+  {
+    const auto t_same = make_moving_spinning_target(3.5, 0.0, 0.0, -1.2, +5.0, base_t);
+    const auto gs = make_aligned_gs(t_same);
+    check(
+      shooter_off.checkfire(gs.yaw, gs.pitch, gs, t_same, 3.5, 1.0),
+      "full_shape_mode=false 时同向旋转平移必须保持原逻辑正常放行");
+    check(
+      !shooter_on.checkfire(gs.yaw, gs.pitch, gs, t_same, 3.5, 1.0),
+      "full_shape_mode=true 时 (+X, omega>0, vy<0) 同向必须禁火");
+  }
+
+  //    b) 底盘向左 (vy = +1.2 m/s)：反向平移 -> 必须放行
+  {
+    const auto t_opp = make_moving_spinning_target(
+      3.5, 0.0, 0.0, +1.2, +5.0, base_t + std::chrono::seconds(1));
+    const auto gs = make_aligned_gs(t_opp);
+    check(
+      shooter_on.checkfire(gs.yaw, gs.pitch, gs, t_opp, 3.5, 1.0),
+      "full_shape_mode=true 时 (+X, omega>0, vy>0) 反向必须正常放行");
+  }
+
+  // 2) 象限旋转不变性：左侧 (+Y) 目标，omega < 0（顺时针，正面装甲板向左 -X 扫动）
+  //    a) 底盘向 -X 平移 (vx = -1.2 m/s)：同向 -> 禁火
+  //    b) 底盘向 +X 平移 (vx = +1.2 m/s)：反向 -> 放行
+  {
+    const auto t_q2_same = make_moving_spinning_target(
+      0.0, 3.5, -1.2, 0.0, -5.0, base_t + std::chrono::seconds(2));
+    const auto gs_s = make_aligned_gs(t_q2_same);
+    check(
+      !shooter_on.checkfire(gs_s.yaw, gs_s.pitch, gs_s, t_q2_same, 3.5, 1.0),
+      "full_shape_mode=true 时 (+Y, omega<0, vx<0) 同向必须禁火");
+
+    const auto t_q2_opp = make_moving_spinning_target(
+      0.0, 3.5, +1.2, 0.0, -5.0, base_t + std::chrono::seconds(3));
+    const auto gs_o = make_aligned_gs(t_q2_opp);
+    check(
+      shooter_on.checkfire(gs_o.yaw, gs_o.pitch, gs_o, t_q2_opp, 3.5, 1.0),
+      "full_shape_mode=true 时 (+Y, omega<0, vx>0) 反向必须正常放行");
+  }
+
+  // 3) 兜底放行场景：纯径向移动 / 原地旋转 / 低速非旋转 / SingleArmor / OutpostTarget
+  {
+    const auto t_radial = make_moving_spinning_target(
+      3.5, 0.0, 1.5, 0.0, +5.0, base_t + std::chrono::seconds(4));
+    const auto gs_r = make_aligned_gs(t_radial);
+    check(
+      shooter_on.checkfire(gs_r.yaw, gs_r.pitch, gs_r, t_radial, 3.5, 1.0),
+      "纯径向平移（无横向速度）不得误禁火");
+
+    const auto t_stat_spin = make_moving_spinning_target(
+      3.5, 0.0, 0.0, 0.0, +6.0, base_t + std::chrono::seconds(5));
+    const auto gs_ss = make_aligned_gs(t_stat_spin);
+    check(
+      shooter_on.checkfire(gs_ss.yaw, gs_ss.pitch, gs_ss, t_stat_spin, 3.5, 1.0),
+      "原地高速小陀螺不得误禁火");
+
+    const auto t_slow_spin = make_moving_spinning_target(
+      3.5, 0.0, 0.0, -1.2, +0.5, base_t + std::chrono::seconds(6));
+    const auto gs_sl = make_aligned_gs(t_slow_spin);
+    check(
+      shooter_on.checkfire(gs_sl.yaw, gs_sl.pitch, gs_sl, t_slow_spin, 3.5, 1.0),
+      "非旋转/低角速度平移目标不得误禁火");
+
+    auto t_single = make_moving_spinning_target(
+      3.5, 0.0, 0.0, -1.2, +5.0, base_t + std::chrono::seconds(7));
+    t_single.force_single_armor_model_debug();
+    const auto gs_sg = make_aligned_gs(t_single);
+    check(
+      shooter_on.checkfire(gs_sg.yaw, gs_sg.pitch, gs_sg, t_single, 3.5, 1.0),
+      "SingleArmor 模式下应回退原火控正常放行");
+
+    const auto outpost = make_static_outpost(3.5);
+    io::GimbalState gs_op{};
+    check(
+      shooter_on.checkfire(0.0, 0.0, gs_op, shooter::TargetVariant(outpost), 3.5, 1.0),
+      "OutpostTarget 应回退原火控正常放行");
+  }
+
+  // 4) 施密特滞回行为验证：同一轨迹进入同向禁火后，在 (0.15, 0.30) m/s 滞回带内保持禁火，
+  //    降至 <= 0.15 m/s 或换向后立即恢复放行；切换新轨迹时立即清零滞回状态。
+  {
+    shooter::Shooter hyst_shooter(on_cfg);
+    const auto t_track0 = base_t + std::chrono::seconds(10);
+    auto t = make_moving_spinning_target(3.5, 0.0, 0.0, -1.0, +5.0, t_track0, 40, 0.01);
+    const auto gs0 = make_aligned_gs(t);
+    check(!hyst_shooter.checkfire(gs0.yaw, gs0.pitch, gs0, t, 3.5, 1.0), "进入同向高速区应触发禁火");
+
+    // 持续减速并反方向平移，直到 EKF 横向速度越过退回滞回门限
+    const double r = 0.25;
+    double yc = t.ekf_x()[2];
+    double theta0 = t.ekf_x()[6];
+    bool released = false;
+    for (int k = 1; k <= 80; ++k) {
+      const double vy_cmd = (k <= 15) ? -0.22 : +0.8;
+      yc += vy_cmd * 0.01;
+      theta0 = utils::limit_rad(theta0 + 5.0 * 0.01);
+      const auto tk = t.predicted_at() + std::chrono::milliseconds(10);
+      t.predict(tk);
+      std::vector<solver::Armor_pose> obs;
+      for (int id = 0; id < 4; ++id) {
+        const double a = utils::limit_rad(theta0 + id * M_PI * 0.5);
+        const Eigen::Vector3d p(3.5 - r * std::cos(a), yc - r * std::sin(a), 0.1);
+        const double d_xy = std::hypot(p[0], p[1]);
+        const double cos_inc = (p[0] * std::cos(a) + p[1] * std::sin(a)) / std::max(d_xy, 1e-6);
+        if (cos_inc > 0.35) {
+          solver::Armor_pose pose;
+          pose.id = armor_auto_aim::three;
+          pose.type = armor_auto_aim::small;
+          pose.world_position = p;
+          const auto ypd = utils::xyz2ypd(p);
+          pose.world_spherical.yaw = ypd[0];
+          pose.world_spherical.pitch = ypd[1];
+          pose.world_spherical.distance = ypd[2];
+          pose.world_orientation.yaw = a;
+          pose.timestamp = 0.4 + k * 0.01;
+          obs.push_back(pose);
+        }
+      }
+      t.update(obs);
+      const auto gsk = make_aligned_gs(t);
+      if (hyst_shooter.checkfire(gsk.yaw, gsk.pitch, gsk, t, 3.5, 1.0)) {
+        released = true;
+        break;
+      }
+    }
+    check(released, "往返换向进入反向区后施密特滞回必须自动释放开火");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv)
@@ -1607,6 +1808,7 @@ int main(int argc, char ** argv)
     test_shooter_checkfire_pi_wrap_and_nonfinite();
     test_shooter_physical_chord_tolerance();
     test_shooter_pitch_tilt_projection();
+    test_shooter_full_shape_mode();
     test_planner_spin_adaptive_plate_switch();
     test_planner_high_spin_center_degraded();
     test_planner_nonfinite_bullet_speed(argv[1]);

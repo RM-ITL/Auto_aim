@@ -318,6 +318,8 @@ struct ShooterConfig
   double second_tolerance{};  // required（deg, 模块 / 57.3）
   double judge_distance{};    // required
   bool auto_fire{};           // required
+  // Full Shape Mode（完整形态模式，默认关闭）：仅在四板整车旋转且正面旋转切向速度与底盘横向平移同向时禁火
+  bool full_shape_mode = false;
 };
 
 // ===================================================================================

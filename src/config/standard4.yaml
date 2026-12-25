@@ -203,6 +203,7 @@ Shooter:
   second_tolerance: 6 # 远距离射击容差，degree
   judge_distance: 2 #距离判断阈值
   auto_fire: true # 是否由自瞄控制射击
+  full_shape_mode: false # Full Shape Mode（完整形态模式，默认关闭；开启后在旋转+同向平移时禁火）
 
 # planner调参：
 

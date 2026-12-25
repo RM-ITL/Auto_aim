@@ -379,6 +379,7 @@ void load_shooter(ShooterConfig & out, const YAML::Node & root)
   out.second_tolerance = sh["second_tolerance"].as<double>();
   out.judge_distance = sh["judge_distance"].as<double>();
   out.auto_fire = sh["auto_fire"].as<bool>();
+  out.full_shape_mode = utils::read<bool>(sh, "full_shape_mode", out.full_shape_mode);
 }
 
 // ---------------------------------------------------------------------------------
@@ -855,7 +856,7 @@ std::vector<std::string> collect_unknown_keys(const YAML::Node & root)
 
   if (root["Shooter"] && root["Shooter"].IsMap()) {
     static const std::unordered_set<std::string> kShooterKeys = {
-      "first_tolerance", "second_tolerance", "judge_distance", "auto_fire",
+      "first_tolerance", "second_tolerance", "judge_distance", "auto_fire", "full_shape_mode",
     };
     check_map_keys(root["Shooter"], "Shooter", kShooterKeys, unknown);
   }
